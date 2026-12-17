@@ -17,26 +17,28 @@ use tauri::{
     WebviewWindowBuilder,
 };
 
-fn now_ms() -> i64 {
+mod theater_cmds;
+
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-struct Inner {
-    book: AccountBook,
+pub(crate) struct Inner {
+    pub(crate) book: AccountBook,
     /// Accounts whose webview has been destroyed (session stays on disk in their data_directory).
-    hibernated: BTreeSet<String>,
-    last_active: BTreeMap<String, i64>,
+    pub(crate) hibernated: BTreeSet<String>,
+    pub(crate) last_active: BTreeMap<String, i64>,
     /// Stage rect in main-window logical px (reported by the frontend ResizeObserver).
-    stage: LogicalRect,
+    pub(crate) stage: LogicalRect,
 }
 
-struct AppState {
-    store: AccountStore,
-    app_data_dir: PathBuf,
-    inner: Mutex<Inner>,
+pub(crate) struct AppState {
+    pub(crate) store: AccountStore,
+    pub(crate) app_data_dir: PathBuf,
+    pub(crate) inner: Mutex<Inner>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,13 +59,13 @@ fn snapshot_of(inner: &Inner) -> StateSnapshot {
     }
 }
 
-fn lock_err() -> String {
+pub(crate) fn lock_err() -> String {
     "state mutex poisoned".to_string()
 }
 
 /// Screen-space logical rect for the stage area, derived from the frameless main window's
 /// physical outer origin and scale factor.
-fn screen_rect(app: &AppHandle, stage: LogicalRect) -> Result<LogicalRect, String> {
+pub(crate) fn screen_rect(app: &AppHandle, stage: LogicalRect) -> Result<LogicalRect, String> {
     let main = app
         .get_webview_window("main")
         .ok_or_else(|| "main window is missing".to_string())?;
@@ -72,7 +74,7 @@ fn screen_rect(app: &AppHandle, stage: LogicalRect) -> Result<LogicalRect, Strin
     Ok(stage_screen_rect((outer.x, outer.y), scale, stage))
 }
 
-fn apply_rect(win: &WebviewWindow, rect: LogicalRect) -> Result<(), String> {
+pub(crate) fn apply_rect(win: &WebviewWindow, rect: LogicalRect) -> Result<(), String> {
     win.set_position(LogicalPosition::new(rect.x, rect.y))
         .map_err(|e| e.to_string())?;
     win.set_size(LogicalSize::new(rect.width, rect.height))
@@ -85,7 +87,7 @@ fn apply_rect(win: &WebviewWindow, rect: LogicalRect) -> Result<(), String> {
 /// Isolation: `data_directory` = `<appData>/accounts/<accountId>` (Electron `persist:muse-acct-<id>`
 /// equivalent), optional `user_agent`, optional `proxy_url`, owned by the main window,
 /// frameless, hidden until placed on the stage.
-fn ensure_account_window(
+pub(crate) fn ensure_account_window(
     app: &AppHandle,
     app_data_dir: &Path,
     account: &Account,
@@ -407,7 +409,14 @@ fn main() {
             stage_set_bounds,
             window_minimize,
             window_toggle_maximize,
-            window_close
+            window_close,
+            theater_cmds::theater_extract_reply,
+            theater_cmds::theater_wait_composer,
+            theater_cmds::theater_inject_message,
+            theater_cmds::theater_new_side_chat,
+            theater_cmds::theater_extract_conversation,
+            theater_cmds::broadcast_prompt,
+            theater_cmds::handoff_conversation
         ])
         .run(tauri::generate_context!())
         .expect("error while running MuseDesk desktop shell");
