@@ -1041,6 +1041,95 @@ fn editing_the_project_budget_resets_the_window_on_reload() {
     assert_eq!(exec3.state.max_dispatches, 5, "cap stays at the dispatches already spent");
 }
 
+/// R5b: raising the project budget after a `Resume` extended the cap keeps that headroom — the
+/// cap is never re-based onto `dispatches` (which would shrink it and pause the project again).
+#[test]
+fn raising_the_project_budget_keeps_a_resumed_cap() {
+    let dir = temp_dir("budget-raise");
+    let store = Store::new(&dir);
+    let mut ids = Vec::new();
+    for (i, name) in ["甲", "乙", "丙", "丁"].iter().enumerate() {
+        ids.push(create_bot(&store, bot_draft(name, BotRole::Worker), 1_000 + i as i64).unwrap().id);
+    }
+    let project = create_project(&store, project_draft(vec![ids[0].clone()]), 2_000).unwrap();
+    set_graph(&store, &project.id, pool_graph(&ids, NodeKind::MergeConcat, json!({}), "写一份 README"));
+    // 4 nodes + 3 extra workers = 7 dispatches; cap it at 3 so the fan-out overruns the budget
+    update_project(
+        &store,
+        &project.id,
+        ProjectPatch { max_dispatches: Some(3), ..Default::default() },
+        2_100,
+    )
+    .unwrap();
+
+    let runner = PoolRunner::new(vec![], &reply("同一份"));
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.paused);
+    assert_eq!(exec.state.dispatches, 5, "in(1) + pool(1) + 3 extra workers");
+    exec.resume(4_000, &runner).unwrap();
+    assert_eq!(exec.state.max_dispatches, 8, "dispatches(5) + window(3)");
+    assert_eq!(exec.state.budget_window, 3);
+    assert!(exec.state.completed);
+
+    // raise the budget 3 -> 4: the cap a Resume already extended (8) is kept, not re-based onto
+    // `dispatches` (7) — which would be lower than the cap before the edit
+    update_project(
+        &store,
+        &project.id,
+        ProjectPatch { max_dispatches: Some(4), ..Default::default() },
+        4_500,
+    )
+    .unwrap();
+    let exec2 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    assert_eq!(exec2.state.budget_window, 4, "the new window size is adopted");
+    assert_eq!(exec2.state.max_dispatches, 8, "raising the budget never shrinks the cap");
+}
+
+/// R3 (coverage): a `transform` template that is not valid JSON is a deterministic evaluation
+/// error — the node fails on its first attempt (no `node.retrying`, no second dispatch).
+#[test]
+fn transform_bad_template_fails_once_without_retry() {
+    let dir = temp_dir("transform-bad");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    let graph = Graph {
+        nodes: vec![
+            node("in", NodeKind::InputText, json!({ "text": "42" })),
+            node("x", NodeKind::Transform, json!({ "template": "{not json" })),
+        ],
+        edges: vec![edge(("in", "out"), ("x", "in"))],
+    };
+    set_graph(&store, &project.id, graph);
+    let runner = PoolRunner::new(vec![], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert_eq!(exec.state.runs["x"].state, NodeState::Failed);
+    assert_eq!(exec.state.runs["x"].attempt, 1, "no retry attempt was started");
+    assert!(
+        exec.state.runs["x"].error.as_deref().unwrap().contains("not valid JSON"),
+        "{:?}",
+        exec.state.runs["x"].error
+    );
+    assert_eq!(exec.state.dispatches, 2, "in + transform only; the retry was not charged");
+    let evs = store.read_events(&project.id).unwrap();
+    assert!(!evs.iter().any(|e| e.kind == "node.retrying"), "{evs:?}");
+    assert!(exec.state.failed);
+}
+
 /// R3: a pool whose roster has no runnable worker (every id unknown or disabled) is a config
 /// error — the node fails on its first attempt, with no `node.retrying` event and no second
 /// dispatch charged, and no runner call is made.

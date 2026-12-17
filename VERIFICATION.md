@@ -579,3 +579,54 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 26s     EXIT=0
 - R10 之后 `safe_component` 仍有 2^-32 级 hash 碰撞可能（H3 已记）；空串现在得到 `_{8hex}`，极端情况下可能与某个字面就叫 `_xxxxxxxx` 的干净 id 撞名（同属 2^-32 级）。
 - R8 语义为「每次重试重派整池并重新计 `Fanout`」，本轮只钉住现状，未改成「确定性失败不重试整池」或按剩余预算裁剪 worker。
 - 其余 P6 缺口（顺序扇出、真壳未端到端实跑多 Bot 图、关键词评审、vote 严格相等、branch_if 单层键、transform 不转义、4 种 kind 不可执行、候选整体进 state/cache）仍在，见 P6 修复轮一节。
+
+# VERIFICATION — rev6 复审建议收口（R5b 上调预算 / R3 覆盖面 / `retryable` serde 断言 / README 说明）
+
+## 交付物
+
+- **R5b（上调预算不再压小已扩过的上限）** — `executor.rs` `load_state`：`budget_window != project.max_dispatches` 时按方向分两支 —— **上调**（`new > old_window`）`max_dispatches = max(state cap, new budget)`（保留 `Resume` 扩过的余量）；**下调** 仍 `max(dispatches, new budget)`。新测试 `p6_pool::raising_the_project_budget_keeps_a_resumed_cap`（4 bot 池 capped 3 → `start` 暂停于 dispatches=5 → `resume` 扩到 8 并完成 → 预算 3→4 重载：`budget_window == 4`、`max_dispatches == 8`（不是 `max(7,4)=7`））
+- **R3 覆盖面（确定性失败不重试推广到其余确定性节点）** — `executor.rs`：
+  - `run_pure` 返回 `Result<Value, NodeFail>`：merge 三兄弟 `no usable candidates`、`transform` 模板非法 JSON、`unknown node`、未处理 kind → `NodeFail::config`；`OutputFile` 的 `write_artifact` / `record_event` I/O 错误仍经 `From<String>` → retryable
+  - `build_request` 返回 `Result<NodeRequest, NodeFail>`：`bot_chat` 的 `config.botId is required` / `unknown bot` / `is disabled`、`unknown node` → `NodeFail::config`；`run_node` 的 `Err(e) => Err(e)` 直接透传；`run_pool` 的 `unknown node` 也改 `NodeFail::config`
+  - 测试：`p3_flow::disabled_bot_fails_the_node_without_calling_the_runner` 追加 `attempt == 1`、`dispatches == 2`（in + bot）、`node.retrying` 0 次；新增 `p6_pool::transform_bad_template_fails_once_without_retry`（`in(42) → x(template "{not json")`：x `Failed`、`attempt == 1`、error 含 `not valid JSON`、`dispatches == 2`、无 `node.retrying`、项目 `failed`）
+- **`retryable` 缺省值断言** — `graph_flow::node_failed_retryable_defaults_to_true_for_old_payloads`：`{"kind":"node_failed","node_id":"n1","error":"boom","now":7}`（缺字段）反序列化 == `NodeFailed { retryable: true, … }`；显式 `retryable:false` 保留且序列化写 `"retryable":false`、往返相等
+- **README 说明** — `rust/README.md`：R3 段改为「deterministic failures」并列出 `bot_chat` / `transform` / merge 的确定性错误；⚠️ 写明「运行中把 worker 全部禁用会让项目在第一次尝试就 `Failed`（不再重试），重新启用后需改图（改图重置 `state.json`）再跑」；budget window 段写上/下调两支公式；测试数 `p6_pool 15 → 17`、`graph_flow +4 → +5`
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     25 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\p6_pool.rs        17 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0   （合计 92，89 → 92：+1 graph_flow（serde）、+2 p6_pool（R5b、transform））
+
+$ node scripts/ui_smoke.mjs
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 29s     EXIT=0
+（musedesk-core / musedesk-runtime / musedesk-desktop 三个 crate 均重编，exe 时间戳 18:52）
+```
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| H9 R5b：上调预算不缩上限（R5b） | `executor.rs` 上调分支 `st.max_dispatches.max(project.max_dispatches)` → `st.dispatches.max(project.max_dispatches)` | `raising_the_project_budget_keeps_a_resumed_cap ... FAILED` / `panicked at p6_pool.rs:1094` / `raising the budget never shrinks the cap` / `left: 7  right: 8` | 由 R5b 断言管住（已还原） |
+| H10 `bot_chat` 禁用 bot 不重试（R3 覆盖面） | `build_request` 的 `NodeFail::config(... is disabled ...)` → `NodeFail::retryable(...)` | `disabled_bot_fails_the_node_without_calling_the_runner ... FAILED` / `panicked at p3_flow.rs:593` / `no retry attempt was started` / `left: 2  right: 1` | 由新增断言管住（已还原） |
+| H11 `transform` 坏模板不重试（R3 覆盖面） | `run_pure` Transform 的 `NodeFail::config(... not valid JSON ...)` → `NodeFail::retryable(...)` | `transform_bad_template_fails_once_without_retry ... FAILED` / `panicked at p6_pool.rs:1121` / `no retry attempt was started` / `left: 2  right: 1` | 由新测试管住（已还原） |
+| H12 `retryable` 缺省 `true`（旧 payload 兼容） | `graph.rs` 去掉 `#[serde(default = "default_retryable")]` 属性 | `node_failed_retryable_defaults_to_true_for_old_payloads ... FAILED` / `panicked at graph_flow.rs:847` / `Error("missing field \`retryable\`", line: 0, column: 0)` | 由 serde 断言管住（已还原） |
+
+还原后 Rust 92 tests 全绿、`103 passed, 0 failed`、`cargo build -p musedesk-desktop` EXIT=0（core/runtime/desktop 三 crate 重编，exe 18:52）。
+
+## 未验证 / 已知缺口（rev6 建议收口后）
+
+- `merge_*` 的 `no usable candidates` 现在也是非重试（确定性：重试复用冻结的 `r.inputs`），但没有独立测试断言它的 `attempt == 1`（无测试覆盖该分支，代码路径与 `transform` 相同）。
+- `bot_chat` 的 `config.botId is required` / `unknown bot` 两个分支未单独断言（与 `disabled` 同函数同模式，仅 `disabled` 有测试）。
+- `OutputFile` 的 I/O 错误（`write_artifact` / `record_event`）保持 retryable，未专门测（需磁盘故障注入）。
+- 项目进入 `Failed` 后只能靠改图（重置 `state.json`）重跑：`start` 对 `started == true` 直接返回、`resume` 只重排 `Idle` 节点 —— 既有语义，非本轮引入，未改。
+- 其余 P6 缺口（顺序扇出、真壳未端到端实跑多 Bot 图、关键词评审、vote 严格相等、branch_if 单层键、transform 不转义、4 种 kind 不可执行、候选整体进 state/cache、R6 无断言、R8 语义未改）仍在。

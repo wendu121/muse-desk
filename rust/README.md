@@ -34,7 +34,7 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
-    tests/p6_pool.rs                 # 15 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
+    tests/p6_pool.rs                 # 17 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
@@ -258,13 +258,19 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - partial failure keeps the survivors (`status=failed` entries are skipped by the merges); only
     an all-failed pool returns `Err("bot_pool <id>: all N worker(s) failed: …")` → `NodeFailed`
     (reducer retries the whole pool up to `max_attempts`).
-  - **deterministic config errors do not retry** (`NodeFail::config` → `GraphInput::NodeFailed
+  - **deterministic failures do not retry** (`NodeFail::config` → `GraphInput::NodeFailed
     { retryable: false }`): a malformed `config.botIds` (`must be …`), an empty roster with no
     project members (`no bots configured`), or a roster with **no runnable worker** (every id
     unknown or disabled → `bot_pool <id>: no runnable worker (N configured bot(s), all unknown
     or disabled)`) fails the node on its first attempt — no `node.retrying`, no second dispatch.
-    Runtime failures (runner error, empty reply, all workers failed) stay retryable
-    (`retryable: true`, the `#[serde(default)]` value for older payloads).
+    Same rule for the other deterministic kinds: `bot_chat` with a missing / unknown / disabled
+    `botId`, a `transform` template that is not valid JSON after substitution, and a merge node
+    with `no usable candidates` (the retry reuses frozen inputs, so the result cannot change).
+    Runtime failures (runner error, empty reply, all workers failed, artifact/event I/O) stay
+    retryable (`retryable: true`, the `#[serde(default)]` value for older payloads).
+    ⚠️ disabling every worker of a running pool therefore **ends the project** on the first
+    attempt (`Failed`) instead of retrying — re-enable the bot and edit the graph (a graph change
+    resets `state.json`) to run it again.
   - each retry of an all-failed pool re-fans-out and charges `Fanout` (`workers - 1`) again, so a
     pool that keeps failing costs `max_attempts` × `workers` dispatches (2 bots × 2 attempts with
     a 4-node graph = `in` 1 + attempt1 2 + attempt2 2 = 5); pinned by
@@ -293,8 +299,12 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   `max_dispatches` back to the project default (`max(project, state)`) **while the project budget
   is unchanged**, so the raised cap survives a restart. **Editing `project.max_dispatches`**
   (`state.budget_window != project.max_dispatches`) starts a new window on the next load:
-  `budget_window = project.max_dispatches` and `max_dispatches = max(dispatches, project.max_dispatches)`
-  — a lower budget takes effect, but the cap never drops below what was already dispatched.
+  `budget_window = project.max_dispatches`, and
+  - **raising** the budget (`new > old window`): `max_dispatches = max(state cap, new budget)` —
+    a cap a `Resume` already extended keeps its headroom (window 3 → cap 8 after a resume at 5;
+    raising to 4 leaves the cap at 8, it is **not** re-based onto `dispatches`);
+  - **lowering** the budget (`new < old window`): `max_dispatches = max(dispatches, new budget)`
+    — the smaller budget takes effect, but the cap never drops below what was already dispatched.
   - upgrade note: `role_salt` now hashes the 4-tuple `(id, role_card, output_format,
     private_memory)`, so a `state.json` / `cache.json` written before P6 no longer matches: the
     saved state is discarded and rebuilt (in-flight project returns to Idle, `dispatches` = 0)
@@ -334,9 +344,10 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   When anything was replaced the component gets a short hash of the original appended
   (`a/b` → `a_b-1f2e3d4c`), so two raw ids that sanitise alike (`a/b` vs `a_b`) do not overwrite
   each other; clean ids keep their plain name (`out` → `out`).
-- Tests: `tests/p6_pool.rs` (15) + `graph_flow` +4 (`skipped_branch_sink_still_completes_the_project`,
+- Tests: `tests/p6_pool.rs` (17) + `graph_flow` +5 (`skipped_branch_sink_still_completes_the_project`,
   `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`,
-  `non_retryable_failure_fails_immediately_without_a_retry_dispatch`),
+  `non_retryable_failure_fails_immediately_without_a_retry_dispatch`,
+  `node_failed_retryable_defaults_to_true_for_old_payloads`),
   catalog test now pins the 10 executable kinds and the 4 inert ones; `p3_flow` pins
   `node.dispatched` before `node.completed` and `role_salt` tracking `private_memory`.
 

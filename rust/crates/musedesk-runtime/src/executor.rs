@@ -188,8 +188,16 @@ impl Executor {
         // project budget is unchanged, keep a cap that a `Resume` after exhaustion has extended
         // (shrinking it back would bring the deadlock back on the next command).
         if st.budget_window != project.max_dispatches {
+            let old_window = st.budget_window;
             st.budget_window = project.max_dispatches;
-            st.max_dispatches = st.dispatches.max(project.max_dispatches);
+            st.max_dispatches = if project.max_dispatches > old_window {
+                // R5b: raising the budget never shrinks the cap — a cap a `Resume` already
+                // extended (window 3, cap 8 after a resume at 5) keeps its headroom
+                st.max_dispatches.max(project.max_dispatches)
+            } else {
+                // lowering the budget adopts the smaller cap, never below what was dispatched
+                st.dispatches.max(project.max_dispatches)
+            };
         } else {
             st.max_dispatches = project.max_dispatches.max(st.max_dispatches);
         }
@@ -304,9 +312,7 @@ impl Executor {
             | NodeKind::MergeVote
             | NodeKind::MergeJudge
             | NodeKind::BranchIf
-            | NodeKind::Transform => self
-                .run_pure(node_id, kind, inputs, attempt)
-                .map_err(NodeFail::retryable),
+            | NodeKind::Transform => self.run_pure(node_id, kind, inputs, attempt),
             NodeKind::BotPool => self.run_pool(node_id, inputs, attempt, runner),
             _ => match self.build_request(node_id, kind, inputs, attempt) {
                 Ok(req) => runner
@@ -316,7 +322,7 @@ impl Executor {
                         self.finalize_output(node_id, kind, attempt, out)
                             .map_err(NodeFail::retryable)
                     }),
-                Err(e) => Err(NodeFail::retryable(e)),
+                Err(e) => Err(e),
             },
         };
 
@@ -388,14 +394,14 @@ impl Executor {
         kind: NodeKind,
         inputs: &BTreeMap<String, Value>,
         attempt: u32,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, NodeFail> {
         let node = self
             .project
             .graph
             .nodes
             .iter()
             .find(|n| n.id == node_id)
-            .ok_or_else(|| format!("unknown node: {node_id}"))?;
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
         match kind {
             NodeKind::InputText => {
                 let configured = node
@@ -434,10 +440,10 @@ impl Executor {
             NodeKind::MergeConcat => {
                 let picked = candidate_texts(inputs.get("candidates"));
                 if picked.is_empty() {
-                    return Err(format!(
+                    return Err(NodeFail::config(format!(
                         "merge_concat: no usable candidates ({} received, all failed or empty)",
                         candidate_count(inputs.get("candidates"))
-                    ));
+                    )));
                 }
                 let joined = picked
                     .iter()
@@ -449,10 +455,10 @@ impl Executor {
             NodeKind::MergeVote => {
                 let picked = candidate_texts(inputs.get("candidates"));
                 if picked.is_empty() {
-                    return Err(format!(
+                    return Err(NodeFail::config(format!(
                         "merge_vote: no usable candidates ({} received, all failed or empty)",
                         candidate_count(inputs.get("candidates"))
-                    ));
+                    )));
                 }
                 // tally by trimmed text; first-seen order decides ties
                 let mut tally: Vec<(String, u32)> = Vec::new();
@@ -481,10 +487,10 @@ impl Executor {
             NodeKind::MergeJudge => {
                 let picked = candidate_texts(inputs.get("candidates"));
                 if picked.is_empty() {
-                    return Err(format!(
+                    return Err(NodeFail::config(format!(
                         "merge_judge: no usable candidates ({} received, all failed or empty)",
                         candidate_count(inputs.get("candidates"))
-                    ));
+                    )));
                 }
                 // R2: a port value only wins if it actually yields text; an object without
                 // `out`/`text` (or with an empty one) falls back to `config.criteria` instead of
@@ -583,11 +589,15 @@ impl Executor {
                 }
                 let filled = template.replace("{{in}}", &raw);
                 let parsed: Value = serde_json::from_str(&filled).map_err(|e| {
-                    format!("transform: template is not valid JSON after substitution: {e}")
+                    NodeFail::config(format!(
+                        "transform: template is not valid JSON after substitution: {e}"
+                    ))
                 })?;
                 Ok(json!({ "out": parsed }))
             }
-            other => Err(format!("node kind not handled by run_pure: {other:?}")),
+            other => Err(NodeFail::config(format!(
+                "node kind not handled by run_pure: {other:?}"
+            ))),
         }
     }
 
@@ -612,7 +622,7 @@ impl Executor {
             .iter()
             .find(|n| n.id == node_id)
             .cloned()
-            .ok_or_else(|| format!("unknown node: {node_id}"))?;
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
 
         // F6: a wrong type is a config error, not "use the project members"
         let mut bot_ids: Vec<String> = match node.config.get("botIds").or_else(|| node.config.get("bot_ids")) {
@@ -798,29 +808,33 @@ impl Executor {
         kind: NodeKind,
         inputs: &BTreeMap<String, Value>,
         attempt: u32,
-    ) -> Result<NodeRequest, String> {
+    ) -> Result<NodeRequest, NodeFail> {
         let node = self
             .project
             .graph
             .nodes
             .iter()
             .find(|n| n.id == node_id)
-            .ok_or_else(|| format!("unknown node: {node_id}"))?;
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
 
         if kind == NodeKind::BotChat {
+            // R3: a missing / unknown / disabled botId is a node-config error — retrying the same
+            // frozen config cannot change the outcome, so it fails on the first attempt.
             let bid = node
                 .config
                 .get("botId")
                 .or_else(|| node.config.get("bot_id"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| format!("node {node_id}: config.botId is required"))?;
+                .ok_or_else(|| NodeFail::config(format!("node {node_id}: config.botId is required")))?;
             let bot = self
                 .bots
                 .iter()
                 .find(|b| b.id == bid)
-                .ok_or_else(|| format!("node {node_id}: unknown bot {bid}"))?;
+                .ok_or_else(|| NodeFail::config(format!("node {node_id}: unknown bot {bid}")))?;
             if !bot.enabled {
-                return Err(format!("node {node_id}: bot {bid} is disabled"));
+                return Err(NodeFail::config(format!(
+                    "node {node_id}: bot {bid} is disabled"
+                )));
             }
             return Ok(self.chat_request_for(
                 node_id,

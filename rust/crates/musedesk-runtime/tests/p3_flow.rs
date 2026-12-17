@@ -589,6 +589,11 @@ fn disabled_bot_fails_the_node_without_calling_the_runner() {
     assert_eq!(exec.state.runs["bot"].state, NodeState::Failed);
     assert!(exec.state.runs["bot"].error.as_deref().unwrap().contains("disabled"));
     assert_eq!(exec.project.status, ProjectStatus::Failed);
+    // R3 (coverage): a disabled bot is a node-config error — no retry, no second dispatch
+    assert_eq!(exec.state.runs["bot"].attempt, 1, "no retry attempt was started");
+    assert_eq!(exec.state.dispatches, 2, "in + bot only; the retry was not charged");
+    let kinds = event_kinds(&store, &project.id);
+    assert_eq!(count_of(&kinds, "node.retrying"), 0, "{kinds:?}");
 }
 
 // ---------------------------------------------------------------------------

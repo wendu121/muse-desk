@@ -836,3 +836,39 @@ fn catalog_covers_every_kind_and_mirrors_ports() {
     assert!(out.outputs.is_empty());
     assert_eq!(out.inputs, vec![PortInfo { name: "content".into(), ty: "any".into() }]);
 }
+
+/// R3: `NodeFailed.retryable` defaults to `true` for payloads written before the field existed
+/// (old `GraphInput` JSON keeps its retry semantics), and an explicit `false` survives a
+/// serde round-trip.
+#[test]
+fn node_failed_retryable_defaults_to_true_for_old_payloads() {
+    let old: GraphInput =
+        serde_json::from_str(r#"{"kind":"node_failed","node_id":"n1","error":"boom","now":7}"#)
+            .unwrap();
+    assert_eq!(
+        old,
+        GraphInput::NodeFailed {
+            node_id: "n1".into(),
+            error: "boom".into(),
+            retryable: true,
+            now: 7,
+        }
+    );
+    let explicit: GraphInput = serde_json::from_str(
+        r#"{"kind":"node_failed","node_id":"n1","error":"bad config","retryable":false,"now":8}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        explicit,
+        GraphInput::NodeFailed {
+            node_id: "n1".into(),
+            error: "bad config".into(),
+            retryable: false,
+            now: 8,
+        }
+    );
+    let json = serde_json::to_string(&explicit).unwrap();
+    assert!(json.contains(r#""retryable":false"#), "{json}");
+    let back: GraphInput = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, explicit, "an explicit retryable:false survives a round-trip");
+}
