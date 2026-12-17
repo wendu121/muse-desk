@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev3: r1-fix) -->
+<!-- reviewed-by: independent-subagent (rev4: r2-fix) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -187,3 +187,66 @@ cargo test --offline -p musedesk-runtime --test p6_pool \
 - **R8（新观察，极低）**：空回复池现在进入全失败重试路径，每次重试都会再次 `Fanout` 记账 `planned-1` 并重派全部 worker（2 bot × 2 attempt 时多计 1 dispatch）；这是既有全失败池的重试语义（见 R3），非 R1 引入的新缺陷，但意味着一个持续返回空串的 Bot 会按 `max_attempts` 消耗派发预算。若后续想收紧，可在重试前对"配置/空回复类确定性失败"不做整池重试，或按剩余预算裁剪 worker。
 - **测试侧**：新测试 (b) 未断言空回复候选不入 `cache.json`（依赖 F1 的 `cacheable` 既有测试覆盖），也未断言 `node.pool_worker` 事件在 (b) 中的条数；非阻断，可在 P7 顺手补。
 
+
+## § rev4 — R2 修复增量复审（PASS）
+
+**结论：PASS。** R2 已修，实现与 README / VERIFICATION 描述一致；未发现新的阻断/中等问题。工作区 4 个未提交改动（`executor.rs` / `p6_pool.rs` / `rust/README.md` / `VERIFICATION.md`）保持原样，本次只改了 `REVIEW.md`（首行标记 + 本段）。H2 回退实验用 `/tmp` 备份还原，`sha256sum` 核对一致。
+
+### R2 核对（代码 + 测试）
+
+| 检查点 | 结论 | 证据 |
+|---|---|---|
+| `from_port` 分支覆盖 | **通过** | `executor.rs:447-465`。逐例：① 非空字符串 → `:451` `Some(s.clone())`；② 纯空白字符串 → guard `!s.trim().is_empty()` 不成立，不命中 Object 分支，落 `_ => None`（`:457`）→ 回退 `config.criteria`（`:459-465`）；③ 对象 `out` 非空 → `:452-456` `o.get("out")` → `value_to_text` → `filter(!trim().is_empty())` → `Some`；④ 对象只有 `text` → `o.get("out")` 为 `None` → `or_else(|| o.get("text"))` → `Some`；⑤ 对象两者都缺或为空串/空白 → `None` → 回退 config；⑥ `null` / 数字 / 布尔 → 既非 String 也非 Object → `_ => None` → 回退 config；⑦ 端口未接（`inputs.get("criteria")` 为 `None`）→ `_ => None` → 回退 config。 |
+| `value_to_text` 对非字符串字段 | **通过（已如实记录）** | `executor.rs:951-957`：`Null → ""`，其它非字符串走 `other.to_string()` → `{"out":42}` 得 `"42"`，再经 `split_keywords`（`:1031-1043`，长度 ≥2 保留）得关键词 `["42"]`，不是错误；与 `branch_if`（`:504`、`:513`）及 `candidate_texts`（`:1011`）的既有 `value_to_text` 用法一致。`VERIFICATION.md:482` 已如实写明「未专门测」。**合理。** |
+| 新测试图合法性（validate） | **通过** | 端口表 `domain.rs:175/178/179`：`MergeJudge` `criteria: Text`、`HumanGate` `in: Any / out: Any`、`Transform` `in: Text / out: Json`。`graph.rs:114-120` 允许 `from_ty != to_ty` 时任一端为 `Any`：`xform.out(Json) → gate.in(Any)` ✓、`gate.out(Any) → merge.criteria(Text)` ✓；`Transform.out` 的 Json 不能直连 Text，经 `HumanGate` 的 `Any` 中转是唯一合法路径，与 `p6_pool.rs:887-888` 注释和 VERIFICATION 描述一致。`update_project`（`projects.rs:206`）调用 `validate`，`set_graph`（`p6_pool.rs:152-160`）`unwrap` 通过 → 图合法。 |
+| gate 确实挡住 merge、approve 后走完 | **通过** | `resolve_inputs`（`graph.rs:390-408`）对上游 `WaitingHuman` 返回 `Blocked`；`p6_pool.rs:919-920` 断言 `gate = WaitingHuman`、`merge = Idle`。`human_decision("gate", true, …)` 走 `graph.rs:714-753`：gate → `Done`，`output = {"out": inputs["in"]}`（即 `xform` 的模板对象，经 `extract_port` `graph.rs:377-388` 取出 `out` 端口值），随后 `enqueue_ready` 放行 merge；`p6_pool.rs:921-922` 断言 `completed`。 |
+| (a) 真的命中回退 config | **通过** | `p6_pool.rs:905` 模板 `{"verdict":"x"}` → criteria 端口值 `{"verdict":"x"}`（无 `out`/`text`）→ 回退 config `"性能,安全"` → `keywords == ["性能","安全"]`；b1「这套方案只谈性能」命中 1，b2 0 分 → `out == "这套方案只谈性能"`、`score == 1`（`:924-930`）。 |
+| (b) 真的命中端口文本、任务文本不同 | **通过** | `p6_pool.rs:933` 模板 `{"out":"安全"}` → criteria 端口对象 `out = "安全"` → `keywords == ["安全"]`（若仍用 config 会是 `["性能","安全"]`，断言能区分）；b2「这套方案谈安全」1 分、b1 0 分 → `out == "这套方案谈安全"`、`score == 1`（`:950-952`）。任务文本 (a)「评审：挑一份方案」vs (b)「评审：再挑一份方案」**不同**；`cache_key`（`graph.rs:357-361`）对 node+inputs+role_salt 哈希，InputText 输出不同 → pool/merge 均不命中 (a) 的缓存。 |
+| 原有 judge / vote 测试仍绿 | **通过** | `pool_vote_picks_the_majority_and_judge_picks_by_criteria`（`p6_pool.rs:339`）、`judge_ignores_single_character_keywords`（`:783`）在 p6_pool 13 passed 中通过。 |
+| 文档与实现一致 | **通过** | `rust/README.md:37` 与 `:314` 均为 `13`；`:294-296` criteria 语义（非空字符串直接用；对象取 `out`/`text`，缺失或空、未接/其它类型回退 `config.criteria`）与 `executor.rs:450-465` 一致；`VERIFICATION.md:444-484` 的交付物 / 实测 / H2 表 / 缺口均与实测一致；总数 86 = 23+23+13+4+13+10。 |
+
+### 实际跑过的命令与结果
+
+```
+cd "E:/第二电脑/Muse desk/muse-desk/rust"
+cargo test --offline -p musedesk-core -p musedesk-runtime \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'
+→ EXIT=0
+  graph_flow 23 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 13 / runtime_flow 10
+  合计 86 passed, 0 failed（与 VERIFICATION 一致，p6_pool 12 → 13）
+
+node scripts/ui_smoke.mjs
+→ EXIT=0  "103 passed, 0 failed, 103 total"（一致）
+
+cargo check -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+→ EXIT=0  Finished `dev` profile in 18.42s（未跑完整 build / 启动真壳）
+```
+
+H2 回退实验（`cp executor.rs /tmp/executor.rs.rev4.bak` → 把 `executor.rs:450-465` 的 `from_port` 改回旧写法（对象 `o.get("out").or_else(|| o.get("text")).map(value_to_text).unwrap_or_default()`，不回退 config）→ 跑单测 → `cp` 还原 → `sha256sum` 核对 → 全量重跑）：
+
+```
+cargo test --offline -p musedesk-runtime --test p6_pool \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"' \
+  judge_uses_config_criteria
+→ EXIT=101  FAILED
+  test judge_uses_config_criteria_when_the_port_object_has_no_text ... FAILED
+  panicked at crates\musedesk-runtime\tests\p6_pool.rs:924:5:
+  assertion `left == right` failed: falls back to config.criteria:
+    {"keywords":[],"out":"这套方案只谈性能","score":0,"scores":[{"botId":"bot-3e8-0","score":0},{"botId":"bot-3e9-1","score":0}]}
+    left: Array []
+   right: Array [String("性能"), String("安全")]
+```
+
+与 `VERIFICATION.md:477` 的 H2 表逐字一致。还原后 `executor.rs` sha256 = `4cef14c899212fd0f4f6c8d4e1c384157f3af793aa3ced3f03ada868bc886ba2`，与备份一致（`diff -q` 无差异）；全量重跑 `cargo test` → EXIT=0，仍 86 绿（23/23/13/4/13/10）。`git status --short` 仅原有 4 个未提交改动 + 本次 `REVIEW.md`。
+
+### 残余风险 / 建议（均非阻断）
+
+- **R2 已关闭**：`merge_judge` 的 `criteria` 端口对象缺 `out`/`text` 时回退 `config.criteria`，有新测试 + H2 回退断言管住，README 表述已同步。
+- **R3（F4 残余）**：仍在，未动（全 unknown/disabled 的池子仍按 `Err` 走 reducer 重试，每次重试计 1 dispatch）。
+- **R4（F10 升级副作用）**：仍在，未动（`role_salt` 4 元组导致旧 `state.json`/`cache.json` 一次性失效）。
+- **R5（F2 边缘）**：仍在，未动（`load_state` 的 `max(project, state)` 不缩小上限）。
+- **R6（F5 残余）**：仍在，未动（循环内事件写失败仍整池 `Err` 重试，无独立断言）。
+- **R7（F7 残余）**：仍在，未动（`safe_component` 撞名未加短 hash）。
+- **R8（全失败重试记账）**：仍在，未动（全失败重试每次再记 `Fanout` `planned-1`）。
+- **R9（新观察，极低）**：`executor.rs:452-456` 的 `o.get("out").or_else(|| o.get("text"))` 在「`out` 存在但为 `null`/空串、`text` 非空」时不回落 `text`，直接回退 `config.criteria`（如 `{"out":null,"text":"安全"}` → 用 config 而非 `"安全"`）。与 `README.md:294-296`「缺失或空 → `config.criteria`」的表述不矛盾，但若想更贴合「取 `out` 或 `text`」，可先对 `out` 做非空过滤再 `or_else(text)`。
+- **测试侧（非阻断）**：新测试 (b) 未像 (a) 那样断言 approve 前 `gate = WaitingHuman` / `merge = Idle`；未专门覆盖空白字符串 / `null` / 数字 / 布尔 criteria 与 `{"out":42}`（实现读代码正确，`VERIFICATION.md:482` 已如实列出 `{"out":42}` 未测）。可在 P7 顺手补。

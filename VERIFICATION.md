@@ -440,3 +440,45 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 11s     EXIT=0
 - 空回复现在算 worker 失败：一个 Bot 返回空串会以 `status: "failed"` 进候选（不再有 `done + text:""`），下游 merge 跳过它；但**部分失败不入缓存**（F1 的 `cacheable`）意味着这类池子下次重跑会重派所有 worker —— 这是预期行为。
 - `merge_judge` 的 `criteria` 对象缺 `out`/`text` 时仍得空关键词（R2 未动）；tag 撞名（R7）未动；F5 无独立断言（见上一节）。
 - 其余 P6 缺口（顺序扇出、真壳未端到端实跑多 Bot 图、关键词评审、vote 严格相等、branch_if 单层键、transform 不转义、4 种 kind 不可执行、候选整体进 state/cache）仍在，见 P6 修复轮一节。
+
+# VERIFICATION — P6 R2 修复（merge_judge 的 criteria 端口对象缺字段时回退 config.criteria）
+
+## 交付物
+
+- `rust/crates/musedesk-runtime/src/executor.rs` `run_pure` 的 `MergeJudge` 分支：`criteria` 先算 `from_port: Option<String>` —— 非空字符串 `Some(s)`；对象取 `out` 或 `text` 后 `value_to_text` 再 `filter(|s| !s.trim().is_empty())`；其它/空 → `None`。`from_port.unwrap_or_else(|| node.config["criteria"])`：端口对象缺 `out`/`text`（或值为空）时回退 `config.criteria`，不再得空关键词把每个候选打成 0 分
+- `rust/crates/musedesk-runtime/tests/p6_pool.rs`：新增 `judge_uses_config_criteria_when_the_port_object_has_no_text`（12 → **13 tests**）。图：`in → pool → merge(MergeJudge, config criteria "性能,安全")`，另 `in → xform(Transform, template) → gate(HumanGate) → merge.criteria`（`Transform.out` 是 Json，只能经 `Any` 端口的 HumanGate 合法接到 Text 端口的 `criteria`）；`start` 后 gate `WaitingHuman`、merge `Idle`，`human_decision(approve)` 后放行
+  - (a) 模板 `{"verdict":"x"}`（无 out/text）→ 回退 config → `keywords == ["性能","安全"]`、`out == "这套方案只谈性能"`、`score == 1`
+  - (b) 模板 `{"out":"安全"}` → 用端口文本 → `keywords == ["安全"]`、`out == "这套方案谈安全"`、`score == 1`
+- `rust/README.md`：`criteria` 端口语义改写为「非空字符串直接用；对象取 `out`/`text`（缺失或空、端口未接/其它类型 → 回退 `config.criteria`）」；测试数 12 → 13
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     23 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\p6_pool.rs        13 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0   （合计 86）
+
+$ node scripts/ui_smoke.mjs
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 26s     EXIT=0
+```
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| H2 criteria 端口对象缺 `out`/`text` 时必须回退 `config.criteria`（R2） | `executor.rs` 的 `from_port` 逻辑 → 旧写法（对象 `o.get("out").or_else(|| o.get("text")).map(value_to_text).unwrap_or_default()`，不回退 config） | `judge_uses_config_criteria_when_the_port_object_has_no_text ... FAILED` / `panicked at p6_pool.rs:924` / `falls back to config.criteria: {"keywords":[],"out":"这套方案只谈性能","score":0,…}` / `left: Array []  right: Array [String("性能"), String("安全")]` | 回退逻辑由该断言管住（已还原） |
+
+还原后 Rust 86 tests 全绿、`103 passed, 0 failed`、`cargo build -p musedesk-desktop` EXIT=0。
+
+## 未验证 / 已知缺口（R2 修复后）
+
+- 端口 `criteria` 若接的是**对象且 `out` 为非字符串值**（如 `{"out":42}`）→ `value_to_text` 得 `"42"` 当关键词串（不是错误）；未专门测。
+- 残余 R3–R8 未动：tag 撞名（R7）、F5 无独立断言、全失败重试每次再计 `Fanout`（R8）等。

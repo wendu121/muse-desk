@@ -444,20 +444,25 @@ impl Executor {
                         candidate_count(inputs.get("candidates"))
                     ));
                 }
-                let criteria = match inputs.get("criteria") {
-                    Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                // R2: a port value only wins if it actually yields text; an object without
+                // `out`/`text` (or with an empty one) falls back to `config.criteria` instead of
+                // silently scoring every candidate 0.
+                let from_port: Option<String> = match inputs.get("criteria") {
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
                     Some(Value::Object(o)) => o
                         .get("out")
                         .or_else(|| o.get("text"))
                         .map(value_to_text)
-                        .unwrap_or_default(),
-                    _ => node
-                        .config
+                        .filter(|s| !s.trim().is_empty()),
+                    _ => None,
+                };
+                let criteria = from_port.unwrap_or_else(|| {
+                    node.config
                         .get("criteria")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .to_string(),
-                };
+                        .to_string()
+                });
                 let keys = split_keywords(&criteria);
                 // deterministic scoring: how many criteria keywords each reply mentions
                 let scored: Vec<(String, String, usize)> = picked

@@ -871,3 +871,83 @@ fn pool_worker_with_an_empty_reply_is_a_failed_candidate() {
     assert_eq!(runner.calls().len(), 4, "2 bots x 2 attempts");
     assert!(exec.state.failed);
 }
+
+/// R2: the `criteria` port only wins when it actually carries text — a JSON object without
+/// `out`/`text` (a Transform → HumanGate passthrough) falls back to `config.criteria` instead of
+/// scoring every candidate 0; an object carrying `out` uses that text.
+#[test]
+fn judge_uses_config_criteria_when_the_port_object_has_no_text() {
+    let dir = temp_dir("judge-criteria-port");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone()];
+    let project = create_project(&store, project_draft(ids.clone()), 2_000).unwrap();
+
+    // in → xform(Json) → gate(Any→Any) → merge.criteria ; the gate is the only way a JSON object
+    // can legally reach the Text-typed `criteria` port
+    let graph_with = |template: &str, task: &str| {
+        let mut g = pool_graph(
+            &ids,
+            NodeKind::MergeJudge,
+            json!({ "criteria": "性能,安全" }),
+            task,
+        );
+        g.nodes.push(node("xform", NodeKind::Transform, json!({ "template": template })));
+        g.nodes.push(node("gate", NodeKind::HumanGate, json!({})));
+        g.edges.push(edge(("in", "out"), ("xform", "in")));
+        g.edges.push(edge(("xform", "out"), ("gate", "in")));
+        g.edges.push(edge(("gate", "out"), ("merge", "criteria")));
+        g
+    };
+
+    // (a) port object `{"verdict":"x"}` has no out/text -> config.criteria ("性能,安全") is used
+    set_graph(&store, &project.id, graph_with("{\"verdict\":\"x\"}", "评审：挑一份方案"));
+    let runner = PoolRunner::new(
+        vec![
+            (&b1.id, Ok(&reply("这套方案只谈性能"))),
+            (&b2.id, Ok(&reply("这套方案什么都不谈"))),
+        ],
+        "unused",
+    );
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert_eq!(exec.state.runs["gate"].state, NodeState::WaitingHuman);
+    assert_eq!(exec.state.runs["merge"].state, NodeState::Idle, "the gate holds the merge");
+    exec.human_decision("gate", true, None, 3_500, &runner).unwrap();
+    assert!(exec.state.completed);
+    let judged = exec.state.runs["merge"].output.clone().unwrap();
+    assert_eq!(
+        judged["keywords"],
+        json!(["性能", "安全"]),
+        "falls back to config.criteria: {judged}"
+    );
+    assert_eq!(judged["out"], "这套方案只谈性能");
+    assert_eq!(judged["score"], 1);
+
+    // (b) port object `{"out":"安全"}` carries text -> that wins over the config criteria
+    set_graph(&store, &project.id, graph_with("{\"out\":\"安全\"}", "评审：再挑一份方案"));
+    let runner = PoolRunner::new(
+        vec![
+            (&b1.id, Ok(&reply("这套方案只谈性能"))),
+            (&b2.id, Ok(&reply("这套方案谈安全"))),
+        ],
+        "unused",
+    );
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(4_000, &runner).unwrap();
+    exec.human_decision("gate", true, None, 4_500, &runner).unwrap();
+    assert!(exec.state.completed);
+    let judged = exec.state.runs["merge"].output.clone().unwrap();
+    assert_eq!(judged["keywords"], json!(["安全"]), "{judged}");
+    assert_eq!(judged["out"], "这套方案谈安全");
+    assert_eq!(judged["score"], 1);
+}

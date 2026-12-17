@@ -34,7 +34,7 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
-    tests/p6_pool.rs                 # 12 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
+    tests/p6_pool.rs                 # 13 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
@@ -292,7 +292,8 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
     (keywords shorter than 2 chars are dropped — as substrings they matched almost everything),
     scores each body by keyword hits (case-insensitive), winner = highest (first wins ties) →
     `{ out, score, keywords, scores }`. `criteria` on the port: a non-empty string is used as
-    is, an object contributes its `out`/`text` field, otherwise `config.criteria`.
+    is; an object contributes its `out`/`text` field (if that is missing or blank, or the port
+    is not connected / carries something else, `config.criteria` is used instead).
   - all three merge nodes report `no usable candidates (<n> received, all failed or empty)` when
     nothing survives (the count is the number of candidates that arrived).
   - `branch_if` — `config.field` reads a key out of a JSON input (empty field = the whole text);
@@ -310,7 +311,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   `{task}-{tag}-{attempt}.md`. Both `task_id` and `tag` go through `safe_component`: unicode
   alphanumerics plus `-`/`_` are kept, everything else (including `/`, `\`, `.`, `:`, spaces)
   becomes `_`, empty → `_`, so a node id from the graph JSON cannot escape `artifacts/`.
-- Tests: `tests/p6_pool.rs` (12) + `graph_flow` +3 (`skipped_branch_sink_still_completes_the_project`,
+- Tests: `tests/p6_pool.rs` (13) + `graph_flow` +3 (`skipped_branch_sink_still_completes_the_project`,
   `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`),
   catalog test now pins the 10 executable kinds and the 4 inert ones; `p3_flow` pins
   `node.dispatched` before `node.completed` and `role_salt` tracking `private_memory`.
