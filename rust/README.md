@@ -204,9 +204,9 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 - `musedesk-core/src/catalog.rs` — `node_catalog()` / `kind_info(kind)` / `is_executable(kind)`:
   for every `NodeKind` (14) the palette gets `{ kind, label, inputs, outputs, executable,
   defaultConfig }`. Ports are derived from `domain::node_ports`, so the UI never hard-codes a
-  port table. `executable` is true only for `input_text` / `bot_chat` / `human_gate` / `output_file`
-  (the kinds the executor or reducer actually handles today); the other 10 are marked
-  "执行器未支持" in the palette.
+  port table. `executable` was true only for `input_text` / `bot_chat` / `human_gate` /
+  `output_file` in P5 (the other 10 were marked "执行器未支持"); P6 raises it to 10 kinds (see
+  below) and leaves `input_file` / `loop_map` / `trigger_schedule` / `subgraph` marked.
 - Shell command `graph_catalog` (registered in `main.rs`) returns `node_catalog()`.
 - `update_project { graph }` semantics (`projects.rs`): a **changed** graph drops `state.json`,
   sets `status = idle`, `dispatches = 0`, `completed_at = null` and appends a
@@ -237,11 +237,58 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   `validate`: ids / ports / direction / types / cycle, and drops `state` on a changed graph);
   103 assertions (52 new for P5).
 
-### Next (P6+)
+### P6 — multi-bot execution (`bot_pool` fan-out, `merge.*`, `branch_if`, `transform`)
 
-- `bot.pool` / `merge.*` / `branch.if` / `loop.map` / `trigger.*` execution: the reducer handles
-  them, the executor only runs `InputText` / `BotChat` / `OutputFile` (other kinds go to the
-  runner, which only accepts `BotChat`) — they can now be drawn but not run.
+- `executor.rs` `run_pool` — `BotPool` fans its `task` out to every bot in `config.botIds`
+  (falling back to `project.member_bot_ids` when the list is empty; duplicates dropped, declared
+  order kept). Each worker is dispatched as a **`BotChat`** request built by the new
+  `chat_request_for` (own role card / output format / private memory + project brief + rolling
+  summary + `task`/`context` inputs), so the existing `WebviewRunner` path works unchanged.
+  Workers run **sequentially** — one dispatch activates a real account webview and takes focus,
+  so overlapping them would fight over the stage and the reply DOM.
+  - per-worker reply → `finalize_reply(…, Some(bot_id), …)` writes
+    `artifacts/<pool>-<bot>-<attempt>.md` (`Store::write_artifact_tagged`) and emits
+    `node.pool_worker` (`bot_id` set, text `done (status=…, N chars)` / `failed: …`).
+  - node output: `{ out: [ { botId, name, status, done|failed, contract, text | error } ], candidates: […], ok, failed }`
+    — `out` is the array the merge nodes read.
+  - partial failure keeps the survivors (`status=failed` entries are skipped by the merges); only
+    an all-failed pool returns `Err("bot_pool <id>: all N worker(s) failed: …")` → `NodeFailed`
+    (reducer retries the whole pool up to `max_attempts`).
+  - fan-out charges the budget: new `GraphInput::Fanout { node_id, extra, now }` adds
+    `workers - 1` to `state.dispatches` (a 2-bot pool = 2 dispatches).
+- `run_pure` grows five deterministic evaluators (no runner, no LLM):
+  - `merge_concat` — joins the usable candidate bodies with `\n\n` → `{ out, count }`
+  - `merge_vote` — tallies trimmed bodies, winner = highest count (first-seen wins ties) →
+    `{ out: { winner, count, total, tally } }`
+  - `merge_judge` — splits `criteria` on whitespace / `,`/`，`/`;`/`；`/`、`/`|`/`/` into keywords,
+    scores each body by keyword hits (case-insensitive), winner = highest (first wins ties) →
+    `{ out, score, keywords, scores }`
+  - `branch_if` — `config.field` reads a key out of a JSON input (empty field = the whole text);
+    `config.equals` empty = truthy check, otherwise equality. Emits **only** the taken port
+    (`{ "true": … }` / `{ "false": … }`) so the untaken branch is `Skipped` downstream.
+  - `transform` — `config.template` with `{{in}}` substitution, parsed as JSON; empty template =
+    parse the input as JSON (fallback `{ "text": … }`) → `{ out }`.
+- `graph.rs` — `check_terminal` now treats a **`Skipped` sink** as settled (`Done | Skipped`):
+  before this, any graph with a `branch_if` could never reach `project.completed` (the untaken
+  sink stayed `Skipped` forever while nothing was running).
+- `catalog.rs` — `is_executable` now covers `bot_pool` / `merge_concat` / `merge_vote` /
+  `merge_judge` / `branch_if` / `transform` (10 of 14 kinds); `bot_pool` label is now
+  "Bot 池（扇出）" (it is sequential, not parallel).
+- `store.rs` — `write_artifact_tagged(project, task, tag, attempt, text)` →
+  `{task}-{tag}-{attempt}.md` (tag sanitised to `[A-Za-z0-9_-]`).
+- Tests: `tests/p6_pool.rs` (6) + `graph_flow` +2 (`skipped_branch_sink_still_completes_the_project`,
+  `fanout_input_charges_extra_dispatches_to_the_budget`), catalog test now pins the 10 executable
+  kinds and the 4 inert ones.
+
+### Next (P7+)
+
+- `input_file` / `loop_map` / `subgraph` / `trigger_schedule` execution: still reducer-only, the
+  palette marks them "执行器未支持" and they have no hard gate (a run fails in `WebviewRunner`
+  with `only BotChat nodes can be dispatched to a webview` after 2 attempts).
+- `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
+  a real parallel mode needs per-account headless webviews or a worker pool.
+- `merge_judge` is keyword scoring, not an LLM judge; a `judgeBotId` config that dispatches a
+  judge bot over the candidates is the natural next step.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.

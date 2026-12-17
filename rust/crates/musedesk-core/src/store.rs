@@ -116,6 +116,27 @@ impl Store {
         Ok(p)
     }
 
+    /// Like `write_artifact`, but names the file `{task_id}-{tag}-{attempt}.md`.
+    /// Used by fan-out nodes (`bot_pool`) so each worker keeps its own reply on disk.
+    pub fn write_artifact_tagged(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        tag: &str,
+        attempt: u32,
+        text: &str,
+    ) -> io::Result<PathBuf> {
+        let dir = self.project_dir(project_id).join("artifacts");
+        fs::create_dir_all(&dir)?;
+        let safe: String = tag
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let p = dir.join(format!("{task_id}-{safe}-{attempt}.md"));
+        atomic_write(&p, text.as_bytes())?;
+        Ok(p)
+    }
+
     pub fn write_summary(&self, project_id: &str, text: &str) -> io::Result<()> {
         let p = self.project_dir(project_id).join("summary.md");
         atomic_write(&p, text.as_bytes())

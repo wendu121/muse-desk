@@ -302,6 +302,13 @@ pub enum GraphInput {
         note: Option<String>,
         now: i64,
     },
+    /// A fan-out node (`BotPool`) already spent `extra` dispatches beyond the one the reducer
+    /// counted when it emitted `RunNode`. Keeps the dispatch budget honest for multi-bot nodes.
+    Fanout {
+        node_id: Id,
+        extra: u32,
+        now: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -523,7 +530,11 @@ fn check_terminal(graph: &Graph, st: &mut GraphState, cmds: &mut Vec<Command>, n
         .filter(|n| !graph.edges.iter().any(|e| e.from.node == n.id))
         .map(|n| n.id.as_str())
         .collect();
-    let all_sinks_done = sinks.iter().all(|s| st.runs[*s].state == NodeState::Done);
+    // a sink on an untaken branch port is `Skipped`; that still counts as settled, otherwise a
+    // graph with a branch_if would never reach `completed`
+    let all_sinks_done = sinks
+        .iter()
+        .all(|s| matches!(st.runs[*s].state, NodeState::Done | NodeState::Skipped));
     if all_sinks_done {
         st.completed = true;
         st.updated_at = now;
@@ -578,6 +589,12 @@ pub fn reduce_graph(graph: &Graph, state: &GraphState, input: &GraphInput) -> (G
             enqueue_ready(graph, &mut st, &mut cmds, *now);
         }
         GraphInput::Tick { .. } => {}
+        GraphInput::Fanout { extra, now, .. } => {
+            if *extra > 0 {
+                st.dispatches = st.dispatches.saturating_add(*extra);
+                st.updated_at = *now;
+            }
+        }
         GraphInput::NodeCompleted { node_id, output, now } => {
             let mut accepted = false;
             if let Some(r) = st.runs.get_mut(node_id) {

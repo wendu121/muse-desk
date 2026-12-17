@@ -264,3 +264,69 @@ UI 冒烟新增 52 条覆盖：建第二个 Bot；调色板 14 项 / 10 项 redu
 - `memberBotIds` 仅由画布写回时重算（`create_project` 时仍用表单里的单选 Bot）；改图后 `cache.json` 里的旧条目仍不回收。
 - 删掉一个节点再重新加同名节点（如删 `bot` 再加 `bot_chat` → 又是 `bot`）会复用旧的 `cache_key`（config 相同 + 输入相同 + salt 相同）→ 直接命中缓存，不重新派发；这是内容寻址缓存的预期行为，但 UI 上没有任何提示。
 - 无 `REVIEW.md`。
+
+# VERIFICATION — P6 (multi-bot execution: `bot_pool` fan-out + `merge.*` + `branch_if` + `transform`)
+
+## 交付物
+
+- `rust/crates/musedesk-runtime/src/executor.rs`
+  - `run_pool`：`BotPool` 按 `config.botIds`（空则退回 `project.member_bot_ids`，去重、保持声明顺序）逐个 Bot 派发；每个 worker 由新的 `chat_request_for` 组装成**普通 `BotChat` 请求**（该 Bot 自己的 role card / output format / private memory + project brief + rolling summary + `task`/`context`），所以 `WebviewRunner` 一行不改就能跑。worker **顺序执行**（每次派发都要激活真实账号 webview 并抢焦点，并发会互相踩舞台和回复 DOM）
+  - 每个 worker 的回复走 `finalize_reply(node, Some(bot_id), attempt, out)` → 产物 `artifacts/<pool>-<bot>-<attempt>.md`（`Store::write_artifact_tagged`），并发 `node.pool_worker` 事件（带 `bot_id`，text = `done (status=…, N chars)` / `failed: …`）
+  - 节点输出 `{ out: [{ botId, name, status: done|failed, contract, text | error }], candidates: […], ok, failed }`；`out` 就是 merge 节点读的候选数组
+  - 部分失败保留幸存者（merge 跳过 `status=failed`）；**全失败**才 `Err("bot_pool <id>: all N worker(s) failed: …")` → `NodeFailed`（reducer 按 `max_attempts` 整体重试，本测里 2 Bot × 2 次 = 4 次派发）
+  - 扇出计费：新 `GraphInput::Fanout { node_id, extra, now }` 把 `workers - 1` 加进 `state.dispatches`（2 Bot 的池子 = 2 次派发）
+  - `run_pure` 新增 5 个纯求值器（不派发、不调 LLM）：`merge_concat`（`\n\n` 拼接 → `{out,count}`）、`merge_vote`（trim 后计票，票高者胜、并列取先出现 → `{out:{winner,count,total,tally}}`）、`merge_judge`（`criteria` 按空白 / `,`/`，`/`;`/`；`/`、`/`|`/`/` 切词，按命中关键词数打分，高者胜、并列取先出现 → `{out,score,keywords,scores}`）、`branch_if`（`field` 从 JSON 输入取键，空 `field` 用整段文本；空 `equals` 做真值判断，否则相等比较；**只输出被选中的端口** `{"true":…}` / `{"false":…}`，未选分支下游 `Skipped`）、`transform`（`template` 里 `{{in}}` 替换后按 JSON 解析；空模板 = 直接解析输入，失败退化为 `{"text":…}` → `{out}`）
+  - `candidate_texts` / `split_keywords` 两个纯函数承载候选归一化与切词
+- `rust/crates/musedesk-core/src/graph.rs` — `GraphInput::Fanout` 变体 + reducer 分支；`check_terminal` 把 **`Skipped` 的 sink 也算落定**（`Done | Skipped`）——在此之前任何带 `branch_if` 的图都永远到不了 `project.completed`
+- `rust/crates/musedesk-core/src/catalog.rs` — `is_executable` 扩到 10 种（`bot_pool` / `merge_concat` / `merge_vote` / `merge_judge` / `branch_if` / `transform`）；`bot_pool` label 改为「Bot 池（扇出）」（是顺序执行，不是并行）
+- `rust/crates/musedesk-core/src/store.rs` — `write_artifact_tagged(project, task, tag, attempt, text)` → `{task}-{tag}-{attempt}.md`（tag 只留 `[A-Za-z0-9_-]`）
+- 测试：`rust/crates/musedesk-runtime/tests/p6_pool.rs`（6 tests）；`graph_flow.rs` +2（`skipped_branch_sink_still_completes_the_project`、`fanout_input_charges_extra_dispatches_to_the_budget`）；catalog 测试改为钉住 10 个可执行 kind 与 4 个未实现 kind
+- `rust/scripts/ui_smoke.mjs` — 假后端 `CATALOG` 同步 6 个 kind 的 `executable` + `bot_pool` label；断言「10 项 reducer-only」改为「4 项」
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     22 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\p6_pool.rs         6 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0
+
+$ node scripts/ui_smoke.mjs
+... (103 行 PASS，其中 P6: palette marks 4 reducer-only kinds)
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Compiling musedesk-core → musedesk-runtime → musedesk-desktop
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 42s     EXIT=0
+```
+
+`p6_pool` 覆盖：`in → bot_pool(b1,b2) → merge_concat → out` 跑完——runner 恰好被调 2 次且都是 `pool` 节点、bot 顺序 `[b1,b2]`、每次请求 `kind == BotChat`、两个 prompt 分别含各自角色卡（`你是主程` / `你是评审`）且都含任务文本（`写一份 README`）；`pool` 输出 `ok=2 failed=0`、`out[0] = {botId:b1,status:done,text:"甲的方案"}`；`merge` 输出 `"甲的方案\n\n乙的方案"`；`out-1.md` 含两段正文；`pool-<b1>-1.md` / `pool-<b2>-1.md` 各自落盘；两条 `node.pool_worker` 事件带 `bot_id`；`state.dispatches == 5`（4 节点 + 1 额外 worker）；项目 `Completed`。部分失败：`b2` 抛「回复超时」→ `pool` 仍 `Done`（`ok=1 failed=1`，`candidates[1].status=="failed"` 且带 error、`text==""`）、`merge` 只用幸存者 `"甲成功"`、`b2` 无产物、事件 text 以 `failed` 开头、项目仍 `Completed`。全失败：runner 被调 4 次（2 Bot × 2 次尝试）、`pool` `Failed` 且 error 含 `all 2 worker(s) failed` + 两个 bot 的错误、`merge`/`out` `Skipped`、项目 `Failed`。投票：三 Bot 两票 X 一票 Y → `winner=方案X, count=2, total=3, tally` 2 项；评审：`criteria="性能,安全"` 打分 `[1,2,0]`，`out` 为同时提到两个关键词的那条、`score=2`、`keywords=["性能","安全"]`（注意评审用另一段任务文本，否则池子命中缓存复用投票那轮的候选）。缓存 + 成员回退：`botIds: []` 时按项目成员 `[b1,b2]` 扇出；之后加一个无关 sink 重跑，runner 一次都没被调（池子 / merge / out 全部内容寻址命中）。分支/转换：`equals:"go"` 且输入 `go` → 输出 `{"true":"go"}`、`yes` Done、`no` Skipped、项目 `Completed`；输入 `stop` → `{"false":"stop"}`、`no` Done、`yes` Skipped；`transform` 模板 `{"n": {{in}}, "src": "in"}` + 输入 `42` → `{"n":42,"src":"in"}`。
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| E1 `Skipped` 的 sink 必须算落定（否则分支图永不完成） | `graph.rs` 里 `matches!(…, Done \| Skipped)` → `== Done` | `test skipped_branch_sink_still_completes_the_project ... FAILED` / `panicked at graph_flow.rs:383` / `a skipped sink must not keep the project running forever` / `test result: FAILED. 0 passed; 1 failed` | 该断言由这行管住（已还原） |
+| E2 扇出必须计入预算 | `executor.rs` 里 `let extra = bot_ids.len().saturating_sub(1) as u32;` → `let extra = 0u32;` | `pool_fans_out_to_every_bot_then_concat_writes_one_artifact ... FAILED` / `assertion left == right failed: pool charges every extra worker  left: 4  right: 5` | 预算断言有鉴别力（已还原） |
+| E3 每个 worker 必须用自己的 Bot 构造 prompt | `run_pool` 里 `chat_request_for(…, &b)` → `chat_request_for(…, self.bots.first().unwrap())` | `pool_fans_out… FAILED` / `left: ["bot-3e8-0", "bot-3e8-0"]  right: ["bot-3e8-0", "bot-3e9-1"]`（请求里的 bot_id 全变成第一个 Bot） | 请求确实是按循环里的 Bot 组装（已还原） |
+| E4 `merge_judge` 必须选命中最多关键词的那条 | `scored[i].2 > scored[best_idx].2` → `<` | `pool_vote_picks_the_majority_and_judge_picks_by_criteria ... FAILED` / `left: String("这套方案什么都不谈")  right: "这套方案谈性能和安全"` | 评审打分方向受该比较管住（已还原） |
+| E5 全失败的池子必须让节点失败（触发重试） | `if ok == 0 { return Err(…) }` → `if false && ok == 0 { … }` | `pool_all_failed_fails_the_node_after_retry_and_fails_the_project ... FAILED` / `assertion left == right failed: [("pool", "bot-3e8-0"), ("pool", "bot-3e9-1")]  left: 2  right: 4`（节点 Done，不再重试） | 全失败路径与重试次数受该守卫管住（已还原） |
+
+五次回退后均已还原（`graph.rs`、`executor.rs`），还原后 Rust 78 tests 全绿（22+23+13+4+6+10）、`103 passed, 0 failed`、`cargo build -p musedesk-desktop` EXIT=0。
+
+## 未验证 / 已知缺口
+
+- `bot_pool` 是**顺序**扇出：真壳里 N 个 Bot 会依次抢同一个舞台（每次 `activate_window` 都会 `show` + `set_focus`），一轮跑完才能看下一个；并行需要每账号独立无头 webview 或 worker 池，没做。
+- 真壳里没有实际跑过一次多 Bot 图：`WebviewRunner` 只被「能编译 + 启动」覆盖，`p6_pool` 用的是 `FakeRunner`。真正落到账号 webview 的路径（`run_pool` → `chat_request_for` → `WebviewRunner::run`）靠类型与 kind 断言（worker 请求 `kind == BotChat`）保证兼容，没有端到端实跑。
+- `merge_judge` 是**关键词命中打分**，不是 LLM 评审：`criteria` 里的词按空白 / 中英文逗号分号 / 顿号 / `|` / `/` 切开，全部不命中时取第一条；`criteria` 端口没接线时回退到节点 `config.criteria`。要真评审得加 `judgeBotId` 再派发一个 Bot（未做）。
+- `merge_vote` 是**整段文本严格相等**计票（trim 后），措辞略不同就算两票；没有相似度聚类。
+- `branch_if` 的 `field` 只支持一层键（JSON 对象顶层），不支持 `a.b` 路径；`equals` 空时按真值判断（非空且不等于 `false` / `0` / `null`）。
+- `transform` 的 `{{in}}` 是纯字符串替换：输入含 `"` / 换行而模板把 `{{in}}` 放在 JSON 字符串里时会产出非法 JSON（报 `transform: template is not valid JSON after substitution`），没有做 JSON 转义。
+- `input_file` / `loop_map` / `subgraph` / `trigger_schedule` 仍不可执行（调色板标「执行器未支持」但无硬闸，一跑会在 `WebviewRunner` 报 `only BotChat nodes can be dispatched to a webview`，重试 2 次后 Failed）。
+- 池子的候选（含正文）整体进 `state.json` 与 `cache.json`，长回复会让这两个文件变大；worker 的 `raw` 只在产物文件里。
+- 扇出计费只在池子跑完后一次性记账（`Fanout`），中途 `max_dispatches` 不会打断正在进行的扇出。
+- 上一轮遗留缺口仍在：画布 UI 冒烟走假后端、节点 id 不可改、无撤销重做、`memberBotIds` 仅画布写回时重算、无 `REVIEW.md`。

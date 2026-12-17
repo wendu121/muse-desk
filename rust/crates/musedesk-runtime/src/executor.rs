@@ -7,9 +7,11 @@
 //! - `RunNode`    -> cache lookup -> `NodeCached`; otherwise `NodeRunner::run` -> `NodeCompleted`
 //!   or `NodeFailed` (the reducer decides retry vs. fail and may queue follow-up commands)
 //!
-//! Pure node kinds (`InputText`, `OutputFile`) are evaluated here without a runner; `BotChat`
-//! builds the layered prompt via `assemble_prompt` and hands it to the runner, then parses the
-//! `## ARTIFACT` contract from the reply.
+//! Pure node kinds (`InputText`, `OutputFile`, `MergeConcat`, `MergeVote`, `MergeJudge`,
+//! `BranchIf`, `Transform`) are evaluated here without a runner; `BotChat` builds the layered
+//! prompt via `assemble_prompt` and hands it to the runner, then parses the `## ARTIFACT`
+//! contract from the reply. `BotPool` fans the task out to every configured bot — one `BotChat`
+//! dispatch per bot, sequentially — and emits the collected candidates as JSON for a merge node.
 //!
 //! Everything is synchronous: the Tauri shell runs `Executor` inside `spawn_blocking` and
 //! implements `NodeRunner` with a blocking bridge over `eval_with_callback`.
@@ -22,7 +24,7 @@ use musedesk_core::prompt::{assemble_prompt, PromptCtx};
 use musedesk_core::store::{atomic_write, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 fn input_now(input: &GraphInput) -> i64 {
@@ -34,7 +36,8 @@ fn input_now(input: &GraphInput) -> i64 {
         | GraphInput::NodeCompleted { now, .. }
         | GraphInput::NodeCached { now, .. }
         | GraphInput::NodeFailed { now, .. }
-        | GraphInput::HumanDecision { now, .. } => *now,
+        | GraphInput::HumanDecision { now, .. }
+        | GraphInput::Fanout { now, .. } => *now,
     }
 }
 
@@ -253,66 +256,37 @@ impl Executor {
             return self.chain(follow, runner);
         }
 
-        // 2. pure nodes (no runner)
-        if matches!(kind, NodeKind::InputText | NodeKind::OutputFile) {
-            let outcome = self.run_pure(node_id, kind, inputs, attempt);
-            let (st, follow) = match outcome {
-                Ok(value) => {
-                    self.cache.insert(cache_key, value.clone());
-                    reduce_graph(
-                        &self.project.graph,
-                        &self.state,
-                        &GraphInput::NodeCompleted {
-                            node_id: node_id.to_string(),
-                            output: value,
-                            now: self.now,
-                        },
-                    )
-                }
-                Err(err) => reduce_graph(
-                    &self.project.graph,
-                    &self.state,
-                    &GraphInput::NodeFailed {
-                        node_id: node_id.to_string(),
-                        error: err,
-                        now: self.now,
-                    },
-                ),
-            };
-            self.state = st;
-            return self.chain(follow, runner);
-        }
-
-        // 3. everything else goes through the runner
-        let outcome = match self.build_request(node_id, kind, inputs, attempt) {
-            Ok(req) => runner.run(&req),
-            Err(e) => Err(e),
+        // 2. execute: pure kinds compute locally, BotPool fans out, everything else is a runner call
+        let outcome: Result<Value, String> = match kind {
+            NodeKind::InputText
+            | NodeKind::OutputFile
+            | NodeKind::MergeConcat
+            | NodeKind::MergeVote
+            | NodeKind::MergeJudge
+            | NodeKind::BranchIf
+            | NodeKind::Transform => self.run_pure(node_id, kind, inputs, attempt),
+            NodeKind::BotPool => self.run_pool(node_id, inputs, attempt, runner),
+            _ => match self.build_request(node_id, kind, inputs, attempt) {
+                Ok(req) => runner
+                    .run(&req)
+                    .and_then(|out| self.finalize_output(node_id, kind, attempt, out)),
+                Err(e) => Err(e),
+            },
         };
 
         let (st, follow) = match outcome {
-            Ok(out) => match self.finalize_output(node_id, kind, attempt, out) {
-                Ok(value) => {
-                    self.cache.insert(cache_key, value.clone());
-                    reduce_graph(
-                        &self.project.graph,
-                        &self.state,
-                        &GraphInput::NodeCompleted {
-                            node_id: node_id.to_string(),
-                            output: value,
-                            now: self.now,
-                        },
-                    )
-                }
-                Err(err) => reduce_graph(
+            Ok(value) => {
+                self.cache.insert(cache_key, value.clone());
+                reduce_graph(
                     &self.project.graph,
                     &self.state,
-                    &GraphInput::NodeFailed {
+                    &GraphInput::NodeCompleted {
                         node_id: node_id.to_string(),
-                        error: err,
+                        output: value,
                         now: self.now,
                     },
-                ),
-            },
+                )
+            }
             Err(err) => reduce_graph(
                 &self.project.graph,
                 &self.state,
@@ -406,8 +380,287 @@ impl Executor {
                 }
                 Ok(json!({}))
             }
+            NodeKind::MergeConcat => {
+                let picked = candidate_texts(inputs.get("candidates"));
+                if picked.is_empty() {
+                    return Err("merge_concat: no usable candidates".into());
+                }
+                let joined = picked
+                    .iter()
+                    .map(|(_, t)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Ok(json!({ "out": joined, "count": picked.len() }))
+            }
+            NodeKind::MergeVote => {
+                let picked = candidate_texts(inputs.get("candidates"));
+                if picked.is_empty() {
+                    return Err("merge_vote: no usable candidates".into());
+                }
+                // tally by trimmed text; first-seen order decides ties
+                let mut tally: Vec<(String, u32)> = Vec::new();
+                for (_, text) in &picked {
+                    let key = text.trim().to_string();
+                    match tally.iter_mut().find(|(t, _)| *t == key) {
+                        Some((_, n)) => *n += 1,
+                        None => tally.push((key, 1)),
+                    }
+                }
+                let mut best = (tally[0].0.clone(), tally[0].1);
+                for (t, n) in &tally {
+                    if *n > best.1 {
+                        best = (t.clone(), *n);
+                    }
+                }
+                Ok(json!({
+                    "out": {
+                        "winner": best.0,
+                        "count": best.1,
+                        "total": picked.len(),
+                        "tally": tally.iter().map(|(t, n)| json!({ "text": t, "count": n })).collect::<Vec<_>>(),
+                    }
+                }))
+            }
+            NodeKind::MergeJudge => {
+                let picked = candidate_texts(inputs.get("candidates"));
+                if picked.is_empty() {
+                    return Err("merge_judge: no usable candidates".into());
+                }
+                let criteria = inputs
+                    .get("criteria")
+                    .map(value_to_text)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        node.config
+                            .get("criteria")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    });
+                let keys = split_keywords(&criteria);
+                // deterministic scoring: how many criteria keywords each reply mentions
+                let scored: Vec<(String, String, usize)> = picked
+                    .iter()
+                    .map(|(bot, text)| {
+                        let lower = text.to_lowercase();
+                        let hits = keys.iter().filter(|k| lower.contains(k.as_str())).count();
+                        (bot.clone(), text.clone(), hits)
+                    })
+                    .collect();
+                let mut best_idx = 0usize;
+                for i in 1..scored.len() {
+                    if scored[i].2 > scored[best_idx].2 {
+                        best_idx = i;
+                    }
+                }
+                Ok(json!({
+                    "out": scored[best_idx].1,
+                    "score": scored[best_idx].2,
+                    "keywords": keys,
+                    "scores": scored
+                        .iter()
+                        .map(|(b, _, s)| json!({ "botId": b, "score": s }))
+                        .collect::<Vec<_>>(),
+                }))
+            }
+            NodeKind::BranchIf => {
+                let raw = inputs.get("in").map(value_to_text).unwrap_or_default();
+                let field = node
+                    .config
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let equals = node
+                    .config
+                    .get("equals")
+                    .map(value_to_text)
+                    .unwrap_or_default();
+                let actual = if field.is_empty() {
+                    raw.trim().to_string()
+                } else {
+                    // `field` reads a key out of the JSON input; non-JSON input yields ""
+                    serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.get(&field).cloned())
+                        .map(|v| value_to_text(&v).trim().to_string())
+                        .unwrap_or_default()
+                };
+                let taken = if equals.trim().is_empty() {
+                    !actual.is_empty() && actual != "false" && actual != "0" && actual != "null"
+                } else {
+                    actual == equals.trim()
+                };
+                // only the taken port is present: the untaken branch is Skipped downstream
+                Ok(if taken {
+                    json!({ "true": raw })
+                } else {
+                    json!({ "false": raw })
+                })
+            }
+            NodeKind::Transform => {
+                let raw = inputs.get("in").map(value_to_text).unwrap_or_default();
+                let template = node
+                    .config
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if template.trim().is_empty() {
+                    let parsed = serde_json::from_str::<Value>(&raw)
+                        .unwrap_or_else(|_| json!({ "text": raw }));
+                    return Ok(json!({ "out": parsed }));
+                }
+                let filled = template.replace("{{in}}", &raw);
+                let parsed: Value = serde_json::from_str(&filled).map_err(|e| {
+                    format!("transform: template is not valid JSON after substitution: {e}")
+                })?;
+                Ok(json!({ "out": parsed }))
+            }
             other => Err(format!("node kind not handled by run_pure: {other:?}")),
         }
+    }
+
+    /// `BotPool`: fans the node's task out to every configured bot (one `BotChat` dispatch per
+    /// bot) and collects `{ botId, name, status, text | error }` candidates for a merge node.
+    ///
+    /// Workers run **sequentially**: each dispatch activates a real account webview and takes
+    /// focus, so overlapping them would fight over the stage and the reply DOM. The node fails
+    /// only when every worker fails; partial failures stay in the candidates as `status=failed`
+    /// and are skipped by the merge nodes.
+    fn run_pool<R: NodeRunner>(
+        &mut self,
+        node_id: &str,
+        inputs: &BTreeMap<String, Value>,
+        attempt: u32,
+        runner: &R,
+    ) -> Result<Value, String> {
+        let node = self
+            .project
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown node: {node_id}"))?;
+
+        let mut bot_ids: Vec<String> = node
+            .config
+            .get("botIds")
+            .or_else(|| node.config.get("bot_ids"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if bot_ids.is_empty() {
+            // no explicit roster -> fan out to the project members
+            bot_ids = self.project.member_bot_ids.clone();
+        }
+        if bot_ids.is_empty() {
+            return Err(format!(
+                "bot_pool {node_id}: no bots configured (config.botIds is empty and the project has no members)"
+            ));
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        bot_ids.retain(|b| seen.insert(b.clone()));
+
+        let mut candidates: Vec<Value> = Vec::new();
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for bid in &bot_ids {
+            let bot = self.bots.iter().find(|b| b.id == *bid).cloned();
+            let bot_name = bot.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+            let outcome: Result<Value, String> = match bot {
+                None => Err(format!("unknown bot {bid}")),
+                Some(b) if !b.enabled => Err(format!("bot {bid} is disabled")),
+                Some(b) => {
+                    let req =
+                        self.chat_request_for(node_id, &node.title, &node.config, inputs, attempt, &b);
+                    match runner.run(&req) {
+                        Ok(out) => self.finalize_reply(node_id, Some(bid), attempt, out),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match outcome {
+                Ok(value) => {
+                    ok += 1;
+                    let body = value
+                        .get("out")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let status = value
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.record_event_bot(
+                        "node.pool_worker",
+                        Some(node_id.to_string()),
+                        Some(bid.clone()),
+                        Some(format!("done (status={status}, {} chars)", body.chars().count())),
+                    )?;
+                    candidates.push(json!({
+                        "botId": bid,
+                        "name": bot_name,
+                        "status": "done",
+                        "contract": status,
+                        "text": body,
+                    }));
+                }
+                Err(err) => {
+                    failed += 1;
+                    errors.push(format!("{bid}: {err}"));
+                    self.record_event_bot(
+                        "node.pool_worker",
+                        Some(node_id.to_string()),
+                        Some(bid.clone()),
+                        Some(format!("failed: {err}")),
+                    )?;
+                    candidates.push(json!({
+                        "botId": bid,
+                        "name": bot_name,
+                        "status": "failed",
+                        "error": err,
+                        "text": "",
+                    }));
+                }
+            }
+        }
+
+        // the reducer counted one dispatch for this node; charge the extra workers too
+        let extra = bot_ids.len().saturating_sub(1) as u32;
+        if extra > 0 {
+            let (st, _) = reduce_graph(
+                &self.project.graph,
+                &self.state,
+                &GraphInput::Fanout {
+                    node_id: node_id.to_string(),
+                    extra,
+                    now: self.now,
+                },
+            );
+            self.state = st;
+        }
+
+        if ok == 0 {
+            return Err(format!(
+                "bot_pool {node_id}: all {failed} worker(s) failed: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(json!({
+            "out": candidates.clone(),
+            "candidates": candidates,
+            "ok": ok,
+            "failed": failed,
+        }))
     }
 
     fn build_request(
@@ -425,57 +678,29 @@ impl Executor {
             .find(|n| n.id == node_id)
             .ok_or_else(|| format!("unknown node: {node_id}"))?;
 
-        let mut bot_id = None;
-        let mut account_id = None;
-        let mut prompt = None;
-
-        match kind {
-            NodeKind::BotChat => {
-                let bid = node
-                    .config
-                    .get("botId")
-                    .or_else(|| node.config.get("bot_id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("node {node_id}: config.botId is required"))?;
-                let bot = self
-                    .bots
-                    .iter()
-                    .find(|b| b.id == bid)
-                    .ok_or_else(|| format!("node {node_id}: unknown bot {bid}"))?;
-                if !bot.enabled {
-                    return Err(format!("node {node_id}: bot {bid} is disabled"));
-                }
-
-                let task = inputs
-                    .get("task")
-                    .map(value_to_text)
-                    .unwrap_or_default();
-                let context = inputs.get("context").map(value_to_text).unwrap_or_default();
-                let artifacts: Vec<String> = if context.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![context]
-                };
-                let title = if node.title.trim().is_empty() {
-                    "任务"
-                } else {
-                    node.title.as_str()
-                };
-                let p = assemble_prompt(&PromptCtx {
-                    role_card: &bot.role_card,
-                    output_format: &bot.output_format,
-                    private_memory: &bot.private_memory,
-                    brief: &self.project.brief,
-                    rolling_summary: &self.project.rolling_summary,
-                    artifacts: &artifacts,
-                    task_title: title,
-                    task_brief: &task,
-                });
-                bot_id = Some(bot.id.clone());
-                account_id = Some(bot.account_id.clone());
-                prompt = Some(p);
+        if kind == NodeKind::BotChat {
+            let bid = node
+                .config
+                .get("botId")
+                .or_else(|| node.config.get("bot_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("node {node_id}: config.botId is required"))?;
+            let bot = self
+                .bots
+                .iter()
+                .find(|b| b.id == bid)
+                .ok_or_else(|| format!("node {node_id}: unknown bot {bid}"))?;
+            if !bot.enabled {
+                return Err(format!("node {node_id}: bot {bid} is disabled"));
             }
-            _ => {}
+            return Ok(self.chat_request_for(
+                node_id,
+                &node.title,
+                &node.config,
+                inputs,
+                attempt,
+                bot,
+            ));
         }
 
         Ok(NodeRequest {
@@ -486,10 +711,54 @@ impl Executor {
             config: node.config.clone(),
             inputs: inputs.clone(),
             attempt,
-            bot_id,
-            account_id,
-            prompt,
+            bot_id: None,
+            account_id: None,
+            prompt: None,
         })
+    }
+
+    /// Builds a `BotChat` dispatch for one bot: role card + output format + project brief +
+    /// rolling summary + the node's `task` / `context` inputs. Shared by `BotChat` nodes and
+    /// every `BotPool` worker.
+    fn chat_request_for(
+        &self,
+        node_id: &str,
+        title: &str,
+        config: &Value,
+        inputs: &BTreeMap<String, Value>,
+        attempt: u32,
+        bot: &Bot,
+    ) -> NodeRequest {
+        let task = inputs.get("task").map(value_to_text).unwrap_or_default();
+        let context = inputs.get("context").map(value_to_text).unwrap_or_default();
+        let artifacts: Vec<String> = if context.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![context]
+        };
+        let title = if title.trim().is_empty() { "任务" } else { title };
+        let prompt = assemble_prompt(&PromptCtx {
+            role_card: &bot.role_card,
+            output_format: &bot.output_format,
+            private_memory: &bot.private_memory,
+            brief: &self.project.brief,
+            rolling_summary: &self.project.rolling_summary,
+            artifacts: &artifacts,
+            task_title: title,
+            task_brief: &task,
+        });
+        NodeRequest {
+            project_id: self.project.id.clone(),
+            node_id: node_id.to_string(),
+            kind: NodeKind::BotChat,
+            title: title.to_string(),
+            config: config.clone(),
+            inputs: inputs.clone(),
+            attempt,
+            bot_id: Some(bot.id.clone()),
+            account_id: Some(bot.account_id.clone()),
+            prompt: Some(prompt),
+        }
     }
 
     fn finalize_output(
@@ -500,43 +769,71 @@ impl Executor {
         out: NodeOutput,
     ) -> Result<Value, String> {
         match kind {
-            NodeKind::BotChat => {
-                let raw = out
-                    .raw
-                    .clone()
-                    .or_else(|| out.value.get("out").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
-                let contract = out
-                    .contract
-                    .clone()
-                    .unwrap_or_else(|| parse_output_contract(&raw));
-                if !contract.raw.trim().is_empty() {
-                    let path = self
-                        .store
-                        .write_artifact(&self.project.id, node_id, attempt, &contract.raw)
-                        .map_err(|e| e.to_string())?;
-                    self.record_event(
-                        "node.artifact",
-                        Some(node_id.to_string()),
-                        Some(path.to_string_lossy().to_string()),
-                    )?;
-                }
-                Ok(json!({
-                    "out": contract.body,
-                    "raw": contract.raw,
-                    "status": contract.status,
-                    "files": contract.files,
-                    "diff": contract.diff,
-                }))
-            }
+            NodeKind::BotChat => self.finalize_reply(node_id, None, attempt, out),
             _ => Ok(out.value),
         }
+    }
+
+    /// Parses one bot reply, writes its raw text to an artifact and returns the `BotChat` output
+    /// value (`{ out, raw, status, files, diff }`). `tag` (the worker bot id) selects the
+    /// `{node}-{tag}-{attempt}.md` artifact name used by `bot_pool` fan-out.
+    fn finalize_reply(
+        &mut self,
+        node_id: &str,
+        tag: Option<&str>,
+        attempt: u32,
+        out: NodeOutput,
+    ) -> Result<Value, String> {
+        let raw = out
+            .raw
+            .clone()
+            .or_else(|| out.value.get("out").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        let contract = out
+            .contract
+            .clone()
+            .unwrap_or_else(|| parse_output_contract(&raw));
+        if !contract.raw.trim().is_empty() {
+            let path = match tag {
+                Some(t) => {
+                    self.store
+                        .write_artifact_tagged(&self.project.id, node_id, t, attempt, &contract.raw)
+                }
+                None => {
+                    self.store
+                        .write_artifact(&self.project.id, node_id, attempt, &contract.raw)
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            self.record_event(
+                "node.artifact",
+                Some(node_id.to_string()),
+                Some(path.to_string_lossy().to_string()),
+            )?;
+        }
+        Ok(json!({
+            "out": contract.body,
+            "raw": contract.raw,
+            "status": contract.status,
+            "files": contract.files,
+            "diff": contract.diff,
+        }))
     }
 
     fn record_event(
         &mut self,
         kind: &str,
         node_id: Option<String>,
+        text: Option<String>,
+    ) -> Result<(), String> {
+        self.record_event_bot(kind, node_id, None, text)
+    }
+
+    fn record_event_bot(
+        &mut self,
+        kind: &str,
+        node_id: Option<String>,
+        bot_id: Option<String>,
         text: Option<String>,
     ) -> Result<(), String> {
         self.event_seq += 1;
@@ -546,7 +843,7 @@ impl Executor {
             ts: self.now,
             kind: kind.to_string(),
             task_id: node_id,
-            bot_id: None,
+            bot_id,
             text,
         };
         self.store
@@ -580,4 +877,67 @@ fn value_to_text(v: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Reads the `candidates` port of a merge node into `(botId, text)` pairs.
+///
+/// Accepts the `bot_pool` output shape (array of `{ botId, status, text }`), an object carrying
+/// a `candidates` array, plain strings, or a single candidate object. `status = failed` entries
+/// and empty texts are dropped, so a partially failed pool still merges the replies that landed.
+fn candidate_texts(v: Option<&Value>) -> Vec<(String, String)> {
+    let items: Vec<Value> = match v {
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::Object(o)) => match o.get("candidates") {
+            Some(Value::Array(a)) => a.clone(),
+            _ => vec![Value::Object(o.clone())],
+        },
+        Some(Value::String(s)) => vec![Value::String(s.clone())],
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Value::String(s) => {
+                if !s.trim().is_empty() {
+                    out.push((String::new(), s));
+                }
+            }
+            Value::Object(o) => {
+                if o.get("status").and_then(Value::as_str) == Some("failed") {
+                    continue;
+                }
+                let text = o
+                    .get("text")
+                    .or_else(|| o.get("out"))
+                    .map(value_to_text)
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let bot = o
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                out.push((bot, text));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Splits a `merge_judge` criteria string into lowercased keywords
+/// (whitespace, `,`/`，`, `;`/`；`, `、`, `|`, `/`).
+fn split_keywords(criteria: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for part in criteria.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '、' | '|' | '/')
+    }) {
+        let k = part.trim().to_lowercase();
+        if !k.is_empty() && !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys
 }

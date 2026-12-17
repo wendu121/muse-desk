@@ -22,7 +22,8 @@ pub struct NodeKindInfo {
     pub label: String,
     pub inputs: Vec<PortInfo>,
     pub outputs: Vec<PortInfo>,
-    /// `true` when `Executor` can dispatch this kind today (pure nodes, BotChat, HumanGate).
+    /// `true` when `Executor` can run this kind today: pure nodes, BotChat, BotPool, the merge
+    /// nodes, branch/transform, and HumanGate (reducer-driven).
     pub executable: bool,
     pub default_config: Value,
 }
@@ -31,7 +32,16 @@ pub struct NodeKindInfo {
 pub fn is_executable(kind: NodeKind) -> bool {
     matches!(
         kind,
-        NodeKind::InputText | NodeKind::OutputFile | NodeKind::BotChat | NodeKind::HumanGate
+        NodeKind::InputText
+            | NodeKind::OutputFile
+            | NodeKind::BotChat
+            | NodeKind::BotPool
+            | NodeKind::MergeConcat
+            | NodeKind::MergeVote
+            | NodeKind::MergeJudge
+            | NodeKind::BranchIf
+            | NodeKind::Transform
+            | NodeKind::HumanGate
     )
 }
 
@@ -41,7 +51,7 @@ fn label(kind: NodeKind) -> &'static str {
         InputText => "任务输入",
         InputFile => "文件输入",
         BotChat => "Bot 对话",
-        BotPool => "Bot 池（并行）",
+        BotPool => "Bot 池（扇出）",
         MergeConcat => "合并·拼接",
         MergeVote => "合并·投票",
         MergeJudge => "合并·评审",

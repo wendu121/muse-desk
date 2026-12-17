@@ -333,6 +333,88 @@ fn branch_skips_untaken_port() {
 }
 
 #[test]
+fn skipped_branch_sink_still_completes_the_project() {
+    let g = Graph {
+        nodes: vec![
+            node("n1", NodeKind::InputText),
+            node("n2", NodeKind::BranchIf),
+            node("n3", NodeKind::OutputFile),
+            node("n4", NodeKind::OutputFile),
+        ],
+        edges: vec![
+            edge(("n1", "out"), ("n2", "in")),
+            edge(("n2", "true"), ("n3", "content")),
+            edge(("n2", "false"), ("n4", "content")),
+        ],
+    };
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, _) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "ok" }),
+            now: 2,
+        },
+    );
+    let (st3, cmds) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::NodeCompleted {
+            node_id: "n2".into(),
+            output: json!({ "true": "go" }),
+            now: 3,
+        },
+    );
+    assert_eq!(run_node_ids(&cmds), vec!["n3"]);
+    assert!(!st3.completed, "n3 is still running");
+    // n3 done -> n4 stays Skipped -> every sink is settled -> project completes
+    let (st4, cmds) = reduce_graph(
+        &g,
+        &st3,
+        &GraphInput::NodeCompleted {
+            node_id: "n3".into(),
+            output: json!({}),
+            now: 4,
+        },
+    );
+    assert_eq!(st4.runs["n4"].state, NodeState::Skipped);
+    assert!(st4.completed, "a skipped sink must not keep the project running forever");
+    assert!(event_kinds(&cmds).contains(&"project.completed".to_string()));
+}
+
+#[test]
+fn fanout_input_charges_extra_dispatches_to_the_budget() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, cmds) = reduce_graph(
+        &g,
+        &st0,
+        &GraphInput::Fanout {
+            node_id: "n2".into(),
+            extra: 2,
+            now: 7,
+        },
+    );
+    assert_eq!(st1.dispatches, 2);
+    assert_eq!(st1.updated_at, 7);
+    assert!(cmds.is_empty());
+    // extra 0 is a no-op (single-worker pool)
+    let (st2, _) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::Fanout {
+            node_id: "n2".into(),
+            extra: 0,
+            now: 8,
+        },
+    );
+    assert_eq!(st2.dispatches, 2);
+    assert_eq!(st2.updated_at, 7);
+}
+
+#[test]
 fn validation_rejects_cycles_and_bad_ports() {
     // cycle between two bot nodes
     let cyclic = Graph {
@@ -619,13 +701,34 @@ fn catalog_covers_every_kind_and_mirrors_ports() {
         assert!(!info.label.is_empty());
     }
 
-    // the executor handles exactly these four kinds today
+    // the executor handles exactly these ten kinds today (P6 added pool + merges + branch/transform)
     let exec: Vec<&str> = cat
         .iter()
         .filter(|c| c.executable)
         .map(|c| c.kind.as_str())
         .collect();
-    assert_eq!(exec, vec!["input_text", "bot_chat", "human_gate", "output_file"]);
+    assert_eq!(
+        exec,
+        vec![
+            "input_text",
+            "bot_chat",
+            "bot_pool",
+            "merge_concat",
+            "merge_vote",
+            "merge_judge",
+            "branch_if",
+            "human_gate",
+            "transform",
+            "output_file"
+        ]
+    );
+    // the four kinds still unimplemented stay visible in the palette but marked
+    let inert: Vec<&str> = cat
+        .iter()
+        .filter(|c| !c.executable)
+        .map(|c| c.kind.as_str())
+        .collect();
+    assert_eq!(inert, vec!["input_file", "loop_map", "trigger_schedule", "subgraph"]);
 
     let bot = cat.iter().find(|c| c.kind == "bot_chat").unwrap();
     assert_eq!(bot.label, "Bot 对话");
