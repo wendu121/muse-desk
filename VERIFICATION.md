@@ -713,3 +713,42 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 34s     EXIT=0
 - `loop_map` 段：`list` 实为任意 JSON 数组（非字符串元素 `to_string()`），非数组错误串带 `, got <value>`。
 
 代码文件 sha256 未变（executor `4cb6c8bb…`、store `56e06bad…`、catalog `fedca274…`），106 tests / 103 ui_smoke 结论不受影响。复审其余非阻断观察（`transform`/`loop_map` 串行 replace 可二次替换、`input_file` 出端口 `file` 与 `transform`/`bot_chat` 端口类型不通、`subgraph` 用 fresh state 会覆盖子项目 `state.json` 且每次重跑、`p7_kinds.rs:193` 的 `/etc/passwd` 用例 Windows-only、`run_judge` 每次写 `artifacts/<mergeNodeId>-<attempt>.md`）保留为已知项，未改。
+
+# VERIFICATION — P7 收口：Rust CI + release 指向 Tauri（缺口头条第 14 项）
+
+## 交付物
+
+- **新增 `.github/workflows/rust-ci.yml`**（push main / PR / `workflow_dispatch`，paths 过滤 `rust/**`）
+  - `rust-tests` 矩阵 `windows-latest` + `ubuntu-latest`：`actions/setup-node@v4` (22)、`dtolnay/rust-toolchain@stable`、`Swatinem/rust-cache@v2`（`workspaces: rust`）→ `cargo test --locked -p musedesk-core -p musedesk-runtime` → `node rust/scripts/ui_smoke.mjs`
+  - `desktop-build`（`windows-latest`）：`cargo build --locked -p musedesk-desktop`（`frontendDist: "ui"` 编译期嵌入，顺带验证壳链接当前 core/runtime），上传 `rust/target/debug/musedesk-desktop.exe`
+- **`.github/workflows/release.yml`**：保留 Electron 两个 job，新增 `build-tauri-windows`（`cargo build --locked --release -p musedesk-desktop` → `release/MuseDesk-Tauri-<tag>-win-x64.exe` → artifact `musedesk-tauri-windows`），`publish-release` 的 `needs` 加上它（`merge-multiple` 会把该 exe 一起挂到 GitHub Release）。`bundle.active` 仍 false：无安装器/签名
+- **`rust/scripts/ui_smoke.mjs`**：浏览器发现改为 `CHROME_PATH` / `CHROME_BIN` → Windows Chrome/Edge → macOS Chrome/Edge → Linux `google-chrome` / `google-chrome-stable` / `chromium` / `chromium-browser` / `microsoft-edge` / `/snap/bin/chromium`；Linux 追加 `--no-sandbox`（ubuntu-24.04 runner 的 AppArmor userns 限制）；找不到浏览器时报 `set CHROME_PATH`
+- **`rust/crates/musedesk-runtime/tests/p7_kinds.rs`**：`input_file` 的 `abs` 用例改为平台相关（Windows `C:/Windows/win.ini`，其它 `/etc/passwd`）并断言 `must be relative to the project directory`——原用例 `/etc/passwd` 在 Linux 上是绝对路径、报的是 `must be relative…`，断言 `must stay inside…` 会挂（Windows 上它走的是 `RootDir` 分支，所以本地一直绿）
+- **`rust/README.md`**：Build & test 段补 CI 说明（两个 workflow 的 job 与行为）
+- 未改：任何 `musedesk-core` / `musedesk-runtime` 源码（executor sha256 仍 `4cb6c8bb…`）
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+graph_flow 25 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 22 / p7_kinds 9 / runtime_flow 10
+EXIT=0   （合计 106）
+
+$ node rust/scripts/ui_smoke.mjs
+103 passed, 0 failed, 103 total        EXIT=0
+```
+
+未在 GitHub Actions 上实跑（本地无法触发远程 runner）；YAML 无本地解析器（无 pyyaml / js-yaml / ruby），靠人工核对缩进与键名。`ubuntu-latest` 上的 `cargo test` 预期通过（core/runtime 无系统依赖，`p7_kinds` 的平台相关断言已修）；`ui_smoke` 在 ubuntu 上依赖 runner 预装的 `/usr/bin/google-chrome`，未实测。
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| CI 修好的 `abs` 用例必须走 `is_absolute()` 分支 | `executor.rs` 删掉 `if p.is_absolute() { return Err("path {rel} must be relative to the project directory") }` | `input_file_reads_a_project_relative_file_and_rejects_escapes ... FAILED` / `panicked at p7_kinds.rs:214` / `abs: input_file src: path C:/Windows/win.ini must stay inside the project directory` | 平台相关的 `abs` 用例确实钉住 `is_absolute` 分支（已还原，sha256 `4cb6c8bb…` identical=True） |
+
+## 未验证 / 已知缺口（本轮后）
+
+- **两个 workflow 未在 GitHub Actions 上实跑**（本地无法触发）；`ubuntu-latest` 的 `ui_smoke`（预装 Chrome 路径、`--no-sandbox` 是否够）、`Swatinem/rust-cache@v2` 的 `workspaces: rust` 行为、`cargo test --locked` 在 CI 默认 crates.io 源的解析均未验证。
+- `release.yml` 的 Tauri 产物是**裸 exe**（`bundle.active: false`），没有 NSIS/MSI 安装器、没有签名、没有自动更新；Electron 的安装器 job 仍在，两套产物并存。
+- `desktop-build` job 只跑 `windows-latest`：Linux Tauri 构建需要的系统依赖（`libwebkit2gtk-4.1-dev` 等）未写进 CI。
+- 其余 P7 缺口（真壳端到端、`input_file` 端口类型、UI 缺新 kind 控件、无取消、`subgraph` 覆盖子项目 state、`merge_vote` 严格相等、cache/events 无上限、无退避、`state.json` 无锁、P2 遗留）不变。

@@ -80,9 +80,44 @@ jobs:
             release/MuseDesk-*-mac-*.dmg
             release/MuseDesk-*-mac-*.zip
 
+  build-tauri-windows:
+    name: Build Tauri shell (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      # bundle.active is false in rust/apps/desktop/tauri.conf.json, so this is the raw shell
+      # binary (no installer yet). ui/ is embedded at compile time via frontendDist.
+      - name: Build Tauri desktop shell
+        working-directory: rust
+        run: cargo build --locked --release -p musedesk-desktop
+
+      - name: Stage the Tauri binary
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p release
+          cp rust/target/release/musedesk-desktop.exe "release/MuseDesk-Tauri-${TAG_NAME:-dev}-win-x64.exe"
+
+      - name: Upload Tauri artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: musedesk-tauri-windows
+          path: release/MuseDesk-Tauri-*-win-x64.exe
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-tauri-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 

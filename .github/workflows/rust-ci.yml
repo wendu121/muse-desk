@@ -1,0 +1,78 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-ci.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-tests:
+    name: Rust tests + UI smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: cargo test (musedesk-core + musedesk-runtime)
+        working-directory: rust
+        run: cargo test --locked -p musedesk-core -p musedesk-runtime
+
+      # Loads the real ui/ files in headless Chrome against a fake __TAURI__ backend.
+      # Browser discovery: CHROME_PATH / CHROME_BIN, then Chrome/Edge/Chromium defaults
+      # (ubuntu-latest ships google-chrome at /usr/bin/google-chrome).
+      - name: UI smoke (headless Chrome)
+        run: node rust/scripts/ui_smoke.mjs
+
+  desktop-build:
+    name: Tauri desktop build (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      # frontendDist = "ui" is embedded at compile time, so this also proves the shell links
+      # against the current core/runtime. WebView2 is preinstalled on windows-latest.
+      - name: cargo build -p musedesk-desktop
+        working-directory: rust
+        run: cargo build --locked -p musedesk-desktop
+
+      - name: Upload debug exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: musedesk-desktop-debug-windows
+          path: rust/target/debug/musedesk-desktop.exe
+          if-no-files-found: error

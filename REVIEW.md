@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev8: p7-gap-close) -->
+<!-- reviewed-by: independent-subagent (rev9: p7-ci) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -517,3 +517,64 @@ cargo build -p musedesk-desktop --offline --config '…tuna…' | tail -3
 
 （E10 未复跑、`p7_kinds.rs` 里 `subgraph` 深度/递归相关只做了代码走查；其余 E1–E15 的还原哈希与 `VERIFICATION.md` 末尾记录的 `4cb6c8bb…` / `56e06bad…` / `fedca274…` 一致，本轮我自己复跑的 4 个实验全部字节还原。）
 
+
+## § rev9 — P7 收口（Rust CI + release 指向 Tauri）复审
+
+**结论：PASS。** 5 个文件的改动逐 hunk 读完；两个 workflow 的 YAML 按行核对，未发现缩进/键名/`${{ }}`/glob 路径问题；`cargo test` 106 绿、`ui_smoke` 103 绿（从仓库根执行）与 `VERIFICATION.md` 一致；唯一一条对照实验（E9-CF）精确复现，输出与表逐字相同，还原后 `executor.rs` sha256 `4cb6c8bb…` 与备份 `cmp` 字节一致。未发现阻断或中等问题，新发现均为非阻断观察（见末节）。本轮只改了 `REVIEW.md`（首行标记 + 本段），未 `git add` / `commit` / `push`，未留下任何其他文件的改动。
+
+### 实测（本轮独立跑的）
+
+```
+cd "E:/第二电脑/Muse desk/muse-desk/rust"
+cargo test --offline -p musedesk-core -p musedesk-runtime \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'
+→ EXIT=0
+  graph_flow 25 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 22 / p7_kinds 9 / runtime_flow 10
+  = 106 passed, 0 failed（与 VERIFICATION 一致）
+
+cd "E:/第二电脑/Muse desk/muse-desk"        # 注意：从仓库根跑，不是 rust/
+node rust/scripts/ui_smoke.mjs 2>&1 | tail -3
+→ EXIT=0  "103 passed, 0 failed, 103 total"
+
+cargo metadata --locked --offline --format-version 1 > /dev/null   → EXIT=0（lockfile 与 manifest 同步）
+cargo check --locked --offline -p musedesk-desktop                 → EXIT=0  Finished `dev` profile in 18.70s
+```
+
+### 对照抽查（E9-CF 复现 + 还原）
+
+| 项 | 实测 |
+|---|---|
+| 备份 | `cp executor.rs /tmp/executor.rs.rev9.bak`；sha256 = `4cb6c8bbdc01ff7d9df63a1dbd8766a534e2fda85fe9c7778578c1aca0117a2d`（与 VERIFICATION 记的 `4cb6c8bb…` 一致） |
+| 回退 | 删掉 `resolve_project_path`（`executor.rs:760-762`）的 `if p.is_absolute() { return Err(format!("path {rel} must be relative to the project directory")); }` 三行 |
+| 结果 | `cargo test --offline -p musedesk-runtime --test p7_kinds` → **EXIT=101**：`input_file_reads_a_project_relative_file_and_rejects_escapes ... FAILED`，`panicked at crates\musedesk-runtime\tests\p7_kinds.rs:214:9: abs: input_file src: path C:/Windows/win.ini must stay inside the project directory`，`8 passed; 1 failed` —— 行号 214、文案、`C:/Windows/win.ini` 与 VERIFICATION 表逐字一致 |
+| 还原 | `cp` 回备份 → sha256 仍 `4cb6c8bb…`、`cmp` 无差异（`CMP_IDENTICAL`）；全量重跑 `cargo test` → EXIT=0，仍 106 绿（25/23/13/4/22/9/10） |
+
+`git diff --stat -- 'rust/crates/*/src'` 为空；`rust/crates/musedesk-runtime/src/executor.rs` sha256 = `4cb6c8bb…`（claims 5 成立）。
+
+### YAML 核对
+
+- **`rust-ci.yml`**：`name` / `on`（`push.branches: [main]` + 两条 `paths`、`pull_request.paths`、`workflow_dispatch`）/ `permissions: contents: read` / `concurrency` 结构合法；默认分支确为 `main`（`git symbolic-ref --short HEAD` = main，`origin/HEAD -> origin/main`），push 触发能命中。`jobs.rust-tests` 的 `strategy.fail-fast: false` + `matrix.os: [windows-latest, ubuntu-latest]` 写法正确，steps 4/6 空格缩进、`working-directory: rust`、`uses`/`with` 层级都对；`cat -A` 确认无 tab、无 CR。
+- **`desktop-build`**：`cargo build --locked -p musedesk-desktop`（`working-directory: rust`）；上传路径 `rust/target/debug/musedesk-desktop.exe` 是相对 `GITHUB_WORKSPACE`（不受上一步 `working-directory` 影响），与构建产物位置一致；`if-no-files-found: error` ✓；artifact 名 `musedesk-desktop-debug-windows` 与 release.yml 三个都不撞。
+- **`release.yml`**：`build-tauri-windows` 插在 `build-macos` 与 `publish-release` 之间，job 键 2 空格 / `steps` 4 / step 项 6，缩进与既有 job 一致（`awk … | cat -A` 逐行核过）；`shell: bash` 在 windows-latest 合法（Git Bash）；staging 步骤在仓库根 `mkdir -p release && cp rust/target/release/musedesk-desktop.exe "release/MuseDesk-Tauri-${TAG_NAME:-dev}-win-x64.exe"`，与上传 glob `release/MuseDesk-Tauri-*-win-x64.exe` 匹配，`if-no-files-found: error` ✓；artifact 名 `musedesk-tauri-windows` 与 `musedesk-windows` / `musedesk-macos` 不撞；`publish-release.needs` 已加上它，`download-artifact@v4` 的 `merge-multiple: true` 会把它与 Electron 产物一起平铺到 `release-assets/`，再由 `files: release-assets/*` 挂到 Release（文件名互不冲突）。Electron 两个 job 零改动，`publish-release` 只改了 `needs` 一行（`git diff` 确认）。
+- **`${{ }}`**：`${{ matrix.os }}` / `${{ github.ref }}` / `${{ github.ref_name }}` 用法正确；`${TAG_NAME:-dev}` 是 bash 默认值语法（在 `shell: bash` 步骤内），不是 GH 表达式，正确。
+- **`--locked` 可行性（E 项）**：`cargo metadata --locked --offline` EXIT=0 → `rust/Cargo.lock`（已入库，`git ls-files` 确认，`version = 4`）与 manifest 同步；lock 里 403 个包全部是 `registry+https://github.com/rust-lang/crates.io-index`（无 git/path 变体源），CI 用默认 crates.io 解析不会触发 `--locked` 失败；本机 tuna 镜像下 `cargo check --locked -p musedesk-desktop` 也 EXIT=0，说明桌面壳的 tauri 依赖同样在 lock 里。
+
+### Linux 风险核对（D 项）
+
+- **平台相关断言**：全仓 grep（`C:/`、反斜杠、`\r\n`、`cfg(`、`std::os::`、`Command::new`、`is_absolute`）只命中两处：`p7_kinds.rs:194`（本次已改的 `cfg!(windows)` 分支）与 `runtime_flow.rs:161`（`PathBuf::from("C:/data/musedesk")` 只做 `join` 后 `assert_eq`，不碰文件系统，Linux 同样通过）。src/tests 里没有任何 `#[cfg(...)]` / `std::os::*` 平台专用代码，没有外部进程调用，没有网络监听。
+- **路径断言**：产物/状态断言全走 `PathBuf::join`（`graph_flow.rs:724/773`、`p5_graph_edit.rs:108/112`、`p6_pool.rs:163/173`、`p7_kinds.rs:166/412/708`、`p3_flow.rs:625`、`runtime_flow.rs:174`），没有拼 `/` 或 `\` 的字符串比较；`p7_kinds.rs:184` 的 `out["path"] == "notes/brief.txt"` 比的是输入 `rel` 原样回显，两平台相同。
+- **rename 语义**：`p6_pool::output_file_io_failure_is_retryable` 在 `artifacts/out-1.md` 建同名目录制造 I/O 失败；`atomic_write`（`store.rs:198-206`）是「写 `.tmp<pid>` 再 `fs::rename`」，Linux 下 rename 到目录同样失败（EISDIR/ENOTDIR），行为一致。
+- **`input_file` abs 用例**：Windows 下 `C:/Windows/win.ini` 有前缀 + 根 → `is_absolute() == true`（本轮实测：删守卫后它落进 components 分支报 `must stay inside`，有守卫时报 `must be relative`，证明走的就是 `is_absolute` 分支）；Linux 下 `/etc/passwd` 是绝对路径 ✓。
+- **`node rust/scripts/ui_smoke.mjs` 从仓库根**：脚本用 `dirname(fileURLToPath(import.meta.url))` 推 `uiDir`，与 cwd 无关，本轮从仓库根实跑 103 绿 ✓。脚本内 copy `style.css`/`app.js`、改写 `index.html` 全用 `path.join` + `pathToFileURL`，`mkdtempSync(join(tmpdir(), …))` 跨平台，无 Windows 硬编码；`--no-sandbox` 只在 `process.platform === "linux"` 追加，其余参数（`--headless=new`、`--disable-gpu`、`--allow-file-access-from-files`、`--remote-debugging-port`、`--user-data-dir`）在 Linux Chrome 上均有效；浏览器列表 `.filter(Boolean)` 处理了未设环境变量的 `undefined`，`existsSync` 逐个探测，失败文案带 `set CHROME_PATH`。
+- **Tauri 构建**：`apps/desktop/gen/` 虽被 `.gitignore` 忽略，但 `build.rs` 调 `tauri_build::build()`，tauri-build 2.8.1 每次构建都会 `fs::create_dir_all` 并重写 `gen/schemas`（`src/lib.rs:134/251`、`src/acl.rs:123/135/275`），全新 checkout 不会缺 schema；`icons/icon.ico`（47 KB）、`icon.png`、`capabilities/default.json`、`ui/*` 均已入库（`git ls-files` 确认），两个 Windows job 所需文件齐备。
+
+### 新发现问题（均非阻断）
+
+1. **（低，覆盖损失）Windows 的「无盘符根路径」分支不再有测试覆盖**：改前 `("abs", "/etc/passwd")` 在 Windows 上走 `Component::RootDir`（`must stay inside…`）；改后 Windows 只测 `C:/Windows/win.ini`（`is_absolute` 分支），`\foo` / `/foo` 这类 RootDir-only 路径没有断言了。行为仍被 `executor.rs:763-768` 拒绝，只是没钉住；若要补，可在 `cfg!(windows)` 下加一条 `("rooted", json!({"path": "/foo"}), "must stay inside the project directory")`。
+2. **（低）`workflow_dispatch` 时 `TAG_NAME` 是分支名**：`${{ github.ref_name }}` 在 dispatch 下为 `main` → 产物 `MuseDesk-Tauri-main-win-x64.exe`。`publish-release` 有 `if: startsWith(github.ref, 'refs/tags/v')` 不会误发布；另外若 tag 含 `/`（`v*` 模式能匹配），`cp` 会写到 `release/<子目录>/…` 导致上传 glob 不命中（`if-no-files-found: error` 会明确报错，不静默）。
+3. **（低，已在 VERIFICATION 记为未验证）ubuntu 上只加了 `--no-sandbox`**：GH 托管 runner 常见还需 `--disable-dev-shm-usage` 兜底（`/dev/shm` 偏小），`--headless=new` 需 Chrome ≥ 112（ubuntu-latest 当前预装满足）；只能在远端 runner 实测。
+4. **（极低）`Swatinem/rust-cache@v2` 的 `workspaces: rust`**：`rust-tests`（core+runtime）与 `desktop-build`（desktop+tauri）共用同一 workspace 键，会互相 restore `rust/target`，只影响命中率与磁盘，不影响正确性。
+5. **（极低，文档）`rust/README.md` CI 段**写的「ubuntu-24.04 blocks the Chromium userns sandbox」与 `ui_smoke.mjs` 注释一致、当前 `ubuntu-latest` 确为 24.04；镜像升级后版本号会过时，无功能影响。
+6. **（极低）`build-tauri-windows` 无 `timeout-minutes`**：`lto = true` + `opt-level = "s"` 的 release 构建在 windows-latest 上可能 10 分钟级，GH 默认 6 小时够用，仅提示。
+
+（两个 workflow 均未在 GitHub Actions 远端实跑，`rust-ci.yml` 无本地 YAML 解析器，按行人工核对；本轮未发现语法/缩进问题。）

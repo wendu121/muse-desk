@@ -74,6 +74,15 @@ cargo build -p musedesk-desktop --config 'source.tuna.registry="sparse+https://m
 node scripts/ui_smoke.mjs
 ```
 
+CI: `.github/workflows/rust-ci.yml` runs on `windows-latest` **and** `ubuntu-latest` —
+`cargo test --locked -p musedesk-core -p musedesk-runtime` + `node rust/scripts/ui_smoke.mjs`
+(browser discovery: `CHROME_PATH` / `CHROME_BIN`, then Chrome/Edge/Chromium defaults; Linux gets
+`--no-sandbox` because ubuntu-24.04 blocks the Chromium userns sandbox) — plus a
+`cargo build --locked -p musedesk-desktop` job on `windows-latest` (debug exe uploaded as an
+artifact). `.github/workflows/release.yml` keeps the Electron installers and adds
+`build-tauri-windows` (`cargo build --release -p musedesk-desktop`, raw exe staged as
+`MuseDesk-Tauri-<tag>-win-x64.exe`; `bundle.active` is still false, so no installer/signing yet).
+
 Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 
 ## What is implemented

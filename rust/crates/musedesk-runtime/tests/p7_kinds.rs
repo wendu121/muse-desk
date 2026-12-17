@@ -186,11 +186,16 @@ fn input_file_reads_a_project_relative_file_and_rejects_escapes() {
     assert!(exec.state.completed);
     assert_eq!(exec.state.dispatches, 1);
 
-    // (b) missing path / `..` escape / absolute path: deterministic config errors, no retry
+    // (b) missing path / `..` escape / absolute path: deterministic config errors, no retry.
+    // The absolute path must be absolute on the host OS: on unix `/etc/passwd` is absolute, on
+    // Windows a rooted path without a drive prefix is NOT absolute (`is_absolute()` needs both),
+    // so use a drive-qualified path there — otherwise this case silently exercises the
+    // "components" branch and the test fails on Linux.
+    let abs: &str = if cfg!(windows) { "C:/Windows/win.ini" } else { "/etc/passwd" };
     let cases: [(&str, serde_json::Value, &str); 3] = [
         ("empty", json!({}), "config.path is required"),
         ("dotdot", json!({ "path": "../outside.txt" }), "must stay inside the project directory"),
-        ("abs", json!({ "path": "/etc/passwd" }), "must stay inside the project directory"),
+        ("abs", json!({ "path": abs }), "must be relative to the project directory"),
     ];
     for (tag, config, needle) in cases {
         set_graph(

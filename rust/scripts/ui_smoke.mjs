@@ -18,14 +18,27 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const uiDir = join(here, "..", "apps", "desktop", "ui");
 
+// Browser discovery: CHROME_PATH / CHROME_BIN override first, then the usual Windows / macOS /
+// Linux locations (GitHub runners ship google-chrome on ubuntu-latest).
 const BROWSERS = [
+  process.env.CHROME_PATH,
+  process.env.CHROME_BIN,
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-];
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/usr/bin/microsoft-edge",
+  "/snap/bin/chromium",
+].filter(Boolean);
 const browser = BROWSERS.find((p) => existsSync(p));
 if (!browser) {
-  console.error("no Chrome / Edge found");
+  console.error("no Chrome / Edge found (set CHROME_PATH to a Chromium binary)");
   process.exit(2);
 }
 
@@ -650,6 +663,9 @@ const child = spawn(
     "--disable-gpu",
     "--no-first-run",
     "--no-default-browser-check",
+    // Linux CI (ubuntu-24.04 runners) blocks the Chromium sandbox via AppArmor userns
+    // restrictions, so always disable it there; macOS/Windows keep the sandbox.
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []),
     "--allow-file-access-from-files",
     "--window-size=1280,820",
     "--remote-debugging-port=" + port,
