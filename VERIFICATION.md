@@ -142,3 +142,59 @@ p3_flow 覆盖：Bot CRUD（含校验/落盘 camelCase）、Project CRUD（默�
 - 事件顺序：`node.dispatched` 可能排在其下游节点的 `node.completed` 之后（`chain` 是深度优先递归，`enqueue_ready` 先 push `RunNode` 再 push `EmitEvent`）。事件 id 唯一且递增，但文件内的时序不是严格时间序。
 - 改角色卡后旧 `cache.json` 条目不会被清理（key 变了，成死条目；无害但不回收）。
 - P3 命令没有 UI 入口（画布/项目面板属 P4）；无 `REVIEW.md`。
+
+---
+
+# VERIFICATION — P4 (workbench UI: bots / projects / canvas wired to P3 commands)
+
+## 交付物
+
+- `rust/apps/desktop/ui/index.html` — 侧栏加 tab 切换（账号 / 工作台）+ Bot 表单 + Project 表单 + 工作台视图（header / canvas / 事件 / 产物 / 预览层）
+- `rust/apps/desktop/ui/style.css` — 追加 tab、stack-form、item-list、chip、workbench、canvas、node-card（含 6 种状态色）、edges、wb-side、event-list、artifact-list、preview
+- `rust/apps/desktop/ui/app.js` — 工作台逻辑：`switchTab`（调 `accounts_set_visible`）、Bot/Project CRUD 表单、`selectProject` / `loadProjectData`、`layoutPositions`（最长路径分层 + localStorage 布局）、`drawEdges`（SVG 贝塞尔）、`renderProject`（节点卡/事件/产物）、`makeDraggable`（pointer 事件 + 保存位置）、`openArtifact`、`runStep`（`project_start/pause/resume/human_decision`）、`listen("project-changed")`
+- `rust/apps/desktop/src/bot_cmds.rs` — 新增 `project_artifacts`（列 `artifacts/*.md`，按 mtime 倒序）、`project_artifact_text`（只接受裸文件名，拒绝 `/ \ .. :`，200k 字符截断）
+- `rust/apps/desktop/src/main.rs` — 新增 `accounts_set_visible`（切到工作台时 `hide()` 账号 webview、切回时只 `show()` 当前活跃账号；不销毁会话），注册 3 个新命令
+- `rust/scripts/ui_smoke.mjs` — 无头 Chrome/Edge UI 冒烟（真 `ui/` 文件 + 假 `window.__TAURI__` 后端 + CDP `Runtime.evaluate`），51 条断言
+
+## 实测输出
+
+```
+$ node scripts/ui_smoke.mjs
+PASS boot: account list rendered
+... (51 行)
+PASS no console-level failure banner
+
+51 passed, 0 failed, 51 total        EXIT=0
+
+$ node --check apps/desktop/ui/app.js
+JS OK
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Compiling musedesk-desktop v0.1.0
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 24s     EXIT=0
+
+$ ./target/debug/musedesk-desktop.exe   (冒烟 6s)
+pid=14988 title=[MuseDesk] responding=True   msedgewebview2=12
+```
+
+51 条断言覆盖：boot 渲染账号列表 + 默认在账号 tab；切工作台（workbench 可见 / 账号面板隐藏 / placeholder 隐藏 / `accounts_set_visible(false)` 已调 / 空态标题）；建 Bot（账号下拉填充、`create_bot` draft 六个字段、表单收起、列表 1 项、显示账号名、角色 chip）；建 Project（Bot 下拉、`create_project` draft 含 `memberBotIds:[bot-1]` / `graph:null` / `maxDispatches:12`、自动选中、3 卡 2 边、全 idle、卡片 kind 标签、meta 显示 Bot 名、分层左→右、按钮可用态）；开始（`project_start` 调用、3 卡 done、卡片显示产出文本、事件 ≥5 条且最新在前、产物 2 条、副标题 completed、start 变灰、项目列表 chip completed）；产物预览（打开 / 文件名 / 含 ARTIFACT / 关闭）；拖拽（位置变化 + localStorage 落盘）；闸门项目（4 卡 3 边、waiting_human 1 张、批准/驳回按钮、运行中可暂停、批准后 `project_human_decision{approve:true,nodeId:"gate",projectId:"proj-2"}`、4 卡 done、completed）；切回账号 tab（面板恢复 / `accounts_set_visible(true)`）。
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| D1 切 tab 必须隐藏/恢复账号 webview | `switchTab` 里删掉 `invoke("accounts_set_visible", …)` 一行 | `FAIL accounts_set_visible(false) called` + `FAIL accounts_set_visible(true) called` / `49 passed, 2 failed, 51 total` | 两条断言受该调用管住（已还原） |
+| D2 画布按最长路径分层 | `layoutPositions` 的 `auto = { x: 28 + l*(CARD_W+72), … }` → `{ x: 28, y: 28 }` | `FAIL layered left-to-right   [28,28,28]` / `50 passed, 1 failed, 51 total` | 布局断言有鉴别力（已还原） |
+| D3 项目列表状态徽章取真实 status | `renderProjects` 里 chip 文案 `p.status` → 硬编码 `"idle"` | `FAIL project chip completed   [idle]` / `50 passed, 1 failed, 51 total` | 徽章断言有鉴别力（已还原） |
+
+三次回退后均已还原 `app.js`，还原后 `51 passed, 0 failed`；桌面壳重编 EXIT=0。
+
+## 未验证 / 已知缺口
+
+- UI 冒烟用的是**假后端**（`fake_tauri.js`）：验的是「命令名/参数形状 + DOM 渲染」，不是真 Tauri IPC；真实壳只验到「编译 + 启动 + 窗口存活」，没在真壳里点过一次工作台（要真点需要桌面自动化）。
+- 画布只能看/拖动，**不能增删节点、不能连线、不能改节点 config**（`botId` 只能靠建项目时选 Bot）。
+- 卡片拖拽后 `drawEdges` 用 `currentPositions()` 重画整张图（每帧重建 SVG path），节点多时会抖；未做节流。
+- 切到工作台时账号 webview 用 `hide()` 藏起来，但 `stage_set_bounds` 仍会对活跃账号窗口 `set_position/set_size`（隐藏窗口上无副作用，未实测）。
+- 工作台运行中（`project_start` 阻塞等待整张图跑完）UI 只显示「运行中…」，没有逐节点进度推送（`node.dispatched/completed` 事件在跑完后才落盘可见）。
+- `project_pause` 在单兵图上几乎无意义（`project_start` 本身是同步阻塞的，暂停要等它返回后才生效）。
+- 无 `REVIEW.md`。

@@ -9,7 +9,7 @@
   <body>
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
-        MuseDesk <span class="tag">Rust · P1</span>
+        MuseDesk <span class="tag">Rust · P4</span>
       </div>
       <div class="win-actions">
         <button id="btn-min" title="最小化" aria-label="minimize">─</button>
@@ -20,32 +20,94 @@
 
     <div class="body">
       <aside class="sidebar">
-        <div class="sidebar-head">
-          <span class="sidebar-title">账号</span>
-          <div class="sidebar-actions">
-            <button id="btn-hibernate" title="休眠后台账号">⏾</button>
-            <button id="btn-add" title="新建账号">＋</button>
-          </div>
+        <div class="tabs">
+          <button class="tab active" data-tab="accounts">账号</button>
+          <button class="tab" data-tab="workbench">工作台</button>
         </div>
 
-        <form id="account-form" class="account-form hidden" autocomplete="off">
-          <input id="f-name" placeholder="名称（如：阿墨）" />
-          <input id="f-url" placeholder="网址（如 muse.ai）" />
-          <input id="f-proxy" placeholder="代理，可选（http:// 或 socks5://）" />
-          <select id="f-ua">
-            <option value="auto">UA：默认</option>
-            <option value="chrome">UA：Chrome</option>
-            <option value="firefox">UA：Firefox</option>
-          </select>
-          <div class="form-actions">
-            <button type="submit" class="primary">创建</button>
-            <button type="button" id="btn-cancel-add">取消</button>
+        <!-- ---------------- accounts pane ---------------- -->
+        <div id="pane-accounts" class="pane">
+          <div class="sidebar-head">
+            <span class="sidebar-title">账号</span>
+            <div class="sidebar-actions">
+              <button id="btn-hibernate" title="休眠后台账号">⏾</button>
+              <button id="btn-add" title="新建账号">＋</button>
+            </div>
           </div>
-          <div id="form-error" class="error"></div>
-        </form>
 
-        <ul id="account-list" class="account-list"></ul>
-        <div id="sidebar-foot" class="sidebar-foot"></div>
+          <form id="account-form" class="account-form hidden" autocomplete="off">
+            <input id="f-name" placeholder="名称（如：阿墨）" />
+            <input id="f-url" placeholder="网址（如 muse.ai）" />
+            <input id="f-proxy" placeholder="代理，可选（http:// 或 socks5://）" />
+            <select id="f-ua">
+              <option value="auto">UA：默认</option>
+              <option value="chrome">UA：Chrome</option>
+              <option value="firefox">UA：Firefox</option>
+            </select>
+            <div class="form-actions">
+              <button type="submit" class="primary">创建</button>
+              <button type="button" id="btn-cancel-add">取消</button>
+            </div>
+            <div id="form-error" class="error"></div>
+          </form>
+
+          <ul id="account-list" class="account-list"></ul>
+          <div id="sidebar-foot" class="sidebar-foot"></div>
+        </div>
+
+        <!-- ---------------- workbench pane ---------------- -->
+        <div id="pane-workbench" class="pane hidden">
+          <div class="sidebar-head">
+            <span class="sidebar-title">Bot</span>
+            <div class="sidebar-actions">
+              <button id="btn-add-bot" title="新建 Bot">＋</button>
+            </div>
+          </div>
+
+          <form id="bot-form" class="stack-form hidden" autocomplete="off">
+            <input id="b-name" placeholder="Bot 名称（如：主程）" />
+            <select id="b-account" title="绑定账号"></select>
+            <select id="b-role">
+              <option value="lead">角色：lead</option>
+              <option value="worker" selected>角色：worker</option>
+              <option value="reviewer">角色：reviewer</option>
+              <option value="judge">角色：judge</option>
+              <option value="custom">角色：custom</option>
+            </select>
+            <textarea id="b-card" rows="3" placeholder="角色卡：你是谁、怎么干活"></textarea>
+            <textarea id="b-format" rows="2" placeholder="输出要求（可选）"></textarea>
+            <textarea id="b-memory" rows="2" placeholder="私有记忆（可选）"></textarea>
+            <div class="form-actions">
+              <button type="submit" class="primary">创建</button>
+              <button type="button" id="btn-cancel-bot">取消</button>
+            </div>
+            <div id="bot-error" class="error"></div>
+          </form>
+
+          <ul id="bot-list" class="item-list"></ul>
+
+          <div class="sidebar-head">
+            <span class="sidebar-title">项目</span>
+            <div class="sidebar-actions">
+              <button id="btn-add-project" title="新建项目">＋</button>
+            </div>
+          </div>
+
+          <form id="project-form" class="stack-form hidden" autocomplete="off">
+            <input id="p-name" placeholder="项目名称" />
+            <textarea id="p-brief" rows="2" placeholder="项目 brief（每次派发都会带上）"></textarea>
+            <input id="p-goal" placeholder="目标（可选）" />
+            <select id="p-bot" title="成员 Bot"></select>
+            <input id="p-max" type="number" min="1" max="99" value="12" title="派发预算 maxDispatches" />
+            <div class="form-actions">
+              <button type="submit" class="primary">创建</button>
+              <button type="button" id="btn-cancel-project">取消</button>
+            </div>
+            <div id="project-error" class="error"></div>
+          </form>
+
+          <ul id="project-list" class="item-list"></ul>
+        </div>
       </aside>
 
       <main class="stage" id="stage">
@@ -54,6 +116,42 @@
           <p>从左侧选择一个账号，它会在独立数据目录的 WebView 里打开。</p>
           <p class="hint">每个账号独立分区：<code>accounts/&lt;id&gt;/</code>（Cookie / LocalStorage 完全隔离）</p>
         </div>
+
+        <!-- ---------------- workbench ---------------- -->
+        <section id="workbench" class="workbench hidden">
+          <header class="wb-head">
+            <div class="wb-head-main">
+              <h2 id="wb-title">工作台</h2>
+              <div id="wb-sub" class="wb-sub">在左侧新建或选择一个项目</div>
+            </div>
+            <div class="wb-actions">
+              <button id="wb-start" class="primary" disabled>开始</button>
+              <button id="wb-pause" disabled>暂停</button>
+              <button id="wb-resume" disabled>继续</button>
+              <span id="wb-busy" class="wb-busy hidden">运行中…</span>
+            </div>
+          </header>
+
+          <div class="wb-body">
+            <div id="wb-canvas" class="canvas">
+              <svg id="wb-edges" class="edges" width="2400" height="1600"></svg>
+            </div>
+            <aside class="wb-side">
+              <div class="wb-side-title">事件</div>
+              <ol id="wb-events" class="event-list"></ol>
+              <div class="wb-side-title">产物</div>
+              <ul id="wb-artifacts" class="artifact-list"></ul>
+            </aside>
+          </div>
+
+          <div id="wb-preview" class="preview hidden">
+            <div class="preview-head">
+              <span id="wb-preview-name"></span>
+              <button id="wb-preview-close">关闭</button>
+            </div>
+            <pre id="wb-preview-text"></pre>
+          </div>
+        </section>
       </main>
     </div>
 

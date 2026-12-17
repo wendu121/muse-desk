@@ -33,13 +33,14 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
+  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 51 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
     tauri.conf.json                  # frameless main window (1280x820, decorations:false), frontendDist: ui
     capabilities/default.json        # core:default + window start-dragging
-    src/main.rs                      # commands: accounts CRUD, activate/hibernate, stage bounds, window controls
+    src/main.rs                      # commands: accounts CRUD, activate/hibernate, accounts_set_visible, stage bounds, window controls
     src/theater_cmds.rs              # P2 commands: theater_* / broadcast_prompt / handoff_conversation
-    src/bot_cmds.rs                  # P3 commands: bots/projects CRUD + project_start/resume/pause/human_decision + WebviewRunner
-    ui/                              # vanilla JS shell (no build step): sidebar + stage + add-account form
+    src/bot_cmds.rs                  # P3 commands: bots/projects CRUD + project_start/resume/pause/human_decision + artifacts + WebviewRunner
+    ui/                              # vanilla JS shell (no build step): 账号 tab + 工作台 tab (bots/projects/canvas)
     icons/                           # icon.ico (generated from assets/icon.png) + icon.png
 ```
 
@@ -64,6 +65,9 @@ cargo build -p musedesk-desktop --config 'source.tuna.registry="sparse+https://m
 
 # run it
 ./target/debug/musedesk-desktop.exe
+
+# UI smoke test (headless Chrome/Edge + fake __TAURI__ backend; no Rust build needed)
+node scripts/ui_smoke.mjs
 ```
 
 Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
@@ -168,13 +172,38 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   poll `extract_last_reply_script` every 1.5 s until the text differs from the baseline and is
   unchanged for 2 polls (`REPLY_TIMEOUT_MS = 240_000`, clips at 32 000 chars).
 
-### Next (P4+)
+### P4 — workbench UI (bots / projects / canvas) wired to the P3 commands
 
-- Canvas UI (drag-and-drop nodes) + Bot / Project panels wired to the P3 commands; the P3
-  commands exist but have no UI entry yet.
-- `bot.pool` / `human.gate` / triggers (`merge.*`, `branch.if`, `loop.map`) execution: the
-  reducer handles them, the executor currently runs only `InputText` / `BotChat` / `OutputFile`
-  (other kinds go to the runner, which only accepts `BotChat`).
+- Sidebar tabs: **账号** (existing account list) / **工作台** (Bot list + Project list + forms).
+  Switching to 工作台 calls `accounts_set_visible(false)` — account webviews are separate OS
+  windows laid over the stage rect, so they are `hide()`-n (not closed) while the workbench
+  is shown; switching back shows the active account window again.
+- Bot form → `create_bot` (`accountId`, `name`, `role`, `roleCard`, `outputFormat`, `privateMemory`).
+- Project form → `create_project` (`name`, `brief`, `goal`, `memberBotIds:[botId]`, `graph:null`,
+  `maxDispatches`); the created project is auto-selected.
+- Workbench view: header (name, status · dispatches/max · goal, 开始/暂停/继续, 运行中…),
+  **node canvas** (auto layered left-to-right by longest path, SVG bezier edges with
+  `from.port → to.port` tooltips, cards draggable with layout saved to
+  `localStorage["musedesk.layout.<projectId>"]`), state badges per node, attempt / bot name
+  in the card meta, output preview (220 chars) or error text, approve / reject buttons on
+  `waiting_human` gates, **events** list (newest first, `HH:MM:SS kind text`) and **artifacts**
+  list (click → `project_artifact_text` preview overlay).
+- `project-changed` event (emitted by `project_start/resume/pause/human_decision`) updates the
+  open project in place.
+- New commands: `accounts_set_visible`, `project_artifacts` (lists `artifacts/*.md`),
+  `project_artifact_text` (reads one bare file name, rejects separators / `..`).
+- `scripts/ui_smoke.mjs` — headless Chrome/Edge smoke test: loads the real `ui/` files with a
+  fake `window.__TAURI__` backend, clicks through tab switch → create bot → create project →
+  start → artifact preview → card drag → human gate approve → back to accounts, and asserts
+  the DOM (51 assertions).
+
+### Next (P5+)
+
+- `bot.pool` / `merge.*` / `branch.if` / `loop.map` / `trigger.*` execution: the reducer handles
+  them, the executor only runs `InputText` / `BotChat` / `OutputFile` (other kinds go to the
+  runner, which only accepts `BotChat`).
+- Canvas editing (add / delete / connect nodes, edit node config, pick `botId`) — today the
+  graph is only created by `single_bot_graph` or handed in via `create_project { graph }`.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.

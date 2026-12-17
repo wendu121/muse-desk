@@ -120,6 +120,83 @@ pub fn project_graph_state(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactInfo {
+    pub name: String,
+    pub bytes: u64,
+    pub modified_ms: i64,
+}
+
+fn artifacts_dir(state: &AppState, project_id: &str) -> std::path::PathBuf {
+    workspace(state)
+        .project_dir(project_id)
+        .join("artifacts")
+}
+
+/// Lists `projects/<id>/artifacts/*.md`, newest first.
+#[tauri::command]
+pub fn project_artifacts(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<ArtifactInfo>, String> {
+    let dir = artifacts_dir(&state, &project_id);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let meta = match entry.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        out.push(ArtifactInfo {
+            name: entry.file_name().to_string_lossy().to_string(),
+            bytes: meta.len(),
+            modified_ms,
+        });
+    }
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Reads one artifact file by bare file name (no path separators, no `..`).
+#[tauri::command]
+pub fn project_artifact_text(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+) -> Result<String, String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+    {
+        return Err(format!("invalid artifact name: {name}"));
+    }
+    let path = artifacts_dir(&state, &project_id).join(&name);
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    // keep the UI responsive on huge replies
+    const MAX_CHARS: usize = 200_000;
+    if text.chars().count() > MAX_CHARS {
+        Ok(format!(
+            "{}\n…(truncated at {MAX_CHARS} chars)",
+            text.chars().take(MAX_CHARS).collect::<String>()
+        ))
+    } else {
+        Ok(text)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Webview runner: drives one BotChat node through the bound account's webview
 // ---------------------------------------------------------------------------

@@ -311,6 +311,40 @@ async fn hibernate_inactive(
     Ok(snap)
 }
 
+/// Shows / hides the account webviews without destroying them (used when the stage switches to
+/// the workbench view: the account windows are separate OS windows laid over the stage rect).
+#[tauri::command]
+fn accounts_set_visible(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    visible: bool,
+) -> Result<(), String> {
+    let (ids, active) = {
+        let inner = state.inner.lock().map_err(|_| lock_err())?;
+        (
+            inner
+                .book
+                .accounts
+                .iter()
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>(),
+            inner.book.settings.active_account_id.clone(),
+        )
+    };
+    for id in ids {
+        if let Some(win) = app.get_webview_window(&account_label(&id)) {
+            if visible {
+                if Some(id.as_str()) == active.as_deref() {
+                    let _ = win.show();
+                }
+            } else {
+                let _ = win.hide();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Called by the frontend whenever the stage area (in main-window logical px) changes.
 #[tauri::command]
 async fn stage_set_bounds(
@@ -407,6 +441,7 @@ fn main() {
             activate_account,
             hibernate_account,
             hibernate_inactive,
+            accounts_set_visible,
             stage_set_bounds,
             window_minimize,
             window_toggle_maximize,
@@ -428,6 +463,8 @@ fn main() {
             bot_cmds::get_project,
             bot_cmds::project_events,
             bot_cmds::project_graph_state,
+            bot_cmds::project_artifacts,
+            bot_cmds::project_artifact_text,
             bot_cmds::project_start,
             bot_cmds::project_resume,
             bot_cmds::project_pause,
