@@ -93,6 +93,13 @@ pub fn get_project(state: State<'_, AppState>, id: String) -> Result<Project, St
     proj_load(&workspace(&state), &id)
 }
 
+/// Palette metadata for the canvas editor: every node kind with its ports, default config
+/// and whether the executor handles it today (single source of truth = `musedesk_core::catalog`).
+#[tauri::command]
+pub fn graph_catalog() -> Vec<musedesk_core::catalog::NodeKindInfo> {
+    musedesk_core::catalog::node_catalog()
+}
+
 #[tauri::command]
 pub fn project_events(
     state: State<'_, AppState>,

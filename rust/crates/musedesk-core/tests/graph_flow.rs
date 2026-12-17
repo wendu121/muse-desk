@@ -1,3 +1,4 @@
+use musedesk_core::catalog::*;
 use musedesk_core::contract::{parse_output_contract, ContractStatus};
 use musedesk_core::domain::*;
 use musedesk_core::graph::*;
@@ -574,4 +575,62 @@ fn store_roundtrip() {
     assert_eq!(summary, "- 完成 T1");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Node catalog (P5 canvas editor)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn catalog_covers_every_kind_and_mirrors_ports() {
+    let cat = node_catalog();
+    assert_eq!(cat.len(), NodeKind::ALL.len());
+    assert_eq!(cat.len(), 14);
+
+    let mut seen = std::collections::BTreeSet::new();
+    for info in &cat {
+        assert!(seen.insert(info.kind.clone()), "duplicate kind {}", info.kind);
+        // the catalog's `kind` string is the wire name (serde round-trip)
+        let parsed: NodeKind = serde_json::from_value(json!(info.kind)).unwrap();
+        assert_eq!(parsed.as_str(), info.kind);
+        let (ins, outs) = node_ports(parsed);
+        let got_in: Vec<(String, String)> = info
+            .inputs
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect();
+        let want_in: Vec<(String, String)> = ins
+            .iter()
+            .map(|(n, t)| ((*n).to_string(), t.as_str().to_string()))
+            .collect();
+        assert_eq!(got_in, want_in, "inputs of {}", info.kind);
+        let got_out: Vec<(String, String)> = info
+            .outputs
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect();
+        let want_out: Vec<(String, String)> = outs
+            .iter()
+            .map(|(n, t)| ((*n).to_string(), t.as_str().to_string()))
+            .collect();
+        assert_eq!(got_out, want_out, "outputs of {}", info.kind);
+        assert_eq!(info.executable, is_executable(parsed), "executable of {}", info.kind);
+        assert!(info.default_config.is_object(), "defaultConfig of {}", info.kind);
+        assert!(!info.label.is_empty());
+    }
+
+    // the executor handles exactly these four kinds today
+    let exec: Vec<&str> = cat
+        .iter()
+        .filter(|c| c.executable)
+        .map(|c| c.kind.as_str())
+        .collect();
+    assert_eq!(exec, vec!["input_text", "bot_chat", "human_gate", "output_file"]);
+
+    let bot = cat.iter().find(|c| c.kind == "bot_chat").unwrap();
+    assert_eq!(bot.label, "Bot 对话");
+    assert_eq!(bot.default_config, json!({ "botId": "" }));
+    let out = cat.iter().find(|c| c.kind == "output_file").unwrap();
+    assert!(out.outputs.is_empty());
+    assert_eq!(out.inputs, vec![PortInfo { name: "content".into(), ty: "any".into() }]);
 }

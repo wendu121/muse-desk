@@ -3,7 +3,9 @@
 //! Persistence layout is owned by `musedesk_core::store::Store`:
 //! `<root>/projects/<projectId>/project.json` (+ tasks.jsonl / events.jsonl / artifacts/).
 
-use musedesk_core::domain::{Bot, Edge, Graph, Node, NodeKind, PortRef, Project, ProjectStatus};
+use musedesk_core::domain::{
+    Bot, Edge, Graph, Node, NodeKind, PortRef, Project, ProjectEvent, ProjectStatus,
+};
 use musedesk_core::graph::{fnv1a64, validate};
 use musedesk_core::store::Store;
 use serde::{Deserialize, Serialize};
@@ -190,9 +192,13 @@ pub fn update_project(
     if let Some(members) = patch.member_bot_ids {
         project.member_bot_ids = members;
     }
+    let mut graph_changed = false;
     if let Some(graph) = patch.graph {
         validate(&graph).map_err(|e| format!("invalid graph: {e}"))?;
-        project.graph = graph;
+        if graph != project.graph {
+            project.graph = graph;
+            graph_changed = true;
+        }
     }
     if let Some(max) = patch.max_dispatches {
         project.max_dispatches = max;
@@ -201,6 +207,39 @@ pub fn update_project(
         project.require_human_approval = flag;
     }
     project.updated_at = now_ms;
+    if graph_changed {
+        // The saved run state describes a graph that no longer exists. Drop it so the canvas
+        // goes back to idle and `start` is available again (cache.json stays: cache keys are
+        // content-addressed, so untouched nodes still hit on the next run).
+        let state_path = store.project_dir(project_id).join("state.json");
+        match std::fs::remove_file(&state_path) {
+            Ok(()) => {}
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        project.status = ProjectStatus::Idle;
+        project.dispatches = 0;
+        project.completed_at = None;
+        let seq = store
+            .read_events(project_id)
+            .map(|evs| evs.len() as u64)
+            .unwrap_or(0)
+            + 1;
+        let ev = ProjectEvent {
+            id: format!("ev-{}-{}", project.id, seq),
+            project_id: project.id.clone(),
+            ts: now_ms,
+            kind: "project.graph_updated".to_string(),
+            task_id: None,
+            bot_id: None,
+            text: Some(format!(
+                "{} nodes / {} edges",
+                project.graph.nodes.len(),
+                project.graph.edges.len()
+            )),
+        };
+        store.append_event(project_id, &ev).map_err(|e| e.to_string())?;
+    }
     store.save_project(&project).map_err(|e| e.to_string())?;
     Ok(project)
 }

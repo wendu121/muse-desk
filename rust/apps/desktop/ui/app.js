@@ -29,6 +29,13 @@ let wb = {
   events: [],
   artifacts: [],
   busy: false,
+  /* P5: canvas editing */
+  catalog: [],
+  selectedNodeId: null,
+  insFor: null,
+  linkFrom: null,
+  paletteOpen: false,
+  editError: "",
 };
 
 function isHibernated(id) {
@@ -155,6 +162,7 @@ async function refreshWorkbench() {
   try {
     wb.bots = await invoke("list_bots");
     wb.projects = await invoke("list_projects");
+    if (!wb.catalog.length) wb.catalog = await invoke("graph_catalog");
   } catch (e) {
     console.error(e);
   }
@@ -166,7 +174,10 @@ async function refreshWorkbench() {
     wb.graphState = null;
     wb.events = [];
     wb.artifacts = [];
+    wb.selectedNodeId = null;
+    wb.linkFrom = null;
   }
+  renderPalette();
   renderProject();
 }
 
@@ -214,7 +225,13 @@ function renderProjects() {
 
 async function selectProject(id) {
   wb.projectId = id;
+  wb.selectedNodeId = null;
+  wb.insFor = null;
+  wb.linkFrom = null;
+  wb.editError = "";
+  wb.paletteOpen = false;
   renderProjects();
+  renderPalette();
   await loadProjectData();
   renderProject();
 }
@@ -297,32 +314,265 @@ function savePosition(projectId, nodeId, x, y) {
   }
 }
 
-function drawEdges(project, pos) {
-  const svg = $("wb-edges");
-  svg.textContent = "";
-  const ns = "http://www.w3.org/2000/svg";
-  for (const e of project.graph.edges || []) {
-    const a = pos[e.from.node];
-    const b = pos[e.to.node];
-    if (!a || !b) continue;
-    const x1 = a.x + CARD_W;
-    const y1 = a.y + CARD_H / 2;
-    const x2 = b.x;
-    const y2 = b.y + CARD_H / 2;
-    const dx = Math.max(36, Math.abs(x2 - x1) / 2);
-    const path = document.createElementNS(ns, "path");
-    path.setAttribute("d", `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`);
-    const title = document.createElementNS(ns, "title");
-    title.textContent = `${e.from.node}.${e.from.port} → ${e.to.node}.${e.to.port}`;
-    path.appendChild(title);
-    svg.appendChild(path);
+/* ---- P5: graph editing helpers ----------------------------------------- */
+
+function cssEsc(s) {
+  return window.CSS && CSS.escape ? CSS.escape(String(s)) : String(s).replace(/["\\]/g, "\\$&");
+}
+
+function kindInfo(kind) {
+  return wb.catalog.find((k) => k.kind === kind) || null;
+}
+
+function portsOf(kind) {
+  const info = kindInfo(kind);
+  return info ? { inputs: info.inputs || [], outputs: info.outputs || [] } : { inputs: [], outputs: [] };
+}
+
+function portType(kind, port, dir) {
+  const ps = portsOf(kind);
+  const list = dir === "out" ? ps.outputs : ps.inputs;
+  const hit = list.find((p) => p.name === port);
+  return hit ? hit.ty : null;
+}
+
+function typesCompatible(a, b) {
+  return a === "any" || b === "any" || a === b;
+}
+
+function cloneGraph(graph) {
+  return JSON.parse(JSON.stringify(graph || { nodes: [], edges: [] }));
+}
+
+function memberBotIdsOf(graph) {
+  const ids = [];
+  for (const n of graph.nodes || []) {
+    const cfg = n.config || {};
+    if (n.type === "bot_chat" && cfg.botId && !ids.includes(cfg.botId)) ids.push(cfg.botId);
+    if (n.type === "bot_pool" && Array.isArray(cfg.botIds)) {
+      for (const b of cfg.botIds) if (b && !ids.includes(b)) ids.push(b);
+    }
   }
+  return ids;
+}
+
+const NODE_ID_BASE = {
+  input_text: "in",
+  input_file: "file",
+  bot_chat: "bot",
+  bot_pool: "pool",
+  merge_concat: "concat",
+  merge_vote: "vote",
+  merge_judge: "judge",
+  branch_if: "branch",
+  loop_map: "loop",
+  human_gate: "gate",
+  transform: "xform",
+  output_file: "out",
+  trigger_schedule: "cron",
+  subgraph: "sub",
+};
+
+function nextNodeId(graph, kind) {
+  const base = NODE_ID_BASE[kind] || "node";
+  const used = new Set((graph.nodes || []).map((n) => n.id));
+  if (!used.has(base)) return base;
+  let i = 2;
+  while (used.has(base + i)) i++;
+  return base + i;
+}
+
+/* Writes the edited graph back through `update_project`; on failure reloads the persisted
+   project so the canvas never shows an unpersisted graph. */
+async function saveGraph(graph) {
+  if (!wb.projectId) return false;
+  try {
+    const project = await invoke("update_project", {
+      id: wb.projectId,
+      patch: { graph, memberBotIds: memberBotIdsOf(graph) },
+    });
+    wb.project = project;
+    wb.projects = wb.projects.map((p) => (p.id === project.id ? project : p));
+    wb.editError = "";
+    await loadProjectData();
+    renderProjects();
+    renderProject();
+    return true;
+  } catch (e) {
+    wb.editError = String(e);
+    await loadProjectData();
+    renderProjects();
+    renderProject();
+    return false;
+  }
+}
+
+async function editGraph(mutator) {
+  if (!wb.project || wb.busy) return false;
+  const graph = cloneGraph(wb.project.graph);
+  if (mutator(graph) === false) return false;
+  return saveGraph(graph);
+}
+
+async function addNode(kind) {
+  const info = kindInfo(kind);
+  if (!info || !wb.project || wb.busy) return;
+  wb.editError = "";
+  wb.paletteOpen = false;
+  await editGraph((g) => {
+    const id = nextNodeId(g, kind);
+    const config = JSON.parse(JSON.stringify(info.defaultConfig || {}));
+    const first = wb.bots.find((b) => b.enabled) || wb.bots[0];
+    if (kind === "bot_chat") config.botId = first ? first.id : "";
+    if (kind === "bot_pool") config.botIds = first ? [first.id] : [];
+    g.nodes.push({ id, type: kind, title: info.label, config });
+    // park the new card below everything that already has a position
+    const pos = layoutPositions(wb.project);
+    let maxY = 20;
+    for (const nid in pos) maxY = Math.max(maxY, pos[nid].y + CARD_H + 24);
+    savePosition(wb.projectId, id, 28, maxY);
+    wb.selectedNodeId = id;
+    wb.insFor = null;
+    return true;
+  });
+  renderPalette();
+}
+
+async function deleteNode(nodeId) {
+  if (!wb.project || wb.busy) return;
+  wb.editError = "";
+  await editGraph((g) => {
+    g.nodes = g.nodes.filter((n) => n.id !== nodeId);
+    g.edges = g.edges.filter((e) => e.from.node !== nodeId && e.to.node !== nodeId);
+  });
+  if (wb.selectedNodeId === nodeId) {
+    wb.selectedNodeId = null;
+    wb.insFor = null;
+  }
+  if (wb.linkFrom && wb.linkFrom.node === nodeId) wb.linkFrom = null;
+  renderProject();
+}
+
+async function deleteEdge(index) {
+  if (!wb.project || wb.busy) return;
+  wb.editError = "";
+  await editGraph((g) => {
+    if (index < 0 || index >= g.edges.length) return false;
+    g.edges.splice(index, 1);
+    return true;
+  });
+}
+
+function selectNode(id) {
+  if (wb.busy) return;
+  if (wb.selectedNodeId === id) return;
+  wb.selectedNodeId = id;
+  wb.insFor = null;
+  renderProject();
+}
+
+function onPortClick(nodeId, port, dir, ty) {
+  if (wb.busy) return;
+  if (dir === "out") {
+    const same = wb.linkFrom && wb.linkFrom.node === nodeId && wb.linkFrom.port === port;
+    wb.linkFrom = same ? null : { node: nodeId, port, ty };
+    wb.editError = "";
+    renderProject();
+    return;
+  }
+  if (!wb.linkFrom) {
+    wb.editError = "先点一个输出端口（卡片右侧），再点目标节点的输入端口";
+    renderProject();
+    return;
+  }
+  const from = wb.linkFrom;
+  wb.linkFrom = null;
+  connectPorts(from, { node: nodeId, port });
+}
+
+async function connectPorts(from, to) {
+  if (!wb.project || wb.busy) return;
+  wb.editError = "";
+  const g = cloneGraph(wb.project.graph);
+  const fromNode = g.nodes.find((n) => n.id === from.node);
+  const toNode = g.nodes.find((n) => n.id === to.node);
+  if (!fromNode || !toNode) return;
+  const ft = portType(fromNode.type, from.port, "out");
+  const tt = portType(toNode.type, to.port, "in");
+  if (!ft || !tt) {
+    wb.editError = `未知端口：${from.node}.${from.port} → ${to.node}.${to.port}`;
+    renderProject();
+    return;
+  }
+  if (!typesCompatible(ft, tt)) {
+    wb.editError = `端口类型不匹配：${from.node}.${from.port}(${ft}) → ${to.node}.${to.port}(${tt})`;
+    renderProject();
+    return;
+  }
+  const dup = g.edges.some(
+    (e) => e.from.node === from.node && e.from.port === from.port && e.to.node === to.node && e.to.port === to.port
+  );
+  if (dup) {
+    wb.editError = "这条连线已经存在";
+    renderProject();
+    return;
+  }
+  g.edges.push({ from: { node: from.node, port: from.port }, to: { node: to.node, port: to.port } });
+  await saveGraph(g);
+}
+
+function anchorOf(canvas, cr, ref, dir) {
+  const portEl = canvas.querySelector(
+    `.port.${dir}[data-node-id="${cssEsc(ref.node)}"][data-port="${cssEsc(ref.port)}"]`
+  );
+  if (portEl) {
+    const r = portEl.getBoundingClientRect();
+    return {
+      x: r.left - cr.left + canvas.scrollLeft + (dir === "out" ? r.width : 0),
+      y: r.top - cr.top + canvas.scrollTop + r.height / 2,
+    };
+  }
+  const card = canvas.querySelector(`.node-card[data-node-id="${cssEsc(ref.node)}"]`);
+  if (!card) return null;
+  const r = card.getBoundingClientRect();
+  return {
+    x: r.left - cr.left + canvas.scrollLeft + (dir === "out" ? r.width : 0),
+    y: r.top - cr.top + canvas.scrollTop + r.height / 2,
+  };
+}
+
+function drawEdges(project) {
+  const svg = $("wb-edges");
+  const canvas = $("wb-canvas");
+  svg.textContent = "";
+  if (!project) return;
+  const cr = canvas.getBoundingClientRect();
+  const ns = "http://www.w3.org/2000/svg";
+  const edges = project.graph.edges || [];
+  edges.forEach((e, index) => {
+    const a = anchorOf(canvas, cr, e.from, "out");
+    const b = anchorOf(canvas, cr, e.to, "in");
+    if (!a || !b) return;
+    const dx = Math.max(36, Math.abs(b.x - a.x) / 2);
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`);
+    path.setAttribute("data-edge-index", String(index));
+    const title = document.createElementNS(ns, "title");
+    title.textContent = `${e.from.node}.${e.from.port} → ${e.to.node}.${e.to.port}（点击删除）`;
+    path.appendChild(title);
+    path.addEventListener("click", () => {
+      if (wb.busy) return;
+      if (!window.confirm(`删除连线 ${e.from.node}.${e.from.port} → ${e.to.node}.${e.to.port}？`)) return;
+      deleteEdge(index);
+    });
+    svg.appendChild(path);
+  });
   // grow the svg so scrolled content stays drawn
   let maxX = 0;
   let maxY = 0;
-  for (const id in pos) {
-    maxX = Math.max(maxX, pos[id].x + CARD_W + 80);
-    maxY = Math.max(maxY, pos[id].y + CARD_H + 80);
+  for (const c of canvas.querySelectorAll(".node-card")) {
+    maxX = Math.max(maxX, (parseFloat(c.style.left) || 0) + c.offsetWidth + 80);
+    maxY = Math.max(maxY, (parseFloat(c.style.top) || 0) + c.offsetHeight + 80);
   }
   svg.setAttribute("width", String(Math.max(1200, maxX)));
   svg.setAttribute("height", String(Math.max(800, maxY)));
@@ -345,6 +595,129 @@ function nodeOutputText(run) {
   return String(out);
 }
 
+function renderEditBars() {
+  const err = $("wb-edit-error");
+  if (wb.editError) {
+    err.textContent = wb.editError;
+    err.classList.remove("hidden");
+  } else {
+    err.textContent = "";
+    err.classList.add("hidden");
+  }
+  const hint = $("wb-link-hint");
+  if (wb.linkFrom) {
+    hint.textContent = `从 ${wb.linkFrom.node}.${wb.linkFrom.port}（${wb.linkFrom.ty}）连线中… 点目标节点的输入端口，Esc 取消`;
+    hint.classList.remove("hidden");
+  } else {
+    hint.textContent = "";
+    hint.classList.add("hidden");
+  }
+}
+
+function renderPalette() {
+  const box = $("wb-palette");
+  box.textContent = "";
+  if (!wb.paletteOpen || !wb.project) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  box.appendChild(el("div", "palette-title", "添加节点"));
+  for (const info of wb.catalog) {
+    const b = el("button", "palette-item" + (info.executable ? "" : " reducer-only"));
+    b.dataset.kind = info.kind;
+    b.appendChild(el("span", "palette-name", info.label));
+    b.appendChild(el("span", "palette-kind", info.kind + (info.executable ? "" : " · 执行器未支持")));
+    const ins = (info.inputs || []).map((p) => `${p.name}:${p.ty}`).join(", ") || "无";
+    const outs = (info.outputs || []).map((p) => `${p.name}:${p.ty}`).join(", ") || "无";
+    b.title = `输入：${ins} ／ 输出：${outs}`;
+    b.addEventListener("click", () => addNode(info.kind));
+    box.appendChild(b);
+  }
+}
+
+function readConfigArea() {
+  try {
+    const v = JSON.parse($("ins-config").value.trim() || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writeConfigArea(cfg) {
+  $("ins-config").value = JSON.stringify(cfg, null, 2);
+}
+
+function syncPoolBots() {
+  const cfg = readConfigArea();
+  cfg.botIds = [...document.querySelectorAll("#ins-bots input:checked")].map((c) => c.value);
+  writeConfigArea(cfg);
+}
+
+function renderInspector() {
+  const box = $("wb-inspector");
+  const node =
+    wb.project && wb.selectedNodeId
+      ? wb.project.graph.nodes.find((n) => n.id === wb.selectedNodeId)
+      : null;
+  if (!node) {
+    box.classList.add("hidden");
+    wb.insFor = null;
+    return;
+  }
+  box.classList.remove("hidden");
+  // keep in-progress edits unless the selection changed or a save forced a refill
+  if (wb.insFor === node.id) return;
+  wb.insFor = node.id;
+  $("ins-id").textContent = node.id;
+  $("ins-title").value = node.title || "";
+  $("ins-config").value = JSON.stringify(node.config || {}, null, 2);
+  $("ins-error").textContent = "";
+
+  $("ins-bot-row").classList.toggle("hidden", node.type !== "bot_chat");
+  $("ins-bots-row").classList.toggle("hidden", node.type !== "bot_pool");
+
+  if (node.type === "bot_chat") {
+    const sel = $("ins-bot");
+    sel.textContent = "";
+    for (const b of wb.bots) {
+      const o = el("option", "", `${b.name}（${b.role}）${b.enabled ? "" : " · 已停用"}`);
+      o.value = b.id;
+      sel.appendChild(o);
+    }
+    const cur = (node.config && node.config.botId) || "";
+    if (!wb.bots.length) {
+      const o = el("option", "", "（没有 Bot，先去左侧建一个）");
+      o.value = "";
+      sel.appendChild(o);
+    } else if (cur && !wb.bots.some((b) => b.id === cur)) {
+      const o = el("option", "", `（未知 Bot：${cur}）`);
+      o.value = cur;
+      sel.appendChild(o);
+    }
+    sel.value = cur;
+  }
+
+  if (node.type === "bot_pool") {
+    const wrap = $("ins-bots");
+    wrap.textContent = "";
+    const cur = node.config && Array.isArray(node.config.botIds) ? node.config.botIds : [];
+    if (!wb.bots.length) wrap.appendChild(el("div", "ins-label", "（没有 Bot，先去左侧建一个）"));
+    for (const b of wb.bots) {
+      const lab = el("label", "ins-bot-check");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = b.id;
+      cb.checked = cur.includes(b.id);
+      cb.addEventListener("change", syncPoolBots);
+      lab.appendChild(cb);
+      lab.appendChild(el("span", "", `${b.name}（${b.role}）`));
+      wrap.appendChild(lab);
+    }
+  }
+}
+
 function renderProject() {
   const project = wb.project;
   const canvas = $("wb-canvas");
@@ -363,7 +736,19 @@ function renderProject() {
     $("wb-events").textContent = "";
     $("wb-artifacts").textContent = "";
     $("wb-busy").classList.toggle("hidden", !wb.busy);
+    renderEditBars();
+    renderPalette();
+    renderInspector();
     return;
+  }
+
+  // drop selections that point at nodes which no longer exist
+  if (wb.selectedNodeId && !project.graph.nodes.some((n) => n.id === wb.selectedNodeId)) {
+    wb.selectedNodeId = null;
+    wb.insFor = null;
+  }
+  if (wb.linkFrom && !project.graph.nodes.some((n) => n.id === wb.linkFrom.node)) {
+    wb.linkFrom = null;
   }
 
   const gs = wb.graphState;
@@ -380,20 +765,32 @@ function renderProject() {
   resume.disabled = wb.busy || st !== "paused";
   $("wb-busy").classList.toggle("hidden", !wb.busy);
 
-  // ---- canvas ----
+  // ---- cards first: edges anchor to the live port elements ----
   const pos = layoutPositions(project);
-  drawEdges(project, pos);
   for (const node of project.graph.nodes) {
     const run = gs && gs.runs ? gs.runs[node.id] : null;
     const ns = run ? run.state : "idle";
-    const card = el("div", `node-card state-${ns}`);
+    const card = el(
+      "div",
+      `node-card state-${ns}` + (node.id === wb.selectedNodeId ? " selected" : "")
+    );
     card.style.left = pos[node.id].x + "px";
     card.style.top = pos[node.id].y + "px";
     card.dataset.nodeId = node.id;
 
     const top = el("div", "node-top");
     top.appendChild(el("span", "node-kind", node.type));
-    top.appendChild(el("span", "node-state", ns));
+    const topRight = el("div", "node-top-right");
+    topRight.appendChild(el("span", "node-state", ns));
+    const del = el("button", "node-x", "✕");
+    del.title = "删除节点";
+    del.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (wb.busy) return;
+      if (window.confirm(`删除节点「${node.title || node.id}」？`)) deleteNode(node.id);
+    });
+    topRight.appendChild(del);
+    top.appendChild(topRight);
     card.appendChild(top);
 
     card.appendChild(el("div", "node-title", node.title || node.id));
@@ -404,6 +801,9 @@ function renderProject() {
     if (node.type === "bot_chat" && node.config && node.config.botId) {
       const bot = wb.bots.find((b) => b.id === node.config.botId);
       bits.push(bot ? bot.name : node.config.botId);
+    }
+    if (node.type === "bot_pool" && node.config && Array.isArray(node.config.botIds)) {
+      bits.push(`${node.config.botIds.length} 个 Bot`);
     }
     meta.textContent = bits.join(" · ");
     card.appendChild(meta);
@@ -443,9 +843,52 @@ function renderProject() {
       card.appendChild(gate);
     }
 
+    // ---- ports (click an out port, then an in port, to connect) ----
+    const ps = portsOf(node.type);
+    if (ps.inputs.length || ps.outputs.length) {
+      const ports = el("div", "node-ports");
+      const inWrap = el("div", "ports-in");
+      for (const p of ps.inputs) {
+        const b = el("button", "port in" + (wb.linkFrom ? " target" : ""), p.name);
+        b.dataset.nodeId = node.id;
+        b.dataset.port = p.name;
+        b.dataset.dir = "in";
+        b.dataset.ty = p.ty;
+        b.title = `输入 ${p.name} (${p.ty})`;
+        b.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          onPortClick(node.id, p.name, "in", p.ty);
+        });
+        inWrap.appendChild(b);
+      }
+      const outWrap = el("div", "ports-out");
+      for (const p of ps.outputs) {
+        const active = wb.linkFrom && wb.linkFrom.node === node.id && wb.linkFrom.port === p.name;
+        const b = el("button", "port out" + (active ? " active" : ""), p.name);
+        b.dataset.nodeId = node.id;
+        b.dataset.port = p.name;
+        b.dataset.dir = "out";
+        b.dataset.ty = p.ty;
+        b.title = `输出 ${p.name} (${p.ty})`;
+        b.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          onPortClick(node.id, p.name, "out", p.ty);
+        });
+        outWrap.appendChild(b);
+      }
+      ports.appendChild(inWrap);
+      ports.appendChild(outWrap);
+      card.appendChild(ports);
+    }
+
     makeDraggable(card, project.id, node.id, pos[node.id]);
+    card.addEventListener("click", (ev) => {
+      if (ev.target.closest("button")) return;
+      selectNode(node.id);
+    });
     canvas.appendChild(card);
   }
+  drawEdges(project);
 
   // ---- events (newest first) ----
   const evList = $("wb-events");
@@ -468,6 +911,10 @@ function renderProject() {
     li.addEventListener("click", () => openArtifact(a.name));
     artList.appendChild(li);
   }
+
+  renderEditBars();
+  renderPalette();
+  renderInspector();
 }
 
 function makeDraggable(card, projectId, nodeId, start) {
@@ -491,9 +938,7 @@ function makeDraggable(card, projectId, nodeId, start) {
     drag.y = Math.max(4, ev.clientY - drag.dy);
     card.style.left = drag.x + "px";
     card.style.top = drag.y + "px";
-    if (wb.project) {
-      drawEdges(wb.project, currentPositions());
-    }
+    if (wb.project) drawEdges(wb.project);
   });
   const finish = () => {
     if (!drag) return;
@@ -503,17 +948,6 @@ function makeDraggable(card, projectId, nodeId, start) {
   };
   card.addEventListener("pointerup", finish);
   card.addEventListener("pointercancel", finish);
-}
-
-function currentPositions() {
-  const pos = {};
-  for (const c of $("wb-canvas").querySelectorAll(".node-card")) {
-    pos[c.dataset.nodeId] = {
-      x: parseFloat(c.style.left) || 0,
-      y: parseFloat(c.style.top) || 0,
-    };
-  }
-  return pos;
 }
 
 function formatTime(ts) {
@@ -749,6 +1183,75 @@ $("wb-resume").addEventListener("click", () => {
 
 $("wb-preview-close").addEventListener("click", () => {
   $("wb-preview").classList.add("hidden");
+});
+
+/* ---- P5: canvas editing controls --------------------------------------- */
+
+$("wb-add-node").addEventListener("click", () => {
+  if (!wb.project) return;
+  wb.paletteOpen = !wb.paletteOpen;
+  renderPalette();
+});
+
+$("wb-relayout").addEventListener("click", () => {
+  if (!wb.projectId) return;
+  try {
+    localStorage.removeItem("musedesk.layout." + wb.projectId);
+  } catch (_) {
+    /* ignore */
+  }
+  renderProject();
+});
+
+$("ins-bot").addEventListener("change", () => {
+  const cfg = readConfigArea();
+  cfg.botId = $("ins-bot").value;
+  writeConfigArea(cfg);
+});
+
+$("ins-save").addEventListener("click", async () => {
+  const nodeId = wb.selectedNodeId;
+  if (!nodeId || !wb.project || wb.busy) return;
+  let cfg;
+  try {
+    const raw = $("ins-config").value.trim();
+    cfg = raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    $("ins-error").textContent = "config 不是合法 JSON：" + e.message;
+    return;
+  }
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+    $("ins-error").textContent = "config 必须是 JSON 对象";
+    return;
+  }
+  $("ins-error").textContent = "";
+  const title = $("ins-title").value.trim();
+  const ok = await editGraph((g) => {
+    const n = g.nodes.find((x) => x.id === nodeId);
+    if (!n) return false;
+    n.title = title;
+    n.config = cfg;
+    return true;
+  });
+  if (ok) {
+    wb.insFor = null;
+    renderProject();
+  }
+});
+
+$("ins-delete").addEventListener("click", () => {
+  const nodeId = wb.selectedNodeId;
+  if (!nodeId || wb.busy) return;
+  const node = wb.project && wb.project.graph.nodes.find((n) => n.id === nodeId);
+  if (!window.confirm(`删除节点「${(node && node.title) || nodeId}」？`)) return;
+  deleteNode(nodeId);
+});
+
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && wb.linkFrom) {
+    wb.linkFrom = null;
+    renderProject();
+  }
 });
 
 /* ---- boot -------------------------------------------------------------- */

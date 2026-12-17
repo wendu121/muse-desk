@@ -168,6 +168,64 @@ const FAKE_TAURI = String.raw`
     return r;
   }
 
+  const CATALOG = [
+    { kind: "input_text", label: "任务输入", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { text: "" } },
+    { kind: "input_file", label: "文件输入", inputs: [], outputs: [{ name: "out", ty: "file" }], executable: false, defaultConfig: { path: "" } },
+    { kind: "bot_chat", label: "Bot 对话", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { botId: "" } },
+    { kind: "bot_pool", label: "Bot 池（并行）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: false, defaultConfig: { botIds: [] } },
+    { kind: "merge_concat", label: "合并·拼接", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "text" }], executable: false, defaultConfig: {} },
+    { kind: "merge_vote", label: "合并·投票", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "json" }], executable: false, defaultConfig: {} },
+    { kind: "merge_judge", label: "合并·评审", inputs: [{ name: "candidates", ty: "json" }, { name: "criteria", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: false, defaultConfig: { criteria: "" } },
+    { kind: "branch_if", label: "条件分支", inputs: [{ name: "in", ty: "text" }], outputs: [{ name: "true", ty: "text" }, { name: "false", ty: "text" }], executable: false, defaultConfig: { field: "", equals: "" } },
+    { kind: "loop_map", label: "循环展开", inputs: [{ name: "list", ty: "json" }, { name: "template", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: false, defaultConfig: { maxItems: 10 } },
+    { kind: "human_gate", label: "人工闸门", inputs: [{ name: "in", ty: "any" }], outputs: [{ name: "out", ty: "any" }], executable: true, defaultConfig: {} },
+    { kind: "transform", label: "转换", inputs: [{ name: "in", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: false, defaultConfig: { template: "" } },
+    { kind: "output_file", label: "产出文件", inputs: [{ name: "content", ty: "any" }], outputs: [], executable: true, defaultConfig: {} },
+    { kind: "trigger_schedule", label: "定时触发", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: false, defaultConfig: { cron: "" } },
+    { kind: "subgraph", label: "子图", inputs: [{ name: "in", ty: "any" }], outputs: [{ name: "out", ty: "any" }], executable: false, defaultConfig: { projectId: "" } },
+  ];
+  // mirrors musedesk_core::graph::validate (ids / ports / direction / types / cycle)
+  function validateGraph(g) {
+    if (!g || !Array.isArray(g.nodes) || g.nodes.length === 0) return "graph has no nodes";
+    const ids = new Set();
+    for (const n of g.nodes) {
+      if (ids.has(n.id)) return "duplicate node id: " + n.id;
+      ids.add(n.id);
+    }
+    const typeOf = (n, port, dir) => {
+      const info = CATALOG.find((c) => c.kind === n.type);
+      if (!info) return null;
+      const hit = (dir === "outs" ? info.outputs : info.inputs).find((p) => p.name === port);
+      return hit ? hit.ty : null;
+    };
+    for (const e of g.edges || []) {
+      const a = g.nodes.find((n) => n.id === e.from.node);
+      const b = g.nodes.find((n) => n.id === e.to.node);
+      if (!a) return "unknown node: " + e.from.node;
+      if (!b) return "unknown node: " + e.to.node;
+      const ft = typeOf(a, e.from.port, "outs");
+      if (!ft) return "unknown port " + e.from.node + "." + e.from.port;
+      const tt = typeOf(b, e.to.port, "ins");
+      if (!tt) return "unknown port " + e.to.node + "." + e.to.port;
+      if (ft !== "any" && tt !== "any" && ft !== tt) {
+        return "port type mismatch: " + e.from.node + "." + e.from.port + " -> " + e.to.node + "." + e.to.port;
+      }
+    }
+    const indeg = {};
+    const adj = {};
+    g.nodes.forEach((n) => { indeg[n.id] = 0; adj[n.id] = []; });
+    (g.edges || []).forEach((e) => { indeg[e.to.node] += 1; adj[e.from.node].push(e.to.node); });
+    const q = g.nodes.filter((n) => indeg[n.id] === 0).map((n) => n.id);
+    let seen = 0;
+    while (q.length) {
+      const id = q.shift();
+      seen++;
+      for (const t of adj[id]) if (--indeg[t] === 0) q.push(t);
+    }
+    if (seen !== g.nodes.length) return "graph contains a cycle";
+    return null;
+  }
+
   const handlers = {
     get_state: () => ({ accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 }),
     list_bots: () => db.bots,
@@ -197,6 +255,31 @@ const FAKE_TAURI = String.raw`
       return p;
     },
     get_project: (a) => db.projects.find((p) => p.id === a.id),
+    graph_catalog: () => CATALOG,
+    update_project: (a) => {
+      const p = db.projects.find((x) => x.id === a.id);
+      if (!p) throw new Error("project not found");
+      const patch = a.patch || {};
+      if (patch.graph) {
+        const err = validateGraph(patch.graph);
+        if (err) throw new Error("invalid graph: " + err);
+        if (JSON.stringify(patch.graph) !== JSON.stringify(p.graph)) {
+          p.graph = patch.graph;
+          delete db.state[p.id];
+          p.status = "idle";
+          p.dispatches = 0;
+          p.completedAt = null;
+          ev(p.id, "project.graph_updated", {
+            text: patch.graph.nodes.length + " nodes / " + patch.graph.edges.length + " edges",
+          });
+        }
+      }
+      if (patch.name) p.name = patch.name;
+      if (patch.brief !== undefined) p.brief = patch.brief;
+      if (patch.memberBotIds) p.memberBotIds = patch.memberBotIds;
+      p.updatedAt = Date.now();
+      return p;
+    },
     project_graph_state: (a) => db.state[a.projectId] || null,
     project_events: (a) => db.events[a.projectId] || [],
     project_artifacts: (a) => db.artifacts[a.projectId] || [],
@@ -246,6 +329,14 @@ const TEST_SRC = String.raw`
   const results = [];
   const ok = (name, cond, extra) => results.push({ name: name, pass: !!cond, extra: extra === undefined ? "" : String(extra) });
   const $ = (id) => document.getElementById(id);
+  window.confirm = () => true;
+  const portBtn = (node, port, dir) =>
+    document.querySelector('.port.' + dir + '[data-node-id="' + node + '"][data-port="' + port + '"]');
+  const updCalls = () => window.__calls.filter((c) => c.cmd === "update_project");
+  const lastGraph = () => {
+    const c = updCalls().pop();
+    return c && c.args.patch.graph;
+  };
 
   for (let i = 0; i < 60 && $("account-list").children.length === 0; i++) await sleep(50);
   ok("boot: account list rendered", $("account-list").children.length === 1, $("account-list").children.length);
@@ -362,6 +453,168 @@ const TEST_SRC = String.raw`
   ok("human_decision approve sent", dec && dec.args.approve === true && dec.args.nodeId === "gate" && dec.args.projectId === "proj-2", JSON.stringify(dec && dec.args));
   ok("gate project all done", document.querySelectorAll(".node-card.state-done").length === 4, document.querySelectorAll(".node-card.state-done").length);
   ok("gate project completed", $("wb-sub").textContent.indexOf("completed") >= 0, $("wb-sub").textContent);
+
+  // ================= P5: editable canvas =================
+  // a second bot so bot_chat select / bot_pool checkboxes have something to switch to
+  $("btn-add-bot").click();
+  $("b-name").value = "评审";
+  $("b-account").value = "acc-1";
+  $("b-role").value = "reviewer";
+  $("bot-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await sleep(150);
+  ok("P5: second bot created", document.querySelectorAll("#bot-list .item").length === 2, document.querySelectorAll("#bot-list .item").length);
+
+  // ---- palette + add node
+  ok("P5: palette hidden initially", $("wb-palette").classList.contains("hidden"));
+  $("wb-add-node").click();
+  await sleep(30);
+  ok("P5: palette opens with 14 kinds", !$("wb-palette").classList.contains("hidden") && document.querySelectorAll("#wb-palette .palette-item").length === 14, document.querySelectorAll("#wb-palette .palette-item").length);
+  ok("P5: palette marks 10 reducer-only kinds", document.querySelectorAll("#wb-palette .palette-item.reducer-only").length === 10, document.querySelectorAll("#wb-palette .palette-item.reducer-only").length);
+  document.querySelector('#wb-palette .palette-item[data-kind="bot_pool"]').click();
+  await sleep(150);
+  const g1 = lastGraph();
+  const poolNode1 = g1 && g1.nodes.find((n) => n.id === "pool");
+  ok("P5: add node → update_project with bot_pool", !!poolNode1 && poolNode1.type === "bot_pool" && poolNode1.title === "Bot 池（并行）", JSON.stringify(poolNode1));
+  ok("P5: new bot_pool defaults to first bot", poolNode1 && JSON.stringify(poolNode1.config.botIds) === JSON.stringify(["bot-1"]), JSON.stringify(poolNode1 && poolNode1.config));
+  ok("P5: palette closes after adding", $("wb-palette").classList.contains("hidden"));
+  ok("P5: canvas now has 5 cards", document.querySelectorAll("#wb-canvas .node-card").length === 5, document.querySelectorAll("#wb-canvas .node-card").length);
+  ok("P5: new node auto-selected + inspector open", !$("wb-inspector").classList.contains("hidden") && $("ins-id").textContent === "pool", $("ins-id").textContent);
+  ok("P5: pool inspector shows bot checkboxes, hides bot select", !$("ins-bots-row").classList.contains("hidden") && $("ins-bot-row").classList.contains("hidden") && document.querySelectorAll("#ins-bots input[type=checkbox]").length === 2, document.querySelectorAll("#ins-bots input[type=checkbox]").length);
+  ok("P5: memberBotIds collected from graph", JSON.stringify(updCalls().pop().args.patch.memberBotIds) === JSON.stringify(["bot-1"]), JSON.stringify(updCalls().pop().args.patch.memberBotIds));
+  ok("P5: graph edit resets run state (5 idle, start enabled)", document.querySelectorAll(".node-card.state-idle").length === 5 && !$("wb-start").disabled, document.querySelectorAll(".node-card.state-idle").length + "/" + $("wb-start").disabled);
+  ok("P5: graph_updated event listed first", document.querySelector("#wb-events li .ev-kind").textContent === "project.graph_updated", document.querySelector("#wb-events li .ev-kind").textContent);
+  ok("P5: cards render ports from catalog", portBtn("pool", "out", "out") && portBtn("pool", "task", "in") && document.querySelectorAll('.node-card[data-node-id="in"] .port').length === 1, document.querySelectorAll("#wb-canvas .port").length);
+
+  // ---- add merge_concat, then try a type-mismatched link (text -> json)
+  $("wb-add-node").click();
+  await sleep(30);
+  document.querySelector('#wb-palette .palette-item[data-kind="merge_concat"]').click();
+  await sleep(150);
+  ok("P5: second add node → 6 cards", document.querySelectorAll("#wb-canvas .node-card").length === 6 && lastGraph().nodes.some((n) => n.id === "concat" && n.type === "merge_concat"), document.querySelectorAll("#wb-canvas .node-card").length);
+
+  const nUpdBeforeMismatch = updCalls().length;
+  portBtn("in", "out", "out").click();
+  await sleep(20);
+  ok("P5: clicking an out port starts linking (hint + active)", !$("wb-link-hint").classList.contains("hidden") && $("wb-link-hint").textContent.indexOf("in.out") >= 0 && portBtn("in", "out", "out").classList.contains("active"), $("wb-link-hint").textContent);
+  ok("P5: input ports get target highlight while linking", document.querySelectorAll(".port.in.target").length > 0, document.querySelectorAll(".port.in.target").length);
+  portBtn("concat", "candidates", "in").click();
+  await sleep(80);
+  ok("P5: type mismatch blocked locally (no update_project)", updCalls().length === nUpdBeforeMismatch, updCalls().length - nUpdBeforeMismatch);
+  ok("P5: type mismatch error shown", $("wb-edit-error").textContent.indexOf("端口类型不匹配") >= 0 && $("wb-edit-error").textContent.indexOf("text") >= 0 && $("wb-edit-error").textContent.indexOf("json") >= 0, $("wb-edit-error").textContent);
+  ok("P5: linking cancelled after a bad link", $("wb-link-hint").classList.contains("hidden"));
+
+  // ---- valid link: pool.out (json) -> concat.candidates (json)
+  portBtn("pool", "out", "out").click();
+  await sleep(20);
+  portBtn("concat", "candidates", "in").click();
+  await sleep(150);
+  const g2 = lastGraph();
+  ok("P5: valid link persisted via update_project", g2 && g2.edges.some((e) => e.from.node === "pool" && e.from.port === "out" && e.to.node === "concat" && e.to.port === "candidates"), JSON.stringify(g2 && g2.edges));
+  ok("P5: 4 edges drawn", document.querySelectorAll("#wb-edges path").length === 4, document.querySelectorAll("#wb-edges path").length);
+  ok("P5: error bar cleared after a good save", $("wb-edit-error").classList.contains("hidden"));
+  ok("P5: link hint gone after connecting", $("wb-link-hint").classList.contains("hidden"));
+
+  // ---- duplicate link rejected locally
+  const nUpdBeforeDup = updCalls().length;
+  portBtn("pool", "out", "out").click();
+  await sleep(20);
+  portBtn("concat", "candidates", "in").click();
+  await sleep(80);
+  ok("P5: duplicate edge rejected locally", updCalls().length === nUpdBeforeDup && $("wb-edit-error").textContent.indexOf("已经存在") >= 0, $("wb-edit-error").textContent);
+
+  // ---- cycle rejected by the backend (concat.out -> pool.task)
+  portBtn("concat", "out", "out").click();
+  await sleep(20);
+  portBtn("pool", "task", "in").click();
+  await sleep(150);
+  ok("P5: backend cycle rejection surfaces in error bar", $("wb-edit-error").textContent.indexOf("cycle") >= 0, $("wb-edit-error").textContent);
+  ok("P5: rejected graph not applied (still 4 edges)", document.querySelectorAll("#wb-edges path").length === 4, document.querySelectorAll("#wb-edges path").length);
+
+  // ---- in-port click without a source
+  portBtn("out", "content", "in").click();
+  await sleep(30);
+  ok("P5: in-port click without source explains what to do", $("wb-edit-error").textContent.indexOf("先点一个输出端口") >= 0, $("wb-edit-error").textContent);
+
+  // ---- inspector: select card, switch bot, rename, save
+  document.querySelector('.node-card[data-node-id="bot"]').click();
+  await sleep(60);
+  ok("P5: clicking a card selects it", document.querySelector('.node-card[data-node-id="bot"]').classList.contains("selected"));
+  ok("P5: bot node inspector shows bot select", !$("ins-bot-row").classList.contains("hidden") && $("ins-bots-row").classList.contains("hidden") && $("ins-id").textContent === "bot", $("ins-id").textContent);
+  ok("P5: bot select lists both bots", $("ins-bot").options.length === 2, $("ins-bot").options.length);
+  $("ins-bot").value = "bot-2";
+  $("ins-bot").dispatchEvent(new Event("change"));
+  ok("P5: bot select syncs the config JSON", JSON.parse($("ins-config").value).botId === "bot-2", $("ins-config").value);
+  $("ins-title").value = "评审员";
+  $("ins-save").click();
+  await sleep(150);
+  const g3 = lastGraph();
+  const botNode3 = g3 && g3.nodes.find((n) => n.id === "bot");
+  ok("P5: inspector save writes title + config.botId", !!botNode3 && botNode3.title === "评审员" && botNode3.config.botId === "bot-2", JSON.stringify(botNode3));
+  ok("P5: card re-renders title + bot name", document.querySelector('.node-card[data-node-id="bot"] .node-title').textContent === "评审员" && document.querySelector('.node-card[data-node-id="bot"] .node-meta').textContent.indexOf("评审") >= 0, document.querySelector('.node-card[data-node-id="bot"] .node-meta').textContent);
+  ok("P5: memberBotIds picks up bot-2 and pool bot-1", JSON.stringify(updCalls().pop().args.patch.memberBotIds) === JSON.stringify(["bot-2", "bot-1"]), JSON.stringify(updCalls().pop().args.patch.memberBotIds));
+
+  // ---- inspector: pool multi-select checkboxes
+  document.querySelector('.node-card[data-node-id="pool"]').click();
+  await sleep(60);
+  ok("P5: pool inspector shows 2 checkboxes", !$("ins-bots-row").classList.contains("hidden") && document.querySelectorAll("#ins-bots input[type=checkbox]").length === 2, document.querySelectorAll("#ins-bots input[type=checkbox]").length);
+  const cbs = document.querySelectorAll("#ins-bots input[type=checkbox]");
+  cbs[1].checked = true;
+  cbs[1].dispatchEvent(new Event("change"));
+  ok("P5: pool checkbox syncs config JSON", JSON.parse($("ins-config").value).botIds.length === 2, $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const poolNode4 = lastGraph().nodes.find((n) => n.id === "pool");
+  ok("P5: pool save writes both botIds", JSON.stringify(poolNode4.config.botIds) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify(poolNode4.config));
+  ok("P5: pool card meta shows 2 bots", document.querySelector('.node-card[data-node-id="pool"] .node-meta').textContent.indexOf("2 个 Bot") >= 0, document.querySelector('.node-card[data-node-id="pool"] .node-meta').textContent);
+
+  // ---- delete a node (✕ on the card) removes it + its edges
+  const nUpdBeforeDel = updCalls().length;
+  document.querySelector('.node-card[data-node-id="concat"] .node-x').click();
+  await sleep(150);
+  const g5 = lastGraph();
+  ok("P5: card ✕ calls update_project once", updCalls().length === nUpdBeforeDel + 1, updCalls().length - nUpdBeforeDel);
+  ok("P5: deleted node removed from graph", !g5.nodes.some((n) => n.id === "concat"));
+  ok("P5: incident edges removed with the node", !g5.edges.some((e) => e.from.node === "concat" || e.to.node === "concat"), JSON.stringify(g5.edges));
+  ok("P5: canvas back to 5 cards / 3 edges", document.querySelectorAll("#wb-canvas .node-card").length === 5 && document.querySelectorAll("#wb-edges path").length === 3, document.querySelectorAll("#wb-canvas .node-card").length + "/" + document.querySelectorAll("#wb-edges path").length);
+
+  // ---- delete an edge by clicking the path
+  const nUpdBeforeEdge = updCalls().length;
+  document.querySelector('#wb-edges path[data-edge-index="0"]').dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  await sleep(150);
+  const g6 = lastGraph();
+  ok("P5: edge click calls update_project", updCalls().length === nUpdBeforeEdge + 1, updCalls().length - nUpdBeforeEdge);
+  ok("P5: clicked edge removed, others kept", g6.edges.length === 2 && !g6.edges.some((e) => e.from.node === "in" && e.to.node === "gate") && g6.edges.some((e) => e.from.node === "gate" && e.to.node === "bot"), JSON.stringify(g6.edges));
+  ok("P5: edges redrawn (2 paths)", document.querySelectorAll("#wb-edges path").length === 2, document.querySelectorAll("#wb-edges path").length);
+
+  // ---- inspector delete button
+  document.querySelector('.node-card[data-node-id="pool"]').click();
+  await sleep(60);
+  $("ins-delete").click();
+  await sleep(150);
+  ok("P5: inspector delete removes the node", !lastGraph().nodes.some((n) => n.id === "pool"));
+  ok("P5: inspector hidden after deleting the selected node", $("wb-inspector").classList.contains("hidden"));
+
+  // ---- relayout clears saved positions
+  localStorage.setItem("musedesk.layout.proj-2", JSON.stringify({ in: { x: 500, y: 500 } }));
+  $("wb-relayout").click();
+  ok("P5: relayout drops saved positions", localStorage.getItem("musedesk.layout.proj-2") === null);
+
+  // ---- Escape cancels a pending link
+  portBtn("in", "out", "out").click();
+  await sleep(20);
+  ok("P5: linking started before Escape", !$("wb-link-hint").classList.contains("hidden"));
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await sleep(30);
+  ok("P5: Escape cancels linking", $("wb-link-hint").classList.contains("hidden") && !portBtn("in", "out", "out").classList.contains("active"));
+
+  // ---- invalid config JSON rejected client-side
+  document.querySelector('.node-card[data-node-id="bot"]').click();
+  await sleep(60);
+  $("ins-config").value = "{not json";
+  const nUpdBeforeBadJson = updCalls().length;
+  $("ins-save").click();
+  await sleep(80);
+  ok("P5: invalid config JSON rejected client-side", updCalls().length === nUpdBeforeBadJson && $("ins-error").textContent.indexOf("JSON") >= 0, $("ins-error").textContent);
 
   // ---- back to accounts tab
   document.querySelector('.tab[data-tab="accounts"]').click();

@@ -9,7 +9,7 @@
   <body>
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
-        MuseDesk <span class="tag">Rust · P4</span>
+        MuseDesk <span class="tag">Rust · P5</span>
       </div>
       <div class="win-actions">
         <button id="btn-min" title="最小化" aria-label="minimize">─</button>
@@ -125,18 +125,42 @@
               <div id="wb-sub" class="wb-sub">在左侧新建或选择一个项目</div>
             </div>
             <div class="wb-actions">
+              <button id="wb-add-node" title="往画布里加一个节点">＋ 节点</button>
+              <button id="wb-relayout" title="清掉手动拖的位置，按最长路径重新分层">重排</button>
               <button id="wb-start" class="primary" disabled>开始</button>
               <button id="wb-pause" disabled>暂停</button>
               <button id="wb-resume" disabled>继续</button>
               <span id="wb-busy" class="wb-busy hidden">运行中…</span>
             </div>
           </header>
+          <div id="wb-edit-error" class="wb-error hidden"></div>
 
           <div class="wb-body">
+            <div id="wb-palette" class="palette hidden"></div>
+            <div id="wb-link-hint" class="link-hint hidden"></div>
             <div id="wb-canvas" class="canvas">
               <svg id="wb-edges" class="edges" width="2400" height="1600"></svg>
             </div>
             <aside class="wb-side">
+              <div id="wb-inspector" class="wb-inspector hidden">
+                <div class="wb-side-title">节点 <span id="ins-id"></span></div>
+                <div class="ins-body">
+                  <label>标题<input id="ins-title" /></label>
+                  <div id="ins-bot-row" class="hidden">
+                    <label>Bot<select id="ins-bot"></select></label>
+                  </div>
+                  <div id="ins-bots-row" class="hidden">
+                    <div class="ins-label">Bot 池（可多选）</div>
+                    <div id="ins-bots" class="ins-bots"></div>
+                  </div>
+                  <label>config（JSON 对象）<textarea id="ins-config" rows="5" spellcheck="false"></textarea></label>
+                  <div id="ins-error" class="error"></div>
+                  <div class="ins-actions">
+                    <button id="ins-save" class="primary">保存</button>
+                    <button id="ins-delete">删除节点</button>
+                  </div>
+                </div>
+              </div>
               <div class="wb-side-title">事件</div>
               <ol id="wb-events" class="event-list"></ol>
               <div class="wb-side-title">产物</div>

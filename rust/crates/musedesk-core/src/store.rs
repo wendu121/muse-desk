@@ -28,6 +28,7 @@ fn invalid_data<E: std::fmt::Display>(e: E) -> io::Error {
 ///     summary.md
 ///     artifacts/<taskId>-<attempt>.md
 /// ```
+#[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
 }

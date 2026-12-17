@@ -88,12 +88,65 @@ pub enum NodeKind {
     Subgraph,
 }
 
+impl NodeKind {
+    /// Every kind, in the order the UI palette shows them.
+    pub const ALL: [NodeKind; 14] = [
+        NodeKind::InputText,
+        NodeKind::InputFile,
+        NodeKind::BotChat,
+        NodeKind::BotPool,
+        NodeKind::MergeConcat,
+        NodeKind::MergeVote,
+        NodeKind::MergeJudge,
+        NodeKind::BranchIf,
+        NodeKind::LoopMap,
+        NodeKind::HumanGate,
+        NodeKind::Transform,
+        NodeKind::OutputFile,
+        NodeKind::TriggerSchedule,
+        NodeKind::Subgraph,
+    ];
+
+    /// Wire name (matches the serde `snake_case` representation).
+    pub fn as_str(&self) -> &'static str {
+        use NodeKind::*;
+        match self {
+            InputText => "input_text",
+            InputFile => "input_file",
+            BotChat => "bot_chat",
+            BotPool => "bot_pool",
+            MergeConcat => "merge_concat",
+            MergeVote => "merge_vote",
+            MergeJudge => "merge_judge",
+            BranchIf => "branch_if",
+            LoopMap => "loop_map",
+            HumanGate => "human_gate",
+            Transform => "transform",
+            OutputFile => "output_file",
+            TriggerSchedule => "trigger_schedule",
+            Subgraph => "subgraph",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortType {
     Text,
     Json,
     File,
     Any,
+}
+
+impl PortType {
+    pub fn as_str(&self) -> &'static str {
+        use PortType::*;
+        match self {
+            Text => "text",
+            Json => "json",
+            File => "file",
+            Any => "any",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]

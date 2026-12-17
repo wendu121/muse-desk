@@ -13,7 +13,8 @@ rust/
     src/contract.rs                  # parse_output_contract (## ARTIFACT block)
     src/prompt.rs                    # assemble_prompt + layered truncation
     src/store.rs                     # bots.json + projects/<id>/ JSON store, atomic writes
-    tests/graph_flow.rs              # 19 tests
+    src/catalog.rs                   # P5: node palette catalog (labels, ports, default config, executability)
+    tests/graph_flow.rs              # 20 tests
   crates/musedesk-runtime/           # P1: account model + isolation + hibernation policy (no Tauri dep)
     src/account.rs                   # Account / AccountDraft / AccountPatch, UA & proxy resolution
     src/accounts_store.rs            # accounts.json atomic store, create/update/delete
@@ -27,20 +28,21 @@ rust/
     src/webdav.rs                    # P2: WebDAV URL normalize + scrypt/AES-256-GCM envelope
     src/site.rs                      # P2: is_muse_host
     src/bots.rs                      # P3: Bot CRUD over bots.json (BotDraft / BotPatch)
-    src/projects.rs                  # P3: Project CRUD, single_bot_graph, role_salt
+    src/projects.rs                  # P3: Project CRUD, single_bot_graph, role_salt (P5: graph edits reset run state)
     src/executor.rs                  # P3: Executor (drives reduce_graph, cache.json, state.json, NodeRunner trait)
     tests/runtime_flow.rs            # 10 tests
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
+    tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
-  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 51 assertions)
+  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
     tauri.conf.json                  # frameless main window (1280x820, decorations:false), frontendDist: ui
     capabilities/default.json        # core:default + window start-dragging
     src/main.rs                      # commands: accounts CRUD, activate/hibernate, accounts_set_visible, stage bounds, window controls
     src/theater_cmds.rs              # P2 commands: theater_* / broadcast_prompt / handoff_conversation
-    src/bot_cmds.rs                  # P3 commands: bots/projects CRUD + project_start/resume/pause/human_decision + artifacts + WebviewRunner
-    ui/                              # vanilla JS shell (no build step): 账号 tab + 工作台 tab (bots/projects/canvas)
+    src/bot_cmds.rs                  # P3 commands: bots/projects CRUD + graph_catalog + project_start/resume/pause/human_decision + artifacts + WebviewRunner
+    ui/                              # vanilla JS shell (no build step): 账号 tab + 工作台 tab (bots/projects/editable canvas)
     icons/                           # icon.ico (generated from assets/icon.png) + icon.png
 ```
 
@@ -197,13 +199,49 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   start → artifact preview → card drag → human gate approve → back to accounts, and asserts
   the DOM (51 assertions).
 
-### Next (P5+)
+### P5 — editable canvas (add / delete nodes, connect ports, pick Bot, edit config)
+
+- `musedesk-core/src/catalog.rs` — `node_catalog()` / `kind_info(kind)` / `is_executable(kind)`:
+  for every `NodeKind` (14) the palette gets `{ kind, label, inputs, outputs, executable,
+  defaultConfig }`. Ports are derived from `domain::node_ports`, so the UI never hard-codes a
+  port table. `executable` is true only for `input_text` / `bot_chat` / `human_gate` / `output_file`
+  (the kinds the executor or reducer actually handles today); the other 10 are marked
+  "执行器未支持" in the palette.
+- Shell command `graph_catalog` (registered in `main.rs`) returns `node_catalog()`.
+- `update_project { graph }` semantics (`projects.rs`): a **changed** graph drops `state.json`,
+  sets `status = idle`, `dispatches = 0`, `completed_at = null` and appends a
+  `project.graph_updated` event (`"<n> nodes / <m> edges"`); `cache.json` is kept, because cache
+  keys are content-addressed (untouched nodes still hit on the next run). An identical graph or an
+  invalid graph (cycle / bad port / type mismatch / duplicate id) leaves the run state untouched.
+- UI (`apps/desktop/ui/app.js`):
+  - **palette** (`＋ 节点` → `#wb-palette`): one button per catalog kind; adds a node with a
+    unique id (`in`, `bot`, `pool`, `concat`, … then `bot2`, …), the catalog `defaultConfig`
+    (`bot_chat.botId` / `bot_pool.botIds` default to the first enabled Bot), a title = label, and
+    parks the card below the current layout (saved in `localStorage`).
+  - **ports**: each card renders its input ports (left, from catalog) and output ports (right);
+    click an **out** port → linking mode (hint bar + `.active` on the source, `.target` on all
+    input ports) → click an **in** port → edge added. Local checks: unknown port, port type
+    mismatch (text/json/file/any), duplicate edge. Cycles / anything else is rejected by the
+    backend and the `invalid graph: …` message is shown in `#wb-edit-error` (the canvas reloads
+    the persisted graph on failure).
+  - **edges** are anchored to the live port DOM rects (so they follow the actual port, not a
+    fixed card height); clicking an edge deletes it (confirm).
+  - **node card** gets a `✕` delete button (removes the node + its incident edges).
+  - **inspector** (`#wb-inspector`, right side): appears when a card is selected — title, Bot
+    select for `bot_chat`, multi-select checkboxes for `bot_pool`, raw `config` JSON textarea
+    (invalid JSON rejected client-side), 保存 / 删除节点.
+  - every mutation is written back with `update_project { id, patch: { graph, memberBotIds } }`;
+    `memberBotIds` is re-derived from `bot_chat.botId` + `bot_pool.botIds`.
+  - `重排` clears `localStorage["musedesk.layout.<projectId>"]`; `Esc` cancels linking.
+- `scripts/ui_smoke.mjs` — fake backend grows `graph_catalog` + `update_project` (mirrors
+  `validate`: ids / ports / direction / types / cycle, and drops `state` on a changed graph);
+  103 assertions (52 new for P5).
+
+### Next (P6+)
 
 - `bot.pool` / `merge.*` / `branch.if` / `loop.map` / `trigger.*` execution: the reducer handles
   them, the executor only runs `InputText` / `BotChat` / `OutputFile` (other kinds go to the
-  runner, which only accepts `BotChat`).
-- Canvas editing (add / delete / connect nodes, edit node config, pick `botId`) — today the
-  graph is only created by `single_bot_graph` or handed in via `create_project { graph }`.
+  runner, which only accepts `BotChat`) — they can now be drawn but not run.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.

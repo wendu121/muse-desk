@@ -198,3 +198,69 @@ pid=14988 title=[MuseDesk] responding=True   msedgewebview2=12
 - 工作台运行中（`project_start` 阻塞等待整张图跑完）UI 只显示「运行中…」，没有逐节点进度推送（`node.dispatched/completed` 事件在跑完后才落盘可见）。
 - `project_pause` 在单兵图上几乎无意义（`project_start` 本身是同步阻塞的，暂停要等它返回后才生效）。
 - 无 `REVIEW.md`。
+
+---
+
+# VERIFICATION — P5 (editable canvas: add/delete nodes, connect ports, pick Bot, edit config)
+
+## 交付物
+
+- `rust/crates/musedesk-core/src/catalog.rs` — `node_catalog()` / `kind_info()` / `is_executable()`：14 种 `NodeKind` 的 `{ kind, label, inputs, outputs, executable, defaultConfig }`；端口从 `domain::node_ports` 派生（UI 不再硬编码端口表）；`executable` 只对 `input_text` / `bot_chat` / `human_gate` / `output_file` 为真，其余 10 种在调色板里标「执行器未支持」
+- `rust/crates/musedesk-core/src/domain.rs` — `NodeKind::ALL` + `NodeKind::as_str()`、`PortType::as_str()`
+- `rust/crates/musedesk-core/src/store.rs` — `Store` 派生 `Clone`
+- `rust/crates/musedesk-runtime/src/projects.rs` — `update_project { graph }`：图**变了** → 删 `state.json`、`status = idle`、`dispatches = 0`、`completed_at = null`、追加 `project.graph_updated` 事件（`"<n> nodes / <m> edges"`）；`cache.json` 保留（key 内容寻址，未改动的节点下次仍命中缓存）。图没变 / 图非法 → 运行态原封不动
+- `rust/apps/desktop/src/bot_cmds.rs` + `main.rs` — 新命令 `graph_catalog`（返回 `node_catalog()`）并注册
+- `rust/apps/desktop/ui/index.html` / `style.css` / `app.js` — 画布编辑：
+  - `＋ 节点` 调色板（14 种，10 种带 `reducer-only` 标注）、`重排` 按钮、`#wb-edit-error` 错误条、`#wb-link-hint` 连线提示、`#wb-inspector` 节点检查器
+  - 卡片渲染输入/输出端口（来自 catalog）；点 out 端口进连线态（源 `.active`、所有 in 端口 `.target`），点 in 端口成边；本地校验未知端口 / 端口类型不匹配 / 重复边；环等其余非法图由后端拒绝并回显 `invalid graph: …`，失败时画布回滚到已持久化的图
+  - 边锚定到真实端口 DOM（不再用固定卡高），点边删除；卡片 `✕` 删节点并连带删边；检查器改标题 / 选 Bot（`bot_chat` 下拉）/ Bot 池多选（`bot_pool` 复选）/ 原始 config JSON（非法 JSON 前端拦截）/ 删除节点
+  - 所有变更走 `update_project { id, patch: { graph, memberBotIds } }`，`memberBotIds` 从 `bot_chat.botId` + `bot_pool.botIds` 重新推导；`Esc` 取消连线
+- `rust/crates/musedesk-runtime/tests/p5_graph_edit.rs` — 4 tests；`rust/crates/musedesk-core/tests/graph_flow.rs` — 新增 1 test（catalog 覆盖全部 kind 且端口与 `node_ports` 一致）
+- `rust/scripts/ui_smoke.mjs` — 假后端补 `graph_catalog` + `update_project`（镜像 `validate`：id / 端口 / 方向 / 类型 / 环，图变化时删 state），断言 51 → 103
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     20 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0
+
+$ node scripts/ui_smoke.mjs
+... (103 行 PASS)
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Compiling musedesk-core → musedesk-runtime → musedesk-desktop
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 38s     EXIT=0
+
+$ ./target/debug/musedesk-desktop.exe   (冒烟 7s)
+pid=32072 title=[MuseDesk] responding=True msedgewebview2=12
+```
+
+p5_graph_edit 覆盖：改图后 `state.json` 被删、`status=Idle`、`dispatches=0`、`completed_at=None`、追加 `project.graph_updated`（`"5 nodes / 4 edges"`）、持久化图等于新图；新 `Executor` 对新节点集建干净 state；改后的双 Bot 图能直接跑完——未改动的 `bot` 分支命中旧缓存（runner 只被调用 `["bot2"]`）、`bot2-1.md` 产物落盘、`out2` 与 `out` cacheKey 相同（同 config 同输入 → 内容寻址命中）；提交相同图只改 brief → 保持 `Completed`、`state.json` 在、无 `graph_updated` 事件；类型不匹配图（`bot_chat.out(text) → merge_concat.candidates(json)`）与环图都被拒（`invalid graph: port type mismatch` / `cycle`）且图 / 状态 / 事件数不变；`bot_pool → merge_concat → output_file` 图通过校验并落盘为 snake_case `"type": "bot_pool"`。
+
+UI 冒烟新增 52 条覆盖：建第二个 Bot；调色板 14 项 / 10 项 reducer-only / 加 `bot_pool`（默认 `botIds:[bot-1]`、自动选中、检查器打开、复选框 2 个、`memberBotIds:["bot-1"]`、图改后 5 卡全 idle + 开始可点、`project.graph_updated` 事件置顶）；再加 `merge_concat`（6 卡）；点 `in.out` 进连线态（提示条 / `.active` / in 端口 `.target`）；`in.out(text) → concat.candidates(json)` 本地拦截（不调 `update_project`，错误条含「端口类型不匹配」「text」「json」）；`pool.out(json) → concat.candidates(json)` 落库（4 条边、错误条清空、提示消失）；重复边本地拦截；`concat.out → pool.task` 成环被后端拒绝（错误条含 `cycle`、画布仍 4 条边）；无源点 in 端口提示「先点一个输出端口」；点卡片选中 + 检查器（`bot_chat` 下拉 2 项、选 `bot-2` 同步 config JSON、改标题「评审员」保存 → 卡片标题/meta 更新、`memberBotIds:["bot-2","bot-1"]`）；`bot_pool` 复选第 2 个 Bot → `botIds` 两项 → 卡片 meta「2 个 Bot」；卡片 `✕` 删 `concat`（节点 + 关联边一起删，5 卡 3 边）；点边删 `in→gate`（剩 2 条边）；检查器「删除节点」删 `pool` 后检查器隐藏；`重排` 清 localStorage 布局；`Esc` 取消连线；非法 config JSON 前端拦截（`#ins-error` 含「JSON」，不调 `update_project`）。
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| E1 改图必须作废旧运行态 | `projects.rs` 里 `if graph_changed { … }` → `if false && graph_changed { … }` | `test graph_edit_resets_state_then_runs_the_new_graph ... FAILED` / `panicked at p5_graph_edit.rs:157` / `assertion left == right failed: graph edit sends the project back to idle  left: Completed  right: Idle` / `test result: FAILED. 3 passed; 1 failed` | 状态重置断言受该改动管住（已还原） |
+| E2 调色板/端口来自 `graph_catalog` | `app.js` 删掉 `if (!wb.catalog.length) wb.catalog = await invoke("graph_catalog");` | `page exception: Uncaught (in promise) TypeError: Cannot read properties of null (reading 'click')`（点 `#wb-palette .palette-item[data-kind="bot_pool"]` 时调色板为空）/ `EXIT=1` | 调色板/端口渲染确实依赖后端 catalog（已还原） |
+| E3 端口类型不匹配必须前端拦截 | `connectPorts` 里删掉 `if (!typesCompatible(ft, tt)) { … return; }` 整段 | `FAIL P5: type mismatch blocked locally (no update_project)   [1]` + `FAIL P5: type mismatch error shown   [Error: invalid graph: port type mismatch: in.out -> concat.candidates]` / `101 passed, 2 failed, 103 total` | 两条断言有鉴别力，且顺带证明假后端/真后端的 `invalid graph: …` 回显链路是活的（已还原） |
+
+三次回退后均已还原（`projects.rs`、`app.js`），还原后 Rust 70 tests 全绿、`103 passed, 0 failed`。
+
+## 未验证 / 已知缺口
+
+- 画布编辑的 UI 冒烟仍走**假后端**（`fake_tauri.js` 里的 `update_project` 是 JS 版校验），真 Tauri IPC 的 `update_project { graph }` 只被 Rust 集成测试（直接调 `projects::update_project`）和「壳能编译 + 启动 + 窗口存活」覆盖，没在真壳里点过一次。
+- `graph_catalog` 是 Rust 侧单源，但 `ui_smoke.mjs` 的假后端手抄了一份 14 项 catalog；Rust 改了 label/端口而没同步假后端时，冒烟不会报错（真壳会跟着 Rust 走）。
+- 画布可画出 `bot_pool` / `merge_*` / `branch_if` / `loop_map` / `transform` / `subgraph` / `trigger_schedule` / `input_file`，但执行器仍只跑 `input_text` / `bot_chat` / `human_gate` / `output_file`——这些节点一跑会在 `WebviewRunner` 里报 `only BotChat nodes can be dispatched to a webview`（重试 2 次后 Failed）。调色板已标「执行器未支持」，但没做「禁止运行」的硬闸。
+- 节点 id 自动生成后不可改；没有撤销/重做；拖动卡片每帧重画整张 SVG（未节流）；连线只能 out→in 单向点选，不能拖拽拉线，也不能从 in 端口反向起线。
+- `memberBotIds` 仅由画布写回时重算（`create_project` 时仍用表单里的单选 Bot）；改图后 `cache.json` 里的旧条目仍不回收。
+- 删掉一个节点再重新加同名节点（如删 `bot` 再加 `bot_chat` → 又是 `bot`）会复用旧的 `cache_key`（config 相同 + 输入相同 + salt 相同）→ 直接命中缓存，不重新派发；这是内容寻址缓存的预期行为，但 UI 上没有任何提示。
+- 无 `REVIEW.md`。
