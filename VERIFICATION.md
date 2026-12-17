@@ -482,3 +482,44 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 26s     EXIT=0
 
 - 端口 `criteria` 若接的是**对象且 `out` 为非字符串值**（如 `{"out":42}`）→ `value_to_text` 得 `"42"` 当关键词串（不是错误）；未专门测。
 - 残余 R3–R8 未动：tag 撞名（R7）、F5 无独立断言、全失败重试每次再计 `Fanout`（R8）等。
+
+# VERIFICATION — P6 R7 修复（safe_component 撞名：清洗过的 id 加短 hash 后缀）
+
+## 交付物
+
+- `rust/crates/musedesk-core/src/store.rs` — `use crate::graph::fnv1a64;`；`safe_component(s)`：空串 → `_`；**原样未变**（只含 unicode 字母数字 / `-` / `_`）→ 原样返回（`out` 仍是 `out`，既有产物名不变）；**发生过替换** → `{清洗后}-{fnv1a64(原文) 低 32 位 8 位十六进制}`（`a/b` → `a_b-xxxxxxxx`，与 `a_b` 的 `a_b` 不再撞名）；同一原文永远映射同一文件名
+- `rust/crates/musedesk-core/tests/graph_flow.rs` `store_roundtrip`：追加 R7 断言 —— `write_artifact_tagged("p1","t1","a/b",…)` 与 `…"a_b"…` 路径不同、干净 id 仍是 `t1-a_b-1.md`、被清洗的名字以 `t1-a_b-` 开头以 `-1.md` 结尾且不等于 `t1-a_b-1.md`、同一原文重复调用路径一致
+- `rust/README.md` — `store.rs` 段补短 hash 后缀语义
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     23 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\p6_pool.rs        13 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0   （合计 86，测试数不变，只加断言）
+
+$ node scripts/ui_smoke.mjs
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 10s     EXIT=0
+```
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| H3 清洗后撞名的两个 id 必须落到不同文件名（R7） | `store.rs` `safe_component` 的 `else if out == s { out } else { format!("{out}-{:08x}", fnv1a64(s.as_bytes()) as u32) }` → `else { out }` | `store_roundtrip ... FAILED` / `panicked at graph_flow.rs:706` / `a/b and a_b must not overwrite each other` / `left: "…\artifacts\t1-a_b-1.md"  right: "…\artifacts\t1-a_b-1.md"` | 短 hash 后缀由该断言管住（已还原） |
+
+还原后 Rust 86 tests 全绿、`103 passed, 0 failed`、`cargo build -p musedesk-desktop` EXIT=0。
+
+## 未验证 / 已知缺口（R7 修复后）
+
+- hash 只取 fnv1a64 低 32 位（8 hex）：不同原文在理论上仍有 2^-32 级碰撞可能（实用上可忽略，未做冲突检测）。
+- 清洗后的名字变长：`{清洗后}-{8hex}`，极端长 id 的文件名长度上限未做额外截断（Windows MAX_PATH 未专门处理）。
+- 残余 R3–R6、R8、R9 未动：全失败重试每次再计 `Fanout`（R8）、`criteria` 对象 `out` 为 null/空串时不回落 `text` 而直接回退 config（R9）、F5 无独立断言等。

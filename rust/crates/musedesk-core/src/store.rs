@@ -1,4 +1,5 @@
 use crate::domain::{Bot, Project, ProjectEvent, Task};
+use crate::graph::fnv1a64;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -157,6 +158,11 @@ fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
 /// File-name safe component for artifact names: keeps unicode alphanumerics plus `-` and `_`,
 /// replaces everything else (including `/`, `\`, `.`, `:`, spaces — so `..` cannot escape the
 /// `artifacts/` directory) with `_`. Empty input becomes `_`.
+///
+/// R7: two different raw ids can sanitise to the same string (`a/b` vs `a_b`), so whenever
+/// anything was replaced the result gets a short hash of the original appended
+/// (`a_b-1f2e3d4c`). Clean ids keep their plain name (`out` stays `out`), so existing artifact
+/// file names do not change.
 fn safe_component(s: &str) -> String {
     let out: String = s
         .chars()
@@ -164,8 +170,10 @@ fn safe_component(s: &str) -> String {
         .collect();
     if out.is_empty() {
         "_".to_string()
-    } else {
+    } else if out == s {
         out
+    } else {
+        format!("{out}-{:08x}", fnv1a64(s.as_bytes()) as u32)
     }
 }
 

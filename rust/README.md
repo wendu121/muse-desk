@@ -311,6 +311,9 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   `{task}-{tag}-{attempt}.md`. Both `task_id` and `tag` go through `safe_component`: unicode
   alphanumerics plus `-`/`_` are kept, everything else (including `/`, `\`, `.`, `:`, spaces)
   becomes `_`, empty → `_`, so a node id from the graph JSON cannot escape `artifacts/`.
+  When anything was replaced the component gets a short hash of the original appended
+  (`a/b` → `a_b-1f2e3d4c`), so two raw ids that sanitise alike (`a/b` vs `a_b`) do not overwrite
+  each other; clean ids keep their plain name (`out` → `out`).
 - Tests: `tests/p6_pool.rs` (13) + `graph_flow` +3 (`skipped_branch_sink_still_completes_the_project`,
   `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`),
   catalog test now pins the 10 executable kinds and the 4 inert ones; `p3_flow` pins

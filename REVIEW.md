@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev4: r2-fix) -->
+<!-- reviewed-by: independent-subagent (rev5: r7-fix) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -250,3 +250,60 @@ cargo test --offline -p musedesk-runtime --test p6_pool \
 - **R8（全失败重试记账）**：仍在，未动（全失败重试每次再记 `Fanout` `planned-1`）。
 - **R9（新观察，极低）**：`executor.rs:452-456` 的 `o.get("out").or_else(|| o.get("text"))` 在「`out` 存在但为 `null`/空串、`text` 非空」时不回落 `text`，直接回退 `config.criteria`（如 `{"out":null,"text":"安全"}` → 用 config 而非 `"安全"`）。与 `README.md:294-296`「缺失或空 → `config.criteria`」的表述不矛盾，但若想更贴合「取 `out` 或 `text`」，可先对 `out` 做非空过滤再 `or_else(text)`。
 - **测试侧（非阻断）**：新测试 (b) 未像 (a) 那样断言 approve 前 `gate = WaitingHuman` / `merge = Idle`；未专门覆盖空白字符串 / `null` / 数字 / 布尔 criteria 与 `{"out":42}`（实现读代码正确，`VERIFICATION.md:482` 已如实列出 `{"out":42}` 未测）。可在 P7 顺手补。
+
+## § rev5 — R7 修复增量复审（PASS）
+
+**结论：PASS。** R7（`safe_component` 撞名）已修，实现与 README / VERIFICATION 描述一致；未发现新的阻断/中等问题。工作区 4 个未提交改动（`store.rs` / `graph_flow.rs` / `rust/README.md` / `VERIFICATION.md`）保持原样，本次只改了 `REVIEW.md`（首行标记 + 本段）。H3 回退实验用 `/tmp` 备份还原，`sha256sum` 核对一致。
+
+### R7 核对（代码 + 测试）
+
+| 检查点 | 结论 | 证据 |
+|---|---|---|
+| `safe_component` 三分支 | **通过** | `store.rs:166-178`。① 空串 → `"_"`（`:171-172`）；② `out == s`（无字符被替换，即仅 unicode 字母数字/`-`/`_`）→ 原样返回（`:173-174`）；③ 发生过替换 → `format!("{out}-{:08x}", fnv1a64(s.as_bytes()) as u32)`（`:176`），取 fnv1a64 低 32 位 8 位十六进制。`String == &str` 编译通过（全量测试绿）。 |
+| `fnv1a64` 可见性 | **通过** | `store.rs:2` `use crate::graph::fnv1a64;`；`graph.rs:348` `pub fn fnv1a64(bytes: &[u8]) -> u64`，同 crate 可引用。 |
+| 未变分支不存在 `..` / 路径逃逸 | **通过** | 未变分支只可能含 `is_alphanumeric()`（unicode 字母数字）与 `-`/`_`，`.`、`/`、`\` 均会被替换成 `_`，故 `..` 不可能保留在 `out == s` 的结果里；被替换分支 `{out}-{8hex}` 同样只含清洗后字符 + `-` + hex，也不含 `..`。既有 `evil` / `evil_tag` 断言（`graph_flow.rs:693-698`）在测试中通过。 |
+| `write_artifact` / `write_artifact_tagged` 均过它 | **通过** | `store.rs:115` `safe_component(task_id)`；`store.rs:134-135` `safe_component(task_id)` + `safe_component(tag)`。全仓仅此两处调用（`grep` 确认）。 |
+| 既有产物名不变 | **通过** | 干净 id（`out`、`bot`、`pool-<botId>`、`t1`、`a_b`）走 `out == s` 分支原样返回；`p3_flow.rs:381/383/620/629` 的 `bot-1.md` / `out-1.md`、`p6_pool.rs:235/242-243/295-296` 的 `out-1.md` / `pool-{botId}-1.md` 均通过（bot id 形如 `bot-{hex}-{hex}`，`bots.rs:15`，全为干净字符）。`p5_graph_edit` / `p6_pool` 的 `artifact_names` 读目录断言不受影响。 |
+| 新断言真能鉴别撞名 | **通过** | `graph_flow.rs:704-715`：`write_artifact_tagged("p1","t1","a/b",1,"x")` 与 `"a_b"` 的路径 `assert_ne`（`:706`）；`under` 文件名仍为 `t1-a_b-1.md`（`:707`）；`slash` 文件名以 `t1-a_b-` 开头、以 `-1.md` 结尾且 != `t1-a_b-1.md`（`:709-712`），实际形如 `t1-a_b-<8hex>-1.md`；同一原文重复调用路径一致（`:714-715`）。H3 回退下 `:706` 失败，证明断言确实卡住撞名。 |
+| README / VERIFICATION 与实现一致 | **通过** | `rust/README.md:314-316` 描述短 hash 后缀与干净 id 保持原名，与 `store.rs:166-178` 一致；`VERIFICATION.md:486-525` 的交付物 / 实测 / H3 表 / 缺口与本次实测一致；总数仍 86（graph_flow 23 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 13 / runtime_flow 10），p6_pool 仍 13。 |
+
+### 实际跑过的命令与结果
+
+```
+cd "E:/第二电脑/Muse desk/muse-desk/rust"
+cargo test --offline -p musedesk-core -p musedesk-runtime \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'
+→ EXIT=0
+  graph_flow 23 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 13 / runtime_flow 10
+  合计 86 passed, 0 failed（测试数不变）
+
+node scripts/ui_smoke.mjs
+→ EXIT=0  "103 passed, 0 failed, 103 total"（注意：脚本位于 rust/scripts/ui_smoke.mjs，需在 rust/ 下执行）
+```
+
+H3 回退实验（`cp store.rs /tmp/store.rs.rev5.bak` → 把 `store.rs:173-177` 的 `else if out == s { out } else { format!(…) }` 改成 `else { out }` → 跑单测 → `cp` 还原 → `sha256sum` 核对 → 全量重跑）：
+
+```
+cargo test --offline -p musedesk-core --test graph_flow \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"' store_roundtrip
+→ EXIT=101  FAILED
+  test store_roundtrip ... FAILED
+  panicked at crates\musedesk-core\tests\graph_flow.rs:706:5:
+  assertion `left != right` failed: a/b and a_b must not overwrite each other
+    left:  "…\Temp\musedesk-core-test-33104\projects\p1\artifacts\t1-a_b-1.md"
+    right: "…\Temp\musedesk-core-test-33104\projects\p1\artifacts\t1-a_b-1.md"
+```
+
+与 `VERIFICATION.md:517` 的 H3 表一致。还原后 `store.rs` sha256 = `f5848fa80a339e8271394c63c97a6d7cfe07f6ce897a95be801b5756e5049eea`，与备份一致（`diff -q` 无差异）；全量重跑 `cargo test` → EXIT=0，仍 86 绿（23/23/13/4/13/10）。`git status --short` 仅原有 4 个未提交改动 + 本次 `REVIEW.md`。
+
+### 残余风险 / 建议（均非阻断）
+
+- **R7 已关闭**：清洗后撞名的两个 id 现在落到不同文件名（清洗后名 + 原文 fnv1a64 低 32 位 8 hex），有新断言 + H3 回退管住，README / VERIFICATION 已同步。
+- **R3（F4 残余）**：仍在，未动（全 unknown/disabled 的池子仍按 `Err` 走 reducer 重试，每次重试计 1 dispatch）。
+- **R4（F10 升级副作用）**：仍在，未动（`role_salt` 4 元组导致旧 `state.json`/`cache.json` 一次性失效）。
+- **R5（F2 边缘）**：仍在，未动（`load_state` 的 `max(project, state)` 不缩小上限）。
+- **R6（F5 残余）**：仍在，未动（循环内事件写失败仍整池 `Err` 重试，无独立断言）。
+- **R8（全失败重试记账）**：仍在，未动（全失败重试每次再记 `Fanout` `planned-1`）。
+- **R9（极低）**：仍在，未动（`criteria` 对象 `out` 为 `null`/空串、`text` 非空时不回落 `text`，直接回退 `config.criteria`）。
+- **R10（新观察，极低）**：空串分支仍直接返回 `"_"`（`store.rs:171-172`），与干净 id 字面量 `"_"` 撞名（`safe_component("") == safe_component("_") == "_"`）——这是 R7 之前的既有行为，非本次引入；同样 `a/b` 的 `a_b-<8hex>` 理论上可能与某个字面就叫 `a_b-<同 hash>` 的干净 id 撞名（2^-32 级，VERIFICATION 已如实列为缺口）。如需彻底消歧，可让空串也带 hash（如 `_-<8hex>`）或对所有含 `-<8hex>` 结尾的干净 id 也追加标记；实用上可忽略，不阻断。
+- **测试侧（非阻断）**：新断言未直接断言 `slash` 的 hash 具体值（只断言前缀/后缀/不等），若 fnv1a64 实现意外变化不会报警，但确定性断言（`:714-715`）与 H3 已足够；未覆盖 `task_id` 侧（只测了 `tag`）的撞名分支，实现上同一函数，风险极低。

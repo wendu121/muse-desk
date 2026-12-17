@@ -699,6 +699,21 @@ fn store_roundtrip() {
     let empty = store.write_artifact("p1", "", 1, "x").unwrap();
     assert_eq!(empty.parent().unwrap(), artifacts.as_path(), "{empty:?}");
 
+    // R7: two raw ids that sanitise to the same string must not collide on disk; a clean id keeps
+    // its plain file name (no hash suffix)
+    let slash = store.write_artifact_tagged("p1", "t1", "a/b", 1, "x").unwrap();
+    let under = store.write_artifact_tagged("p1", "t1", "a_b", 1, "x").unwrap();
+    assert_ne!(slash, under, "a/b and a_b must not overwrite each other");
+    assert_eq!(under.file_name().unwrap(), "t1-a_b-1.md", "clean ids keep their plain name");
+    let slash_name = slash.file_name().unwrap().to_string_lossy().to_string();
+    assert!(
+        slash_name.starts_with("t1-a_b-") && slash_name.ends_with("-1.md") && slash_name != "t1-a_b-1.md",
+        "sanitised ids get a short hash suffix: {slash:?}"
+    );
+    // deterministic: the same raw id always maps to the same file name
+    let again = store.write_artifact_tagged("p1", "t1", "a/b", 1, "x").unwrap();
+    assert_eq!(slash, again);
+
     store.write_summary("p1", "- 完成 T1").unwrap();
     let summary = std::fs::read_to_string(store.project_dir("p1").join("summary.md")).unwrap();
     assert_eq!(summary, "- 完成 T1");
