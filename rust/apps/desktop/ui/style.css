@@ -1,0 +1,339 @@
+:root {
+  --canvas: #f5efe1;
+  --page: #fbf6ec;
+  --well: #ede5d3;
+  --hairline: #e5ddc5;
+  --ink: #23251d;
+  --secondary: #5e5a52;
+  --tertiary: #9a9488;
+  --accent: #2f5d46;
+  --accent-soft: #d7e3d2;
+  --flag: #e5484d;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  color: var(--ink);
+  background: var(--canvas);
+  user-select: none;
+}
+
+/* ---- title bar (frameless) ------------------------------------------- */
+
+.titlebar {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 16px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.brand {
+  font-family: Georgia, "Songti SC", serif;
+  font-size: 17px;
+  letter-spacing: 0.2px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand .tag {
+  font-family: "Segoe UI", sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 9999px;
+  padding: 2px 8px;
+}
+
+.win-actions {
+  display: flex;
+  height: 100%;
+}
+
+.win-actions button {
+  width: 46px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.win-actions button:hover {
+  background: var(--well);
+}
+
+.win-actions #btn-close:hover {
+  background: var(--flag);
+  color: #fff;
+}
+
+/* ---- layout ----------------------------------------------------------- */
+
+.body {
+  display: flex;
+  height: calc(100% - 44px);
+}
+
+.sidebar {
+  width: 264px;
+  min-width: 264px;
+  display: flex;
+  flex-direction: column;
+  background: var(--well);
+  border-right: 1px solid var(--hairline);
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px 8px;
+}
+
+.sidebar-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--tertiary);
+}
+
+.sidebar-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.sidebar-actions button {
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline);
+  background: var(--page);
+  color: var(--secondary);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.sidebar-actions button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* ---- add-account form -------------------------------------------------- */
+
+.account-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px 12px;
+  background: var(--page);
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.account-form.hidden {
+  display: none;
+}
+
+.account-form input,
+.account-form select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 13px;
+  outline: none;
+}
+
+.account-form input:focus,
+.account-form select:focus {
+  border-color: var(--accent);
+}
+
+.form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.form-actions button {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline);
+  background: var(--page);
+  color: var(--secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.form-actions button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.error {
+  color: var(--flag);
+  font-size: 12px;
+  min-height: 14px;
+  word-break: break-word;
+}
+
+/* ---- account list ------------------------------------------------------ */
+
+.account-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 8px;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.account-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px;
+  border-radius: 10px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.account-item:hover {
+  background: var(--page);
+}
+
+.account-item.active {
+  background: var(--page);
+  border-color: var(--accent);
+}
+
+.account-item.hibernated .dot {
+  background: var(--tertiary);
+}
+
+.account-item .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.account-item .meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.account-item .name {
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-item .url {
+  font-size: 11px;
+  color: var(--tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-item .row-actions {
+  display: none;
+  gap: 4px;
+}
+
+.account-item:hover .row-actions {
+  display: flex;
+}
+
+.account-item .row-actions button {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline);
+  background: var(--page);
+  color: var(--secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.account-item .row-actions button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sidebar-foot {
+  padding: 10px 14px;
+  font-size: 11px;
+  color: var(--tertiary);
+  border-top: 1px solid var(--hairline);
+}
+
+/* ---- stage ------------------------------------------------------------- */
+
+.stage {
+  flex: 1;
+  position: relative;
+  background: var(--page);
+  margin: 12px;
+  border-radius: 16px;
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+
+.stage-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  color: var(--secondary);
+  padding: 24px;
+}
+
+.stage-placeholder h1 {
+  font-family: Georgia, "Songti SC", serif;
+  font-weight: 400;
+  font-size: 30px;
+  margin: 0 0 8px;
+  color: var(--ink);
+}
+
+.stage-placeholder p {
+  margin: 4px 0;
+  font-size: 13.5px;
+}
+
+.stage-placeholder .hint {
+  color: var(--tertiary);
+  font-size: 12px;
+}
+
+.stage-placeholder code {
+  background: var(--well);
+  border-radius: 4px;
+  padding: 1px 5px;
+}

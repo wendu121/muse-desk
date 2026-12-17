@@ -1,9 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/musedesk-core"]
+members = [
+    "crates/musedesk-core",
+    "crates/musedesk-runtime",
+    "apps/desktop",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/wendu121/muse-desk"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

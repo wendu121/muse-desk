@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MuseDesk</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        MuseDesk <span class="tag">Rust · P1</span>
+      </div>
+      <div class="win-actions">
+        <button id="btn-min" title="最小化" aria-label="minimize">─</button>
+        <button id="btn-max" title="最大化" aria-label="maximize">▢</button>
+        <button id="btn-close" title="关闭" aria-label="close">✕</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span class="sidebar-title">账号</span>
+          <div class="sidebar-actions">
+            <button id="btn-hibernate" title="休眠后台账号">⏾</button>
+            <button id="btn-add" title="新建账号">＋</button>
+          </div>
+        </div>
+
+        <form id="account-form" class="account-form hidden" autocomplete="off">
+          <input id="f-name" placeholder="名称（如：阿墨）" />
+          <input id="f-url" placeholder="网址（如 muse.ai）" />
+          <input id="f-proxy" placeholder="代理，可选（http:// 或 socks5://）" />
+          <select id="f-ua">
+            <option value="auto">UA：默认</option>
+            <option value="chrome">UA：Chrome</option>
+            <option value="firefox">UA：Firefox</option>
+          </select>
+          <div class="form-actions">
+            <button type="submit" class="primary">创建</button>
+            <button type="button" id="btn-cancel-add">取消</button>
+          </div>
+          <div id="form-error" class="error"></div>
+        </form>
+
+        <ul id="account-list" class="account-list"></ul>
+        <div id="sidebar-foot" class="sidebar-foot"></div>
+      </aside>
+
+      <main class="stage" id="stage">
+        <div id="stage-placeholder" class="stage-placeholder">
+          <h1>MuseDesk</h1>
+          <p>从左侧选择一个账号，它会在独立数据目录的 WebView 里打开。</p>
+          <p class="hint">每个账号独立分区：<code>accounts/&lt;id&gt;/</code>（Cookie / LocalStorage 完全隔离）</p>
+        </div>
+      </main>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
