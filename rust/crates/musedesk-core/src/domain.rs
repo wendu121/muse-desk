@@ -1,0 +1,260 @@
+use serde::{Deserialize, Serialize};
+
+pub type Id = String;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_dispatches() -> u32 {
+    12
+}
+
+// ---------------------------------------------------------------------------
+// Bot
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum BotRole {
+    Lead,
+    Worker,
+    Reviewer,
+    Judge,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Bot {
+    pub id: Id,
+    pub account_id: Id,
+    pub name: String,
+    pub role: BotRole,
+    #[serde(default)]
+    pub role_card: String,
+    #[serde(default)]
+    pub output_format: String,
+    #[serde(default)]
+    pub private_memory: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Graph
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Graph {
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Node {
+    pub id: Id,
+    #[serde(rename = "type")]
+    pub kind: NodeKind,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    InputText,
+    InputFile,
+    BotChat,
+    BotPool,
+    MergeConcat,
+    MergeVote,
+    MergeJudge,
+    BranchIf,
+    LoopMap,
+    HumanGate,
+    Transform,
+    OutputFile,
+    TriggerSchedule,
+    Subgraph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PortType {
+    Text,
+    Json,
+    File,
+    Any,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct PortRef {
+    pub node: Id,
+    pub port: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Edge {
+    pub from: PortRef,
+    pub to: PortRef,
+}
+
+/// Declarative port table: `(inputs, outputs)` where each port is `(name, type)`.
+pub fn node_ports(kind: NodeKind) -> (&'static [(&'static str, PortType)], &'static [(&'static str, PortType)]) {
+    use NodeKind::*;
+    use PortType::*;
+    match kind {
+        InputText => (&[], &[("out", Text)]),
+        InputFile => (&[], &[("out", File)]),
+        BotChat => (&[("task", Text), ("context", Text)], &[("out", Text)]),
+        BotPool => (&[("task", Text), ("context", Text)], &[("out", Json)]),
+        MergeConcat => (&[("candidates", Json)], &[("out", Text)]),
+        MergeVote => (&[("candidates", Json)], &[("out", Json)]),
+        MergeJudge => (&[("candidates", Json), ("criteria", Text)], &[("out", Text)]),
+        BranchIf => (&[("in", Text)], &[("true", Text), ("false", Text)]),
+        LoopMap => (&[("list", Json), ("template", Text)], &[("out", Json)]),
+        HumanGate => (&[("in", Any)], &[("out", Any)]),
+        Transform => (&[("in", Text)], &[("out", Json)]),
+        OutputFile => (&[("content", Any)], &[]),
+        TriggerSchedule => (&[], &[("out", Text)]),
+        Subgraph => (&[("in", Any)], &[("out", Any)]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Project
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectStatus {
+    Idle,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub brief: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub rolling_summary: String,
+    #[serde(default)]
+    pub member_bot_ids: Vec<Id>,
+    pub graph: Graph,
+    #[serde(default = "default_project_status")]
+    pub status: ProjectStatus,
+    #[serde(default)]
+    pub require_human_approval: bool,
+    #[serde(default = "default_max_dispatches")]
+    pub max_dispatches: u32,
+    #[serde(default)]
+    pub dispatches: u32,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+}
+
+fn default_project_status() -> ProjectStatus {
+    ProjectStatus::Idle
+}
+
+// ---------------------------------------------------------------------------
+// Task / Artifact / Event
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Blocked,
+    Running,
+    WaitingReview,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: Id,
+    pub project_id: Id,
+    pub title: String,
+    #[serde(default)]
+    pub brief: String,
+    pub assignee_bot_id: Id,
+    #[serde(default)]
+    pub depends_on: Vec<Id>,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
+    #[serde(default)]
+    pub input_artifact_ids: Vec<Id>,
+    #[serde(default)]
+    pub output_artifact_id: Option<Id>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+}
+
+fn default_max_attempts() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Artifact {
+    pub id: Id,
+    pub project_id: Id,
+    pub task_id: Id,
+    pub bot_id: Id,
+    pub kind: String,
+    pub path: String,
+    pub bytes: u64,
+    #[serde(default)]
+    pub preview: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectEvent {
+    pub id: Id,
+    pub project_id: Id,
+    pub ts: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub task_id: Option<Id>,
+    #[serde(default)]
+    pub bot_id: Option<Id>,
+    #[serde(default)]
+    pub text: Option<String>,
+}

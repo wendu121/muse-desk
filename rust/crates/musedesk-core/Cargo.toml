@@ -1,0 +1,10 @@
+[package]
+name = "musedesk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure domain core for MuseDesk Bot/Project/Graph engine (no I/O except Store)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

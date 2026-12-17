@@ -1,0 +1,577 @@
+use musedesk_core::contract::{parse_output_contract, ContractStatus};
+use musedesk_core::domain::*;
+use musedesk_core::graph::*;
+use musedesk_core::pool::*;
+use musedesk_core::prompt::*;
+use musedesk_core::store::Store;
+use serde_json::{json, Value};
+
+fn node(id: &str, kind: NodeKind) -> Node {
+    Node {
+        id: id.into(),
+        kind,
+        title: id.into(),
+        config: Value::Null,
+    }
+}
+
+fn edge(from: (&str, &str), to: (&str, &str)) -> Edge {
+    Edge {
+        from: PortRef {
+            node: from.0.into(),
+            port: from.1.into(),
+        },
+        to: PortRef {
+            node: to.0.into(),
+            port: to.1.into(),
+        },
+    }
+}
+
+fn linear_graph() -> Graph {
+    Graph {
+        nodes: vec![
+            node("n1", NodeKind::InputText),
+            node("n2", NodeKind::BotChat),
+            node("n3", NodeKind::OutputFile),
+        ],
+        edges: vec![
+            edge(("n1", "out"), ("n2", "task")),
+            edge(("n2", "out"), ("n3", "content")),
+        ],
+    }
+}
+
+fn run_node_ids(cmds: &[Command]) -> Vec<String> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            Command::RunNode { node_id, .. } => Some(node_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn event_kinds(cmds: &[Command]) -> Vec<String> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            Command::EmitEvent { kind, .. } => Some(kind.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Graph reducer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linear_graph_runs_to_completion() {
+    let g = linear_graph();
+    validate(&g).unwrap();
+    assert_eq!(topo_order(&g).unwrap(), vec!["n1", "n2", "n3"]);
+
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+
+    // Start -> only the source node is dispatched
+    let (st1, cmds) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    assert_eq!(run_node_ids(&cmds), vec!["n1"]);
+    assert_eq!(st1.runs["n1"].state, NodeState::Running);
+    assert_eq!(st1.runs["n2"].state, NodeState::Idle);
+    assert!(st1.started);
+
+    // n1 done -> n2 dispatched with resolved input
+    let (st2, cmds) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "写一版首页文案" }),
+            now: 2,
+        },
+    );
+    assert_eq!(run_node_ids(&cmds), vec!["n2"]);
+    assert_eq!(st2.runs["n2"].inputs["task"], json!("写一版首页文案"));
+
+    // n2 done -> n3 dispatched with bot reply
+    let (st3, cmds) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::NodeCompleted {
+            node_id: "n2".into(),
+            output: json!({ "out": "正文内容" }),
+            now: 3,
+        },
+    );
+    assert_eq!(run_node_ids(&cmds), vec!["n3"]);
+    assert_eq!(st3.runs["n3"].inputs["content"], json!("正文内容"));
+    assert!(!st3.completed);
+
+    // n3 done -> project completed
+    let (st4, cmds) = reduce_graph(
+        &g,
+        &st3,
+        &GraphInput::NodeCompleted {
+            node_id: "n3".into(),
+            output: json!({}),
+            now: 4,
+        },
+    );
+    assert!(st4.completed);
+    assert!(!st4.failed);
+    assert!(event_kinds(&cmds).contains(&"project.completed".to_string()));
+}
+
+#[test]
+fn start_is_idempotent() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, cmds) = reduce_graph(&g, &st1, &GraphInput::Start { now: 2 });
+    assert!(cmds.is_empty());
+    assert_eq!(st1, st2);
+}
+
+#[test]
+fn cached_node_skips_execution() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, cmds) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCached {
+            node_id: "n1".into(),
+            output: json!({ "out": "cached" }),
+            now: 2,
+        },
+    );
+    assert_eq!(st2.runs["n1"].state, NodeState::Done);
+    assert_eq!(run_node_ids(&cmds), vec!["n2"]);
+    assert!(event_kinds(&cmds).contains(&"node.cached".to_string()));
+}
+
+#[test]
+fn failure_retries_then_skips_downstream() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+
+    // first failure -> retry with attempt = 2
+    let (st2, cmds) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeFailed {
+            node_id: "n1".into(),
+            error: "timeout".into(),
+            now: 2,
+        },
+    );
+    assert_eq!(run_node_ids(&cmds), vec!["n1"]);
+    assert_eq!(st2.runs["n1"].attempt, 2);
+    assert_eq!(st2.runs["n1"].state, NodeState::Running);
+    assert!(event_kinds(&cmds).contains(&"node.retrying".to_string()));
+
+    // second failure -> terminal, downstream skipped, project failed
+    let (st3, cmds) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::NodeFailed {
+            node_id: "n1".into(),
+            error: "timeout".into(),
+            now: 3,
+        },
+    );
+    assert_eq!(st3.runs["n1"].state, NodeState::Failed);
+    assert_eq!(st3.runs["n2"].state, NodeState::Skipped);
+    assert_eq!(st3.runs["n3"].state, NodeState::Skipped);
+    assert!(st3.failed);
+    assert!(event_kinds(&cmds).contains(&"project.failed".to_string()));
+}
+
+#[test]
+fn human_gate_blocks_until_approved() {
+    let g = Graph {
+        nodes: vec![
+            node("n1", NodeKind::InputText),
+            node("n2", NodeKind::HumanGate),
+            node("n3", NodeKind::OutputFile),
+        ],
+        edges: vec![
+            edge(("n1", "out"), ("n2", "in")),
+            edge(("n2", "out"), ("n3", "content")),
+        ],
+    };
+    validate(&g).unwrap();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, cmds) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "draft" }),
+            now: 2,
+        },
+    );
+    assert_eq!(st2.runs["n2"].state, NodeState::WaitingHuman);
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, Command::AwaitHuman { node_id } if node_id == "n2")));
+    assert_eq!(run_node_ids(&cmds), Vec::<String>::new());
+
+    // approve -> gate becomes Done and downstream dispatches
+    let (st3, cmds) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::HumanDecision {
+            node_id: "n2".into(),
+            approve: true,
+            note: None,
+            now: 3,
+        },
+    );
+    assert_eq!(st3.runs["n2"].state, NodeState::Done);
+    assert_eq!(run_node_ids(&cmds), vec!["n3"]);
+    assert_eq!(st3.runs["n3"].inputs["content"], json!("draft"));
+}
+
+#[test]
+fn human_gate_reject_fails_project() {
+    let g = Graph {
+        nodes: vec![
+            node("n1", NodeKind::InputText),
+            node("n2", NodeKind::HumanGate),
+        ],
+        edges: vec![edge(("n1", "out"), ("n2", "in"))],
+    };
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, _) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "draft" }),
+            now: 2,
+        },
+    );
+    let (st3, cmds) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::HumanDecision {
+            node_id: "n2".into(),
+            approve: false,
+            note: Some("不行".into()),
+            now: 3,
+        },
+    );
+    assert_eq!(st3.runs["n2"].state, NodeState::Failed);
+    assert!(st3.failed);
+    assert!(event_kinds(&cmds).contains(&"node.human_rejected".to_string()));
+}
+
+#[test]
+fn budget_exhaustion_pauses_project() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 1, "salt"); // only one dispatch allowed
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, cmds) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "x" }),
+            now: 2,
+        },
+    );
+    assert!(st2.paused);
+    assert!(run_node_ids(&cmds).is_empty());
+    assert!(event_kinds(&cmds).contains(&"project.budget_exhausted".to_string()));
+}
+
+#[test]
+fn branch_skips_untaken_port() {
+    // n1 -> branch.if ; branch.true -> n3(output), branch.false -> n4(output)
+    let g = Graph {
+        nodes: vec![
+            node("n1", NodeKind::InputText),
+            node("n2", NodeKind::BranchIf),
+            node("n3", NodeKind::OutputFile),
+            node("n4", NodeKind::OutputFile),
+        ],
+        edges: vec![
+            edge(("n1", "out"), ("n2", "in")),
+            edge(("n2", "true"), ("n3", "content")),
+            edge(("n2", "false"), ("n4", "content")),
+        ],
+    };
+    validate(&g).unwrap();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, _) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "ok" }),
+            now: 2,
+        },
+    );
+    // branch evaluated: only "true" port present
+    let (st3, cmds) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::NodeCompleted {
+            node_id: "n2".into(),
+            output: json!({ "true": "go" }),
+            now: 3,
+        },
+    );
+    assert_eq!(run_node_ids(&cmds), vec!["n3"]);
+    assert_eq!(st3.runs["n4"].state, NodeState::Skipped);
+}
+
+#[test]
+fn validation_rejects_cycles_and_bad_ports() {
+    // cycle between two bot nodes
+    let cyclic = Graph {
+        nodes: vec![node("a", NodeKind::BotChat), node("b", NodeKind::BotChat)],
+        edges: vec![edge(("a", "out"), ("b", "task")), edge(("b", "out"), ("a", "task"))],
+    };
+    assert_eq!(validate(&cyclic), Err(GraphError::Cycle));
+
+    // file port into text port
+    let mismatched = Graph {
+        nodes: vec![node("a", NodeKind::InputFile), node("b", NodeKind::BotChat)],
+        edges: vec![edge(("a", "out"), ("b", "task"))],
+    };
+    assert!(matches!(validate(&mismatched), Err(GraphError::PortTypeMismatch { .. })));
+
+    // unknown port
+    let bad_port = Graph {
+        nodes: vec![node("a", NodeKind::InputText), node("b", NodeKind::BotChat)],
+        edges: vec![edge(("a", "nope"), ("b", "task"))],
+    };
+    assert!(matches!(validate(&bad_port), Err(GraphError::UnknownPort { .. })));
+
+    // wrong direction
+    let wrong_dir = Graph {
+        nodes: vec![node("a", NodeKind::InputText), node("b", NodeKind::BotChat)],
+        edges: vec![edge(("b", "task"), ("a", "out"))],
+    };
+    assert!(matches!(
+        validate(&wrong_dir),
+        Err(GraphError::WrongPortDirection { .. })
+    ));
+
+    assert_eq!(validate(&Graph::default()), Err(GraphError::EmptyGraph));
+}
+
+#[test]
+fn cache_key_changes_with_inputs_config_and_role_salt() {
+    let n = node("n2", NodeKind::BotChat);
+    let mut inputs = std::collections::BTreeMap::new();
+    inputs.insert("task".to_string(), json!("a"));
+    let k1 = cache_key(&n, &inputs, "salt");
+    assert_eq!(k1, cache_key(&n, &inputs, "salt"));
+    assert_ne!(k1, cache_key(&n, &inputs, "other-salt"));
+    let mut inputs2 = inputs.clone();
+    inputs2.insert("task".to_string(), json!("b"));
+    assert_ne!(k1, cache_key(&n, &inputs2, "salt"));
+    let mut n2 = n.clone();
+    n2.config = json!({ "prompt": "x" });
+    assert_ne!(k1, cache_key(&n2, &inputs, "salt"));
+}
+
+// ---------------------------------------------------------------------------
+// Pool routing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pool_prefers_ready_matching_worker() {
+    let now = 1_000_000i64;
+    let mut a = WorkerProfile::new("bot_a", "acct_a");
+    a.strengths = vec!["code".into()];
+    a.tasks_done = 9;
+    a.tasks_failed = 1;
+
+    let mut b = WorkerProfile::new("bot_b", "acct_b");
+    b.tasks_done = 1;
+    b.tasks_failed = 9;
+
+    let mut c = WorkerProfile::new("bot_c", "acct_c");
+    c.cooldown_until = Some(now + 60_000);
+
+    let cfg = PoolConfig {
+        require_strength: Some("code".into()),
+        fanout: 2,
+        ..Default::default()
+    };
+    let picked = pick_workers(&[a, b, c], &cfg, now);
+    assert_eq!(picked[0], "bot_a");
+    assert_eq!(picked.len(), 2);
+    assert!(!picked.contains(&"bot_c".to_string()));
+}
+
+#[test]
+fn pool_affinity_is_sticky_and_never_falls_back() {
+    let now = 1_000_000i64;
+    let mut a = WorkerProfile::new("bot_a", "acct_a");
+    a.session_key = Some("thread-1".into());
+    let b = WorkerProfile::new("bot_b", "acct_b");
+
+    let sticky = PoolConfig {
+        affinity_key: Some("thread-1".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pick_worker(&[a.clone(), b.clone()], &sticky, now),
+        Some("bot_a".to_string())
+    );
+
+    // affinity thread's worker is gone -> must not silently switch to another account
+    let missing = PoolConfig {
+        affinity_key: Some("thread-x".into()),
+        ..Default::default()
+    };
+    assert_eq!(pick_worker(&[a, b], &missing, now), None);
+}
+
+#[test]
+fn pool_excludes_auth_expired_and_disabled() {
+    let now = 1_000_000i64;
+    let mut a = WorkerProfile::new("bot_a", "acct_a");
+    a.auth_expired = true;
+    let mut b = WorkerProfile::new("bot_b", "acct_b");
+    b.enabled = false;
+    let cfg = PoolConfig::default();
+    assert!(pick_workers(&[a, b], &cfg, now).is_empty());
+}
+
+#[test]
+fn outcome_updates_profile_and_breaker_trips() {
+    let now = 1_000_000i64;
+    let mut w = WorkerProfile::new("b", "a");
+    record_outcome(&mut w, true, 30_000, now);
+    assert_eq!(w.tasks_done, 1);
+    assert_eq!(w.avg_latency_ms, 30_000);
+    record_outcome(&mut w, true, 60_000, now + 1);
+    assert_eq!(w.avg_latency_ms, 36_000); // (30k*4 + 60k) / 5
+    assert_eq!(w.last_used_at, now + 1);
+
+    assert_eq!(trip_breaker(&mut w, 2, now, 60_000), None);
+    assert_eq!(trip_breaker(&mut w, 3, now, 60_000), Some(now + 60_000));
+    assert!(!w.is_ready(now));
+    assert!(w.is_ready(now + 60_001));
+}
+
+// ---------------------------------------------------------------------------
+// Output contract
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parses_output_contract_block() {
+    let text = "正文内容\n\n## ARTIFACT\n- status: DONE\n- files: src/a.ts, src/b.ts\n```diff\n@@ -1 +1 @@\n-old\n+new\n```\n";
+    let c = parse_output_contract(text);
+    assert_eq!(c.status, ContractStatus::Done);
+    assert_eq!(c.files, vec!["src/a.ts", "src/b.ts"]);
+    assert!(c.diff.as_deref().unwrap().contains("+new"));
+    assert_eq!(c.body, "正文内容");
+}
+
+#[test]
+fn parses_needs_input_and_blocked() {
+    let c = parse_output_contract("x\n## ARTIFACT\n- status: NEEDS_INPUT\n- files: -\n");
+    assert_eq!(c.status, ContractStatus::NeedsInput);
+    assert!(c.files.is_empty());
+    assert!(c.diff.is_none());
+
+    let c = parse_output_contract("x\n## ARTIFACT\n- status: BLOCKED\n");
+    assert_eq!(c.status, ContractStatus::Blocked);
+}
+
+#[test]
+fn missing_contract_is_unknown() {
+    let c = parse_output_contract("just text");
+    assert_eq!(c.status, ContractStatus::Unknown);
+    assert_eq!(c.body, "just text");
+    assert!(c.files.is_empty());
+    assert!(c.diff.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Prompt assembly
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prompt_includes_sections_and_truncates() {
+    let long = "字".repeat(5000);
+    let arts = vec![long];
+    let p = assemble_prompt(&PromptCtx {
+        role_card: "你是架构师",
+        output_format: "",
+        private_memory: "偏好 TypeScript",
+        brief: "官网改版",
+        rolling_summary: "已完成 T1",
+        artifacts: &arts,
+        task_title: "写文案",
+        task_brief: "写首页文案",
+    });
+    assert!(p.contains("你是架构师"));
+    assert!(p.contains("偏好 TypeScript"));
+    assert!(p.contains("官网改版"));
+    assert!(p.contains("已完成 T1"));
+    assert!(p.contains("写文案"));
+    assert!(p.contains("## ARTIFACT"));
+    assert!(p.contains("(truncated)"));
+    // 4000 artifact chars + overhead, far below the raw 5000-char artifact
+    assert!(p.chars().count() < 5000 + 800);
+}
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
+#[test]
+fn store_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("musedesk-core-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::new(&dir);
+
+    let bot = Bot {
+        id: "b1".into(),
+        account_id: "a1".into(),
+        name: "阿墨".into(),
+        role: BotRole::Lead,
+        role_card: "你是架构师".into(),
+        output_format: String::new(),
+        private_memory: String::new(),
+        enabled: true,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.save_bots(&[bot.clone()]).unwrap();
+    assert_eq!(store.load_bots().unwrap(), vec![bot]);
+
+    let ev = ProjectEvent {
+        id: "e1".into(),
+        project_id: "p1".into(),
+        ts: 1,
+        kind: "node.completed".into(),
+        task_id: None,
+        bot_id: None,
+        text: None,
+    };
+    store.append_event("p1", &ev).unwrap();
+    store.append_event("p1", &ev).unwrap();
+    assert_eq!(store.read_events("p1").unwrap().len(), 2);
+
+    let path = store.write_artifact("p1", "t1", 1, "hello").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+
+    store.write_summary("p1", "- 完成 T1").unwrap();
+    let summary = std::fs::read_to_string(store.project_dir("p1").join("summary.md")).unwrap();
+    assert_eq!(summary, "- 完成 T1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

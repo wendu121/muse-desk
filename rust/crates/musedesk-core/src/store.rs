@@ -1,0 +1,160 @@
+use crate::domain::{Bot, Project, ProjectEvent, Task};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotsFile {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub bots: Vec<Bot>,
+}
+
+fn invalid_data<E: std::fmt::Display>(e: E) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+/// File-system layout (matches DESIGN-bot-project.md §3):
+///
+/// ```text
+/// <root>/
+///   bots.json
+///   projects/<projectId>/
+///     project.json
+///     tasks.jsonl
+///     events.jsonl
+///     summary.md
+///     artifacts/<taskId>-<attempt>.md
+/// ```
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn bots_path(&self) -> PathBuf {
+        self.root.join("bots.json")
+    }
+
+    pub fn project_dir(&self, project_id: &str) -> PathBuf {
+        self.root.join("projects").join(project_id)
+    }
+
+    // -- bots ---------------------------------------------------------------
+
+    pub fn load_bots(&self) -> io::Result<Vec<Bot>> {
+        let p = self.bots_path();
+        if !p.exists() {
+            return Ok(Vec::new());
+        }
+        let text = fs::read_to_string(p)?;
+        let f: BotsFile = serde_json::from_str(&text).map_err(invalid_data)?;
+        Ok(f.bots)
+    }
+
+    pub fn save_bots(&self, bots: &[Bot]) -> io::Result<()> {
+        let f = BotsFile {
+            schema_version: 1,
+            bots: bots.to_vec(),
+        };
+        let text = serde_json::to_string_pretty(&f).map_err(invalid_data)?;
+        atomic_write(&self.bots_path(), text.as_bytes())
+    }
+
+    // -- project ------------------------------------------------------------
+
+    pub fn save_project(&self, project: &Project) -> io::Result<()> {
+        let dir = self.project_dir(&project.id);
+        fs::create_dir_all(dir.join("artifacts"))?;
+        let text = serde_json::to_string_pretty(project).map_err(invalid_data)?;
+        atomic_write(&dir.join("project.json"), text.as_bytes())
+    }
+
+    pub fn load_project(&self, project_id: &str) -> io::Result<Project> {
+        let p = self.project_dir(project_id).join("project.json");
+        let text = fs::read_to_string(p)?;
+        serde_json::from_str(&text).map_err(invalid_data)
+    }
+
+    pub fn append_event(&self, project_id: &str, ev: &ProjectEvent) -> io::Result<()> {
+        append_jsonl(&self.project_dir(project_id).join("events.jsonl"), ev)
+    }
+
+    pub fn read_events(&self, project_id: &str) -> io::Result<Vec<ProjectEvent>> {
+        read_jsonl(&self.project_dir(project_id).join("events.jsonl"))
+    }
+
+    pub fn append_task(&self, project_id: &str, t: &Task) -> io::Result<()> {
+        append_jsonl(&self.project_dir(project_id).join("tasks.jsonl"), t)
+    }
+
+    pub fn read_tasks(&self, project_id: &str) -> io::Result<Vec<Task>> {
+        read_jsonl(&self.project_dir(project_id).join("tasks.jsonl"))
+    }
+
+    pub fn write_artifact(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        attempt: u32,
+        text: &str,
+    ) -> io::Result<PathBuf> {
+        let dir = self.project_dir(project_id).join("artifacts");
+        fs::create_dir_all(&dir)?;
+        let p = dir.join(format!("{task_id}-{attempt}.md"));
+        atomic_write(&p, text.as_bytes())?;
+        Ok(p)
+    }
+
+    pub fn write_summary(&self, project_id: &str, text: &str) -> io::Result<()> {
+        let p = self.project_dir(project_id).join("summary.md");
+        atomic_write(&p, text.as_bytes())
+    }
+}
+
+fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let line = serde_json::to_string(v).map_err(invalid_data)?;
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Vec<T>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path)?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        out.push(serde_json::from_str::<T>(l).map_err(invalid_data)?);
+    }
+    Ok(out)
+}
+
+/// Atomic write: temp file in the same directory, then rename over the target.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
