@@ -234,6 +234,11 @@ pub struct GraphState {
     pub runs: BTreeMap<Id, NodeRun>,
     pub dispatches: u32,
     pub max_dispatches: u32,
+    /// Size of one dispatch-budget window (`project.max_dispatches` at creation). A `Resume`
+    /// after budget exhaustion grants one more window of this size, so a paused project can
+    /// always make progress again (the cap never decreases on its own).
+    #[serde(default)]
+    pub budget_window: u32,
     /// Hash/salt of the member role cards; changing any role card invalidates the cache.
     pub role_salt: String,
     pub started: bool,
@@ -255,6 +260,7 @@ impl GraphState {
             runs,
             dispatches: 0,
             max_dispatches,
+            budget_window: max_dispatches,
             role_salt: role_salt.to_string(),
             started: false,
             paused: false,
@@ -474,17 +480,19 @@ fn enqueue_ready(graph: &Graph, st: &mut GraphState, cmds: &mut Vec<Command>, no
                         r.attempt
                     };
                     st.dispatches += 1;
+                    // `node.dispatched` is queued *before* the RunNode so the event log reads
+                    // dispatched -> (worker/artifact/completed) instead of the other way around
+                    cmds.push(Command::EmitEvent {
+                        kind: "node.dispatched".into(),
+                        node_id: Some(id.clone()),
+                        text: None,
+                    });
                     cmds.push(Command::RunNode {
                         node_id: id.clone(),
                         kind: node.kind,
                         inputs,
                         cache_key: key,
                         attempt,
-                    });
-                    cmds.push(Command::EmitEvent {
-                        kind: "node.dispatched".into(),
-                        node_id: Some(id.clone()),
-                        text: None,
                     });
                 }
             }
@@ -580,6 +588,23 @@ pub fn reduce_graph(graph: &Graph, state: &GraphState, input: &GraphInput) -> (G
         }
         GraphInput::Resume { now } => {
             st.paused = false;
+            // A resume after budget exhaustion grants one more window: the cap never shrinks, so
+            // without this a paused project could never dispatch again (it would re-trip the
+            // gate on the very next enqueue and stay paused forever).
+            if st.dispatches >= st.max_dispatches {
+                let window = if st.budget_window == 0 {
+                    st.max_dispatches.max(1)
+                } else {
+                    st.budget_window
+                };
+                let from = st.max_dispatches;
+                st.max_dispatches = st.dispatches.saturating_add(window);
+                cmds.push(Command::EmitEvent {
+                    kind: "project.budget_extended".into(),
+                    node_id: None,
+                    text: Some(format!("max_dispatches {from} -> {}", st.max_dispatches)),
+                });
+            }
             st.updated_at = *now;
             cmds.push(Command::EmitEvent {
                 kind: "project.resumed".into(),

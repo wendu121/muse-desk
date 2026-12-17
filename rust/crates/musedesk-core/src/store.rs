@@ -111,7 +111,7 @@ impl Store {
     ) -> io::Result<PathBuf> {
         let dir = self.project_dir(project_id).join("artifacts");
         fs::create_dir_all(&dir)?;
-        let p = dir.join(format!("{task_id}-{attempt}.md"));
+        let p = dir.join(format!("{}-{attempt}.md", safe_component(task_id)));
         atomic_write(&p, text.as_bytes())?;
         Ok(p)
     }
@@ -128,11 +128,11 @@ impl Store {
     ) -> io::Result<PathBuf> {
         let dir = self.project_dir(project_id).join("artifacts");
         fs::create_dir_all(&dir)?;
-        let safe: String = tag
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let p = dir.join(format!("{task_id}-{safe}-{attempt}.md"));
+        let p = dir.join(format!(
+            "{}-{}-{attempt}.md",
+            safe_component(task_id),
+            safe_component(tag)
+        ));
         atomic_write(&p, text.as_bytes())?;
         Ok(p)
     }
@@ -152,6 +152,21 @@ fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
     let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{line}")?;
     Ok(())
+}
+
+/// File-name safe component for artifact names: keeps unicode alphanumerics plus `-` and `_`,
+/// replaces everything else (including `/`, `\`, `.`, `:`, spaces — so `..` cannot escape the
+/// `artifacts/` directory) with `_`. Empty input becomes `_`.
+fn safe_component(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if out.is_empty() {
+        "_".to_string()
+    } else {
+        out
+    }
 }
 
 fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Vec<T>> {

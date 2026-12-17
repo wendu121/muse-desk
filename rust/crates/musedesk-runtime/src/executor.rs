@@ -152,7 +152,12 @@ impl Executor {
         {
             return None;
         }
-        st.max_dispatches = project.max_dispatches;
+        // a `Resume` after exhaustion may have raised the cap (and the window); never shrink it
+        // back to the project default, otherwise the deadlock would return on the next command
+        st.max_dispatches = project.max_dispatches.max(st.max_dispatches);
+        if st.budget_window == 0 {
+            st.budget_window = project.max_dispatches;
+        }
         Some(st)
     }
 
@@ -276,7 +281,11 @@ impl Executor {
 
         let (st, follow) = match outcome {
             Ok(value) => {
-                self.cache.insert(cache_key, value.clone());
+                // F1: a partially failed pool is a degraded result — caching it would keep the
+                // missing worker missing on every rerun (same cache key, no way to retry it)
+                if cacheable(kind, &value) {
+                    self.cache.insert(cache_key, value.clone());
+                }
                 reduce_graph(
                     &self.project.graph,
                     &self.state,
@@ -383,7 +392,10 @@ impl Executor {
             NodeKind::MergeConcat => {
                 let picked = candidate_texts(inputs.get("candidates"));
                 if picked.is_empty() {
-                    return Err("merge_concat: no usable candidates".into());
+                    return Err(format!(
+                        "merge_concat: no usable candidates ({} received, all failed or empty)",
+                        candidate_count(inputs.get("candidates"))
+                    ));
                 }
                 let joined = picked
                     .iter()
@@ -395,7 +407,10 @@ impl Executor {
             NodeKind::MergeVote => {
                 let picked = candidate_texts(inputs.get("candidates"));
                 if picked.is_empty() {
-                    return Err("merge_vote: no usable candidates".into());
+                    return Err(format!(
+                        "merge_vote: no usable candidates ({} received, all failed or empty)",
+                        candidate_count(inputs.get("candidates"))
+                    ));
                 }
                 // tally by trimmed text; first-seen order decides ties
                 let mut tally: Vec<(String, u32)> = Vec::new();
@@ -424,19 +439,25 @@ impl Executor {
             NodeKind::MergeJudge => {
                 let picked = candidate_texts(inputs.get("candidates"));
                 if picked.is_empty() {
-                    return Err("merge_judge: no usable candidates".into());
+                    return Err(format!(
+                        "merge_judge: no usable candidates ({} received, all failed or empty)",
+                        candidate_count(inputs.get("candidates"))
+                    ));
                 }
-                let criteria = inputs
-                    .get("criteria")
-                    .map(value_to_text)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        node.config
-                            .get("criteria")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string()
-                    });
+                let criteria = match inputs.get("criteria") {
+                    Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                    Some(Value::Object(o)) => o
+                        .get("out")
+                        .or_else(|| o.get("text"))
+                        .map(value_to_text)
+                        .unwrap_or_default(),
+                    _ => node
+                        .config
+                        .get("criteria")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                };
                 let keys = split_keywords(&criteria);
                 // deterministic scoring: how many criteria keywords each reply mentions
                 let scored: Vec<(String, String, usize)> = picked
@@ -544,17 +565,29 @@ impl Executor {
             .cloned()
             .ok_or_else(|| format!("unknown node: {node_id}"))?;
 
-        let mut bot_ids: Vec<String> = node
-            .config
-            .get("botIds")
-            .or_else(|| node.config.get("bot_ids"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // F6: a wrong type is a config error, not "use the project members"
+        let mut bot_ids: Vec<String> = match node.config.get("botIds").or_else(|| node.config.get("bot_ids")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => {
+                let mut ids = Vec::with_capacity(a.len());
+                for v in a {
+                    match v.as_str() {
+                        Some(s) => ids.push(s.to_string()),
+                        None => {
+                            return Err(format!(
+                                "bot_pool {node_id}: config.botIds must contain only bot id strings, got {v}"
+                            ))
+                        }
+                    }
+                }
+                ids
+            }
+            Some(other) => {
+                return Err(format!(
+                    "bot_pool {node_id}: config.botIds must be an array of bot ids, got {other}"
+                ))
+            }
+        };
         if bot_ids.is_empty() {
             // no explicit roster -> fan out to the project members
             bot_ids = self.project.member_bot_ids.clone();
@@ -566,6 +599,26 @@ impl Executor {
         }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         bot_ids.retain(|b| seen.insert(b.clone()));
+
+        // F4: only known + enabled bots are actually dispatched, so only they are charged.
+        // F5: charge *before* the loop so a mid-loop event failure cannot skip the accounting.
+        let planned = bot_ids
+            .iter()
+            .filter(|bid| self.bots.iter().any(|b| b.id == **bid && b.enabled))
+            .count();
+        let extra = planned.saturating_sub(1) as u32;
+        if extra > 0 {
+            let (st, _) = reduce_graph(
+                &self.project.graph,
+                &self.state,
+                &GraphInput::Fanout {
+                    node_id: node_id.to_string(),
+                    extra,
+                    now: self.now,
+                },
+            );
+            self.state = st;
+        }
 
         let mut candidates: Vec<Value> = Vec::new();
         let mut ok = 0usize;
@@ -600,18 +653,30 @@ impl Executor {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
+                    // F3: a reply that is only an `## ARTIFACT` block has an empty body; keep the
+                    // raw text so a downstream merge is not handed an empty candidate
+                    let text = if body.trim().is_empty() {
+                        value
+                            .get("raw")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    } else {
+                        body
+                    };
                     self.record_event_bot(
                         "node.pool_worker",
                         Some(node_id.to_string()),
                         Some(bid.clone()),
-                        Some(format!("done (status={status}, {} chars)", body.chars().count())),
+                        Some(format!("done (status={status}, {} chars)", text.chars().count())),
                     )?;
                     candidates.push(json!({
                         "botId": bid,
                         "name": bot_name,
                         "status": "done",
                         "contract": status,
-                        "text": body,
+                        "text": text,
                     }));
                 }
                 Err(err) => {
@@ -632,21 +697,6 @@ impl Executor {
                     }));
                 }
             }
-        }
-
-        // the reducer counted one dispatch for this node; charge the extra workers too
-        let extra = bot_ids.len().saturating_sub(1) as u32;
-        if extra > 0 {
-            let (st, _) = reduce_graph(
-                &self.project.graph,
-                &self.state,
-                &GraphInput::Fanout {
-                    node_id: node_id.to_string(),
-                    extra,
-                    now: self.now,
-                },
-            );
-            self.state = st;
         }
 
         if ok == 0 {
@@ -879,6 +929,28 @@ fn value_to_text(v: &Value) -> String {
     }
 }
 
+/// `false` for a `bot_pool` that lost workers: that output is degraded, not deterministic, so it
+/// must not be cached (a rerun has to retry the missing bot instead of replaying the partial result).
+fn cacheable(kind: NodeKind, value: &Value) -> bool {
+    if kind != NodeKind::BotPool {
+        return true;
+    }
+    value.get("failed").and_then(Value::as_u64).unwrap_or(0) == 0
+}
+
+/// How many candidates arrived on the `candidates` port (for clearer merge error messages).
+fn candidate_count(v: Option<&Value>) -> usize {
+    match v {
+        Some(Value::Array(a)) => a.len(),
+        Some(Value::Object(o)) => match o.get("candidates") {
+            Some(Value::Array(a)) => a.len(),
+            _ => 1,
+        },
+        Some(Value::Null) | None => 0,
+        Some(_) => 1,
+    }
+}
+
 /// Reads the `candidates` port of a merge node into `(botId, text)` pairs.
 ///
 /// Accepts the `bot_pool` output shape (array of `{ botId, status, text }`), an object carrying
@@ -935,7 +1007,8 @@ fn split_keywords(criteria: &str) -> Vec<String> {
         c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '、' | '|' | '/')
     }) {
         let k = part.trim().to_lowercase();
-        if !k.is_empty() && !keys.contains(&k) {
+        // F11: single-character keywords match almost every reply as a substring; drop them
+        if k.chars().count() >= 2 && !keys.contains(&k) {
             keys.push(k);
         }
     }

@@ -1,0 +1,133 @@
+<!-- reviewed-by: independent-subagent (rev2: post-fix) -->
+# 独立审议 (REVIEW)
+
+## 审议结论
+- 结论：**REVISIONS_REQUIRED**
+
+理由：P6 的主体实现与自审数字都能对上（78 tests / 103 smoke / desktop 编译 全绿，E1/E2/E5 回退实验我能精确复现），`run_pool` 与 5 个纯求值器的行为与文档描述基本一致；但存在 1 个**阻断级**语义缺陷（部分失败的池子结果被当成成功写入缓存，失败 Bot 永久掉队且无法自愈）和 1 个**可达的卡死路径**（扇出一次性记账把默认 12 的派发预算顶爆，项目停在 Paused 且 `resume` 无效、UI 改不了 maxDispatches），两者自审文档都没写。
+
+## 交付物清单
+提交 `1c4a15f`（父 `0d7ce9d`）实际改动 9 个文件（`git show --stat 1c4a15f`）：
+
+| 文件 | 改动 |
+|---|---|
+| `rust/crates/musedesk-runtime/src/executor.rs` | +636/-159：`run_pool`、`run_pure` 5 个求值器、`chat_request_for`、`finalize_reply`、`record_event_bot`、`candidate_texts`、`split_keywords`、`run_node` 三分支重构 |
+| `rust/crates/musedesk-core/src/graph.rs` | +19：`GraphInput::Fanout` 变体 + reducer 分支；`check_terminal` 改 `Done \| Skipped` |
+| `rust/crates/musedesk-core/src/catalog.rs` | `is_executable` 扩到 10 种；`bot_pool` label → 「Bot 池（扇出）」 |
+| `rust/crates/musedesk-core/src/store.rs` | +21：`write_artifact_tagged` |
+| `rust/crates/musedesk-core/tests/graph_flow.rs` | +2 tests；catalog 断言改为 10 可执行 / 4 惰性 |
+| `rust/crates/musedesk-runtime/tests/p6_pool.rs` | 新增 520 行 / 6 tests |
+| `rust/scripts/ui_smoke.mjs` | 假后端 CATALOG 同步 6 个 kind + label；2 条断言更新 |
+| `VERIFICATION.md` / `rust/README.md` | P6 段文档 |
+
+## 交叉审视发现
+
+| # | 严重度 | 问题 | 建议 | 主代理是否已处理 |
+|---|---|---|---|---|
+| F1 | **阻断** | **部分失败的池子结果被写入缓存，失败 worker 永久掉队。** `executor.rs:279` 的 `self.cache.insert(cache_key, value.clone())` 对 `run_pool` 的 `Ok` 一视同仁，而 `run_pool` 只在 `ok == 0` 才 `Err`（`executor.rs:652`）。独立探针（临时测试，已删）：2 Bot，b2 超时 → pool `ok=1 failed=1`、`Done`、项目 `Completed`；随后加一个无关 sink 触发重跑（`update_project` 换图会重置 `state.json`，但 `cache.json` 保留）→ **runner 调用数 0**，pool 命中缓存仍 `ok=1`，merge 仍只有 `"甲"`。一次瞬时超时把该 Bot 从这个池节点的结果里永久剔除，除非改 config/inputs 让 `cache_key` 变化（改图/改节点标题都不行）。 | `failed > 0` 时不写缓存（只在 `failed == 0` 时 `cache.insert`）；或在输出里带 `partial: true` 并让 reducer 只重试失败 worker；至少不能把"降级结果"当"确定性结果"缓存。 | 否（自审未提） |
+| F2 | **中（可达卡死）** | **扇出一次记 `N-1` 账，默认预算 12 会被池子顶爆，且 `resume` 救不回来、UI 改不了预算。** `executor.rs:638-648` 在池子跑完后一次性 `Fanout{extra: N-1}`；`graph.rs:439-450` 的预算闸在下一次 `enqueue_ready` 才触发，且 `resume` 会立刻再次撞闸。独立探针（临时测试，已删）：10 Bot 池 + `in→pool→merge→out`、默认 `max_dispatches=12`（`projects.rs:17`）→ 实测 `dispatches=12/12`、`merge=Done`、`out=Idle`、`paused=true`、`status=Paused`；再 `resume` → 仍 `Paused`，`project.budget_exhausted` 事件累计 2 条；把 `max_dispatches` 抬到 40 再 `resume` → `out=Done`、`Completed`。而 UI 的 `update_project` 只发 `{ graph, memberBotIds }`（`app.js:390-392`），`maxDispatches` 只在新建表单里能填（`index.html:101`）→ 真壳里这个项目**永久卡在 Paused**。 | ①`run_pool` 按剩余预算裁剪 worker 数（或超预算时提前 `Err` 走 `budget_exhausted` 而不是先派完再记账）；②`resume` 后不再立刻撞同一道闸（或允许一次越过）；③至少把这条写进「未验证/已知缺口」。 | 否（只写了"扇出计费只在池子跑完后一次性记账"，没写会卡死且不可恢复） |
+| F3 | 中 | **池子 `ok=N failed=0`，merge 却报 `no usable candidates`。** `candidate_texts`（`executor.rs:887-925`）把 `text` 为空的候选静默丢弃；而 Bot 回复只有 `## ARTIFACT\n- status: DONE\n`（body 为空）时 `finalize_reply` 仍返回 `status: done`。探针：2 Bot 都只回 ARTIFACT 段 → pool `Done ok=2`，merge `Failed "merge_concat: no usable candidates"`，项目 `Failed`（还白重试 2 次）。错误信息把矛头指向 merge，误导排查。 | `run_pool` 把空 body 记成 `failed`（`"empty body"`），或在 merge 里区分"无候选"与"候选全为空"给明确错误。 | 否 |
+| F4 | 低 | **`extra` 把没派发的 worker 也算成派发。** `executor.rs:638` 用 `bot_ids.len()`，但 unknown bot / disabled bot（`executor.rs:579-580`）根本没调 runner。探针：单个 disabled bot → `calls=0`，仍按 1 worker 记账；且 unknown/disabled 走"worker 失败"路径，触发 reducer 整体重试 2 次（白烧预算、报错文案是 `all 1 worker(s) failed`）。 | 只按真正派发的 worker 数计费；`botIds` 里出现 unknown/disabled 在循环前做配置校验并直接 `Err`（不重试）。 | 否 |
+| F5 | 低 | **循环内 `record_event_bot(...)?` 会中途放弃，跳过 Fanout 记账。** `executor.rs:603`、`executor.rs:620`：第 k 个 worker 之后事件写失败 → `run_pool` 直接 `Err`，已派发 worker 的结果全丢、`Fanout` 少记 `N-1`，然后整个池子被重试。 | 事件写失败不该打断候选收集；至少在返回 `Err` 前补记 `Fanout`。 | 否 |
+| F6 | 低 | **`config.botIds` 不是数组时静默回退到项目成员。** `executor.rs:547-558` 的 `and_then(Value::as_array)` 对字符串/对象都返回 `None` → 走 `member_bot_ids`。手写 `"botIds": "bot-1"` 会悄悄扇给全部成员。 | 类型不对就报错，不要和"空列表"共用回退。 | 否 |
+| F7 | 低 | **`write_artifact_tagged` 只清洗 `tag`，不清洗 `task_id`；`tag` 清洗会撞名。** `store.rs:121-140`（与既有 `write_artifact` `store.rs:107-118` 同问题）：node id 来自前端 graph JSON，`graph::validate` 只查重不查字符集，含 `/` 或 `..` 的 node id 会让产物写到 `artifacts/` 之外；`tag` 清洗把 `a/b` 与 `a_b` 映射到同一文件名（bot id 当前是 `bot-xxx` 形态所以暂时撞不上）。 | 对 node id 做白名单校验（或两边都清洗）；`tag` 清洗后加短 hash 后缀防撞。 | 否（既有问题的延续） |
+| F8 | 低（观察，既有） | **`node.dispatched` 事件实际记录在节点完成之后。** `chain` 深度优先（`executor.rs:331-360`，P6 之前就有）：`enqueue_ready` 先压 `RunNode` 再压 `EmitEvent(node.dispatched)`，前者递归跑完才轮到后者。探针事件序列：`... node.pool_worker ×3, node.completed, project.budget_exhausted, node.dispatched, node.dispatched`——池子让这个错位更刺眼（`node.pool_worker` 排在 `node.dispatched` 之前）。 | 把 `EmitEvent(node.dispatched)` 放在 `RunNode` 之前入队，或在 `run_node` 入口处记。 | 否（既有） |
+| F9 | 低（文档） | `rust/README.md:252` 写节点输出为 `{ botId, name, status, done\|failed, contract, text \| error }`，与代码（`executor.rs:610-616`：`status` ∈ `"done"/"failed"`，`contract` = 契约状态串）对不上。 | 改成 `{ botId, name, status: "done"\|"failed", contract, text \| error }`。 | 否 |
+| F10 | 低（观察，既有） | `role_salt` 只取 `(id, role_card, output_format)`（`projects.rs:26-33`），**不含 `private_memory`**；而 `chat_request_for` 把 `private_memory` 拼进 prompt（`executor.rs:743`）。改私有记忆不会改 `cache_key`/salt → 单聊和池子都会命中旧缓存。 | 把 `private_memory` 纳入 salt（或纳入 `cache_key`）。 | 否（既有） |
+| F11 | 低 | `merge_judge` 是 `lower.contains(k)` 子串匹配（`executor.rs:443-447`）：`split_keywords` 切出单字符关键词（如 `a`、`/` 切完剩下的碎片）会命中几乎所有候选；`criteria` 端口接 Json 节点时 `value_to_text` 会把整个 JSON 当关键词串切。 | 关键词长度下限 2 + 词边界匹配；`criteria` 非字符串时报错或只取 `out` 字段。 | 部分（"关键词打分不是 LLM 评审"已写在缺口里，但子串/单字符问题没写） |
+
+## 对自审(VERIFICATION.md)的复核
+
+**「已验证」逐条核对（我自己跑的命令）**
+
+- `cargo test --offline -p musedesk-core -p musedesk-runtime` → **EXIT=0**：`graph_flow 22 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 6 / runtime_flow 10`，合计 78，与自审数字一致。**认可。**
+- `node scripts/ui_smoke.mjs` → **EXIT=0，`103 passed, 0 failed, 103 total`**，与自审一致。**认可。**
+- `cargo build -p musedesk-desktop` 我跑的是 `cargo check -p musedesk-desktop` → **EXIT=0**（1m46s，`Finished dev profile`）。编译结论成立，但我没跑完整 `build`/启动真壳，所以"壳能启动"这条**无法独立验证**（缺 GUI 环境）。**部分认可。**
+- 对照实验：**E1 精确复现**（`graph.rs` `matches!(…Done|Skipped)` → `== Done` 后 `skipped_branch_sink_still_completes_the_project` 在 `graph_flow.rs:383` 挂，报错文案逐字一致）；**E2 精确复现**（`let extra = 0u32` 后 `p6_pool.rs:254` 挂，`left: 4`，对应 `right: 5`）；**E5 精确复现**（`if false && ok == 0` 后 `p6_pool.rs:326` 的 `calls().len()==4` 挂）。**E3 / E4 未复跑**（断言与代码路径都在，E4 的 `scored[i].2 > scored[best_idx].2` 方向我也读了，正确；但我没实测回退）。三次回退均已还原（`git checkout --`）。
+- `run_pool` 行为逐条核对：顺序派发 ✓（for 循环，无并发）、去重且保持声明顺序 ✓（`retain` + `BTreeSet`，`executor.rs:568`）、空列表回退 `project.member_bot_ids` ✓（`executor.rs:562-567`）、产物 `artifacts/<pool>-<bot>-<attempt>.md` ✓、`node.pool_worker` 带 `bot_id` ✓、部分失败保留幸存者 ✓（当次运行）、全失败 `Err("bot_pool <id>: all N worker(s) failed: …")` ✓、`Fanout` 计 `workers-1` ✓。**认可（但见 F1/F4/F5 的遗漏）。**
+- `run_pure` 五个求值器：空输入 → `Err("merge_*: no usable candidates")` ✓；`candidates` 非数组（字符串 / 单对象 / `{candidates:[…]}`）都有分支处理 ✓（探针实测：Transform 输出的裸字符串能当 1 个候选投票）；`merge_vote` 并列取先出现 ✓（严格 `>` 比较）；`merge_judge` 空 criteria → 关键词表为空、全 0 分 → 取第一条 ✓（与文档一致）；`branch_if` 的 `field`/`equals` 语义与文档一致 ✓（探针：非 JSON 输入 + `field:"verdict"` → 走 false 分支，`yes=Skipped`、`no=Done`、项目 `Completed`）；`transform` 非法 JSON 报错路径 ✓（探针：输入含 `"` → `Failed`，error=`transform: template is not valid JSON after substitution: …`）。**认可。**
+- `graph.rs` 的 `check_terminal` 改 `Done | Skipped`：**安全性认可**。`any_active`（含 Queued/Running/WaitingHuman）→ `any_failed` → `any_idle` 三道闸都在 `all_sinks_done` 之前（`graph.rs:499-537`），所以：上游 Failed 导致 sink Skipped 时 `any_failed` 已拦住 → 走 `project.failed`（`p6_pool` 全失败用例实测 `merge/out=Skipped` 且 `project.status=Failed`，未被误判完成）；预算耗尽留下的 Idle 节点被 `any_idle` 拦住（探针 P1：`out=Idle` 时 `completed=false`）。`GraphInput::Fanout` 加变体对反序列化兼容 ✓：`#[serde(tag="kind", rename_all="snake_case")]` → `{"kind":"fanout",…}`，且 `GraphInput` 本身不落盘（只落 `GraphState`），旧 `state.json` 不受影响。**认可。**
+- `run_node` 重构是否改变原有 `BotChat`/缓存命中/重试：对比 `git show 1c4a15f^` 的旧版，旧版是「纯节点分支」+「统一 runner 分支（`build_request` → `runner.run` → `finalize_output`）」，新版把 `finalize_output` 折进 `.and_then`、把 `BotChat` 的 prompt 组装抽到 `chat_request_for`，非 BotChat 的 `NodeRequest` 字段（`bot_id/account_id/prompt = None`）与旧版一致；缓存命中分支（`executor.rs:244-259`）和失败重试路径（reducer 未改）等价。**认可。**
+- `store.rs` 的 `write_artifact_tagged`：`tag` 白名单 `[A-Za-z0-9_-]` ✓，但 `task_id` 不清洗（见 F7）。**部分认可。**
+
+**「未验证 / 已知缺口」是否真实**
+
+- 顺序扇出（非并行）——真实，`executor.rs:575` 是串行 `for`。
+- 真壳里没实跑过多 Bot 图——真实。我补读 `bot_cmds.rs:299-315`：`WebviewRunner::run` 只要求 `prompt` + `account_id`，池子的 `chat_request_for` 两者都给且 `kind = BotChat`，结构上兼容，但确实没有端到端实跑，**这条缺口成立**。
+- `merge_judge` 是关键词打分 / `merge_vote` 严格相等 / `branch_if` 只支持一层键 / `transform` 不做 JSON 转义——四条都与代码一致（转义那条我用探针实测报错复现）。
+- 4 种 kind 仍不可执行、无硬闸——真实（`catalog.rs:32-46` + `bot_cmds.rs:306`）。
+- 候选整体进 `state.json` / `cache.json`——真实。
+- 扇出计费一次性记账——真实，但**低估了后果**（见 F2）。
+
+**自审遗漏的关键风险**：F1（部分失败入缓存）、F2（超支卡死 + resume 无效 + UI 改不了预算）、F3（空 body 让 merge 失败）、F4（计费含未派发 worker）。另外 F7/F8/F10 是既有问题的延续，自审也没列。
+
+## 独立意见
+
+**不同意直接放行**，结论 **REVISIONS_REQUIRED**。
+
+**交付前必须修复（阻断项）**
+1. **F1**：`run_pool` 部分失败（`failed > 0`）的结果不得写入 `cache`（`executor.rs:279` 加条件即可），否则一次瞬时超时会让某个 Bot 在该池节点上永久缺席且无法通过重跑恢复。
+
+**强烈建议同批修复（不阻断，但会影响真壳可用性）**
+2. **F2**：扇出超预算导致项目永久 `Paused`（`resume` 无效、UI 无入口改 `maxDispatches`）。最小改法：`run_pool` 派发前按剩余预算裁剪 worker，或把 `Fanout` 超支时的 `budget_exhausted` 语义改成"允许本次 resume 越过"；退一步也要在 `VERIFICATION.md` 写明。
+3. **F3**：`run_pool` 把空 body 的 worker 记成 `failed`，避免 `ok=N` 但 merge 报 `no usable candidates` 的误导。
+
+**建议项（可延后）**
+4. F4（计费只算真正派发的 worker、配置错误不重试）、F5（事件写失败不打断收集）、F6（`botIds` 类型错误报错）、F7（node id 白名单 / tag 防撞名）、F8（`node.dispatched` 事件顺序）、F9（README 输出形状笔误）、F10（`role_salt` 纳入 `private_memory`）、F11（`merge_judge` 单字符关键词 / Json criteria）。
+5. 测试侧建议：给 F1（部分失败后重跑不得命中缓存）和 F2（超预算时的行为）各补一条断言，现有 6 条 `p6_pool` 测试没有覆盖这两条路径。
+
+## § rev2 — 修复轮增量复审（PASS）
+
+**结论：PASS。** F1–F11 逐条读代码核对 + 实跑测试 + 3 条 G 回退抽查（G1 / G2 / G8）均成立，未发现新的阻断/中等问题。工作区未提交改动（12 个文件 + 本次 `REVIEW.md`）保持原样，回退实验后已用备份精确还原（`sha256sum` 一致）。
+
+### 逐条 F1–F11 核对
+
+| # | 结论 | 证据（代码 + 测试） |
+|---|---|---|
+| F1（阻断） | **已修** | `executor.rs:286-288` `if cacheable(kind, &value) { self.cache.insert(...) }`；`cacheable`（`:934-939`）对 `NodeKind::BotPool` 检查 `value["failed"] as_u64 == 0`，`failed > 0` 不写缓存。新测试 `p6_pool::partial_pool_failure_is_not_cached_so_a_rerun_retries_every_worker` 走「b2 超时 → 改图重置 state 但保留 cache → 第二次两个 worker 都被重新派发 → `ok=2/failed=0` → 第三次命中缓存 0 次调用」，三段断言都在。G1 回退（`if true`）实测 FAILED：`p6_pool.rs:575 left: [] right: ["bot-3e8-0","bot-3e9-1"]`，与自审 G 表逐字一致。 |
+| F2（中） | **已修** | `graph.rs:237-241` `budget_window`（`#[serde(default)]`，旧 state.json 反序列化为 0）；`GraphState::new` 置为 `max_dispatches`。`Resume`（`:589-615`）仅在 `dispatches >= max_dispatches` 时扩窗：`window = budget_window == 0 ? max_dispatches.max(1) : budget_window`，`max_dispatches = dispatches.saturating_add(window)`，发 `project.budget_extended`（text `max_dispatches <from> -> <to>`）；未达 cap 时不扩窗（`graph_flow` 测试末尾的 `wide` 用例覆盖）。扩窗后 `max_dispatches > dispatches`，`enqueue_ready` 的 `dispatches >= max_dispatches` 闸正常放行。`executor.rs:157-160` `load_state` 用 `project.max_dispatches.max(st.max_dispatches)` 且 `budget_window == 0` 时补 `project.max_dispatches`，扩过的上限重启不回缩。`DEFAULT_MAX_DISPATCHES` 12→24（`projects.rs:19`、`domain.rs:10`、`index.html:101`、`ui_smoke.mjs:251/388` 同步）。新测试 `p6_pool::pool_overrunning_the_budget_pauses_and_resume_grants_another_window` 断言暂停、`dispatches=5`、`merge=Idle`、resume 后 `max_dispatches=8`、`project.budget_extended` 文案 `3 -> 8`、重载后仍 8/3；`graph_flow::resume_after_budget_exhaustion_grants_another_window` 覆盖 1/1 窗口与「未达 cap 不扩窗」。G2 回退实测 FAILED：`graph_flow.rs:313 assertion failed: !st3.paused`，与 G 表一致。 |
+| F3（中） | **已修（有残余，见下）** | `executor.rs:658-667`：`body.trim().is_empty()` 时回退 `value["raw"].trim()`（`finalize_reply` 输出含 `raw`，字段存在）。新测试 `p6_pool::pool_worker_with_empty_body_falls_back_to_the_raw_reply`：两个 bot 只回 `## ARTIFACT` → pool `ok=2 failed=0`、候选 `text` 含 `## ARTIFACT`、`merge=Done`、项目 Completed。G3 自审有对应回退断言（未复跑）。**残余**：`raw` 也为空时仍会产出 `status=done, text=""` 的空候选（`ok` 计入），merge 报 `no usable candidates (n received, all failed or empty)` —— 文案已准确但 pool 侧 `ok=N` 仍略误导；这条残余没写进 VERIFICATION/README（见建议 R1）。 |
+| F4（低） | **已修** | `executor.rs:605-609` `planned = bot_ids.iter().filter(|bid| self.bots.iter().any(|b| b.id == **bid && b.enabled)).count()`，`extra = planned.saturating_sub(1)`；只按已知且启用的 worker 记账。测试 `p6_pool::pool_rejects_bad_bot_ids_and_charges_only_dispatched_workers` 的 (b)/(c) 断言 `dispatches == 4`（未知/禁用不额外计费）。残余：全 unknown/disabled 的池子仍走 `Err → NodeFailed → reducer 重试`（每次重试 1 dispatch），既有重试语义未变，低。 |
+| F5（低） | **已修（结构性，无独立断言）** | `executor.rs:610-621` 的 `Fanout` reduce 位于 worker 循环（`:628`）之前，且直接写回 `self.state`；循环内 `record_event_bot(...)?` 失败时 `run_pool` 返回 `Err`，但 `self.state` 已含 `Fanout` 记账，`run_node` 再基于它 reduce `NodeFailed`，记账不会跳过。VERIFICATION 诚实写明「无法注入 IO 故障，无独立断言」，可接受。 |
+| F6（低） | **已修** | `executor.rs:569-590` 严格 match：`None/Null → 空（回退成员）`；`Array` 元素非字符串 → `Err("bot_pool <id>: config.botIds must contain only bot id strings, got …")`；字符串/对象/其它 → `Err("… must be an array of bot ids, got …")`。测试 (a) 断言字符串 `botIds` 时 `runner.calls().is_empty()`、`pool=Failed`、错误含 `must be an array of bot ids`。G4a 自审有对应回退断言（未复跑）。 |
+| F7（低） | **已修（撞名残余已记录）** | `store.rs:160-170` `safe_component`（unicode 字母数字 + `-`/`_` 保留，其余含 `/ \ . : 空格` → `_`，空 → `_`）；`write_artifact`（`:114`）与 `write_artifact_tagged`（`:131-135`）的 `task_id`、`tag` 都过它。`graph_flow::store_roundtrip` 追加 `../../evil`、`../../a/b`、空串断言父目录仍是 `artifacts/`。tag 撞名残余 VERIFICATION 已如实列出。 |
+| F8（低） | **已修** | `graph.rs:483-496` `EmitEvent(node.dispatched)` 在 `RunNode` 之前 `push`，`chain` 先进先出 → 事件序 `dispatched → pool_worker/artifact → completed`。`p3_flow::executor_runs_single_bot_project_end_to_end` 对 `in/bot/out` 断言 `pos(dispatched) < pos(completed)`。G8 回退实测 FAILED：`p3_flow.rs:415 in: node.dispatched must precede node.completed`，与 G 表一致。 |
+| F9（低/文档） | **已修** | `rust/README.md` 输出形状改为 `status: "done"\|"failed", contract`，并补了 `contract` 语义说明。 |
+| F10（低） | **已修** | `projects.rs:28-42` `role_salt` 条目改为 4 元组 `(id, role_card, output_format, private_memory)`；`p3_flow::role_salt_tracks_role_cards` 追加改 `private_memory` 后 `salt2 != salt3` 断言。旧 state.json 因 salt 不匹配被 `load_state` 拒绝 → 用 `GraphState::new` 重建（见建议 R4：升级一次性重置在途项目状态，属预期失效语义）。G6 自审有对应回退断言（未复跑）。 |
+| F11（低） | **已修（有文档小瑕疵，见 R2）** | `executor.rs:1011` `k.chars().count() >= 2` 丢弃单字符关键词；新测试 `p6_pool::judge_ignores_single_character_keywords` 断言 `keywords == ["性能"]`、`out == "这套方案性能很好"`、`score == 1`（`"a"` 不再命中 `banana`）。`merge_judge` 的 `criteria` 分支（`:447-460`）：非空字符串直接用；对象取 `out` 或 `text`；其它/空回退 `config.criteria`。逻辑合理，但对象缺 `out`/`text` 时得空串而非回退 `config.criteria`，README「otherwise config.criteria」表述略宽（见 R2）。G7 自审有对应回退断言（未复跑）。 |
+
+### 实际跑过的命令与结果
+
+```
+cd "E:/第二电脑/Muse desk/muse-desk/rust"
+cargo test --offline -p musedesk-core -p musedesk-runtime \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'
+→ EXIT=0
+  graph_flow 23 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 11 / runtime_flow 10
+  合计 84 passed, 0 failed（与 VERIFICATION 完全一致）
+
+node scripts/ui_smoke.mjs
+→ EXIT=0  "103 passed, 0 failed, 103 total"（一致）
+```
+
+G 抽查（备份 → 单点回退 → 跑对应测试 → `cp` 还原 → `sha256sum` 核对一致 → 全量重跑）：
+
+| 实验 | 回退点 | 实测 |
+|---|---|---|
+| G1（F1） | `executor.rs` `if cacheable(kind, &value)` → `if true` | FAILED `p6_pool.rs:575`，`left: [] right: ["bot-3e8-0","bot-3e9-1"]`，文案与 G 表一致；已还原 |
+| G2（F2） | `graph.rs` Resume 分支 `if st.dispatches >= st.max_dispatches` → `if false && …` | FAILED `graph_flow.rs:313 assertion failed: !st3.paused`，与 G 表一致；已还原 |
+| G8（F8） | `graph.rs` `enqueue_ready` 里 EmitEvent/RunNode 两块交换顺序 | FAILED `p3_flow.rs:415 in: node.dispatched must precede node.completed`，与 G 表一致；已还原 |
+
+还原后核对 `sha256sum`：`executor.rs = 6d6f9004…`、`graph.rs = 6b2133fc…` 与实验前一致；随后重跑全量 `cargo test` → EXIT=0，仍是 84 绿（23/23/13/4/11/10）。未创建任何临时探针文件，`git status --short` 仅剩原有 12 个未提交改动 + `REVIEW.md`。
+
+### 残余风险 / 建议（均非阻断）
+
+- **R1（F3 残余）**：`raw` 也为空时（bot 返回空串）pool 仍记 `ok=N`、候选 `text=""`，下游 merge 报 `no usable candidates (N received, all failed or empty)`。建议后续把「空 body 且空 raw」记为 worker 失败，或在 README/VERIFICATION 明写这条残余。
+- **R2（F11 文档小瑕疵）**：`criteria` 端口是对象但无 `out`/`text` 时得到空关键词，不回退 `config.criteria`；README 的「otherwise `config.criteria`」建议改成「非字符串/空字符串/对象缺字段时的实际行为」，或补上缺字段回退。
+- **R3（F4 残余）**：全部 unknown/disabled 的池子仍按 `Err` 走 reducer 重试（`max_attempts=2`，每次重试计 1 dispatch）；低，属既有重试语义。
+- **R4（F10 升级副作用）**：`role_salt` 变为 4 元组后，升级前保存的 `state.json` 会因 salt 不匹配被丢弃并重建（在途项目回到 Idle、dispatches 清零），旧 `cache.json` 条目也因 cache_key 变化不可达；这是预期失效语义，但建议在 P6 发布说明里提一句。
+- **R5（F2 边缘）**：`load_state` 的 `max(project, state)` 意味着把 `project.max_dispatches` 调小不会缩小已有 state 的上限（直到改图重置 state），且 `budget_window` 在项目预算变更后不跟着更新；另外 `u32::MAX` 时 `saturating_add` 会让 `max == dispatches`（理论边缘，实际不可达）。
+- **R6（F5 残余，已记录）**：循环中途事件写失败仍会整池 `Err` 并重试（只是不再漏记账），且无独立断言；VERIFICATION 已如实说明。
+- **R7（F7 残余，已记录）**：`safe_component` 会把 `a/b` 与 `a_b` 映射到同一文件名，tag 撞名未加短 hash；VERIFICATION 已如实说明。
+- **测试侧**：F5 无鉴别断言、merge 错误文案无断言、`merge_judge` 的 criteria 对象分支无测试，VERIFICATION 已列出；可在 P7 顺手补。
+

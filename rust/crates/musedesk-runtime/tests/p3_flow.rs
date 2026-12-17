@@ -308,6 +308,17 @@ fn role_salt_tracks_role_cards() {
     .unwrap();
     let salt2 = role_salt(&list_bots(&store).unwrap());
     assert_ne!(salt1, salt2, "changing a role card must change the salt");
+
+    // F10: private memory is part of the prompt, so it must be part of the salt too
+    update_bot(
+        &store,
+        &bot.id,
+        BotPatch { private_memory: Some("记住：回答尽量简短".into()), ..Default::default() },
+        3_000,
+    )
+    .unwrap();
+    let salt3 = role_salt(&list_bots(&store).unwrap());
+    assert_ne!(salt2, salt3, "changing private memory must change the salt");
 }
 
 // ---------------------------------------------------------------------------
@@ -391,6 +402,21 @@ fn executor_runs_single_bot_project_end_to_end() {
     assert!(events.windows(2).all(|w| w[0].id != w[1].id), "event ids unique");
     assert!(events.iter().any(|e| e.kind == "node.artifact"
         && e.text.as_deref().unwrap_or("").ends_with("out-1.md")));
+
+    // F8: `node.dispatched` must be logged *before* the node runs, so the event log reads
+    // dispatched -> artifact/completed instead of completed -> dispatched
+    for id in ["in", "bot", "out"] {
+        let pos = |kind: &str| {
+            events
+                .iter()
+                .position(|e| e.kind == kind && e.task_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing {kind} event for {id}"))
+        };
+        assert!(
+            pos("node.dispatched") < pos("node.completed"),
+            "{id}: node.dispatched must precede node.completed"
+        );
+    }
 
     assert!(exec.notifications.iter().any(|(lvl, msg)| lvl == "success" && msg == "project completed"));
 }

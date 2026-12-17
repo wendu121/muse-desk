@@ -518,3 +518,293 @@ fn branch_if_exposes_only_the_taken_port_and_transform_parses_json() {
         json!({ "n": 42, "src": "in" })
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review fixes (F1–F6): partial results must not be cached, an overrun budget must be
+// resumable, empty bodies must still reach the merge, bad config must be rejected loudly.
+// ---------------------------------------------------------------------------
+
+/// F1: a pool that lost a worker is a degraded result — it must not be cached, otherwise the
+/// missing bot stays missing on every rerun (same cache key) and can never be retried.
+#[test]
+fn partial_pool_failure_is_not_cached_so_a_rerun_retries_every_worker() {
+    let dir = temp_dir("partial-nocache");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("主程", BotRole::Lead), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("评审", BotRole::Reviewer), 1_001).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&[b1.id.clone(), b2.id.clone()], NodeKind::MergeConcat, json!({}), "写一份 README"),
+    );
+
+    // run 1: b2 times out
+    let runner1 = PoolRunner::new(
+        vec![(&b1.id, Ok(&reply("甲"))), (&b2.id, Err("「评审」回复超时"))],
+        "unused",
+    );
+    let mut exec1 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec1.start(3_000, &runner1).unwrap();
+    let out1 = exec1.state.runs["pool"].output.clone().unwrap();
+    assert_eq!(out1["ok"], 1);
+    assert_eq!(out1["failed"], 1);
+    assert!(exec1.state.completed);
+
+    // force a fresh run (a graph edit drops state.json but keeps cache.json)
+    let mut graph = load_project(&store, &project.id).unwrap().graph;
+    graph.nodes.push(node("out2", NodeKind::OutputFile, json!({})));
+    graph.edges.push(edge(("merge", "out"), ("out2", "content")));
+    set_graph(&store, &project.id, graph);
+
+    // run 2: both bots answer -> the pool must be dispatched again, not served from cache
+    let runner2 = PoolRunner::new(
+        vec![(&b1.id, Ok(&reply("甲"))), (&b2.id, Ok(&reply("乙")))],
+        "unused",
+    );
+    let mut exec2 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec2.start(4_000, &runner2).unwrap();
+    assert_eq!(
+        runner2.bot_ids(),
+        vec![b1.id.clone(), b2.id.clone()],
+        "a partially failed pool must be retried on the next run, not replayed from cache"
+    );
+    let out2 = exec2.state.runs["pool"].output.clone().unwrap();
+    assert_eq!(out2["ok"], 2);
+    assert_eq!(out2["failed"], 0);
+    assert_eq!(
+        exec2.state.runs["merge"].output.as_ref().unwrap()["out"],
+        "甲\n\n乙"
+    );
+    assert!(exec2.state.completed);
+
+    // control: the now-complete pool *is* cached, so a third run dispatches nobody
+    let mut graph = load_project(&store, &project.id).unwrap().graph;
+    graph.nodes.push(node("out3", NodeKind::OutputFile, json!({})));
+    graph.edges.push(edge(("merge", "out"), ("out3", "content")));
+    set_graph(&store, &project.id, graph);
+    let runner3 = PoolRunner::new(vec![], "should-not-be-called");
+    let mut exec3 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec3.start(5_000, &runner3).unwrap();
+    assert!(runner3.calls().is_empty(), "{:?}", runner3.calls());
+    assert!(exec3.state.completed);
+}
+
+/// F2: a pool that overruns `max_dispatches` pauses the project, and an explicit `resume`
+/// grants another budget window so the project can actually finish (before the fix the resume
+/// re-tripped the same gate and the project stayed `Paused` forever).
+#[test]
+fn pool_overrunning_the_budget_pauses_and_resume_grants_another_window() {
+    let dir = temp_dir("budget-resume");
+    let store = Store::new(&dir);
+    let mut ids = Vec::new();
+    for (i, name) in ["甲", "乙", "丙", "丁"].iter().enumerate() {
+        ids.push(create_bot(&store, bot_draft(name, BotRole::Worker), 1_000 + i as i64).unwrap().id);
+    }
+    let project = create_project(&store, project_draft(vec![ids[0].clone()]), 2_000).unwrap();
+    set_graph(&store, &project.id, pool_graph(&ids, NodeKind::MergeConcat, json!({}), "写一份 README"));
+    // 4 nodes + 3 extra workers = 7 dispatches; cap it at 3 so the fan-out overruns the budget
+    update_project(
+        &store,
+        &project.id,
+        ProjectPatch { max_dispatches: Some(3), ..Default::default() },
+        2_100,
+    )
+    .unwrap();
+
+    let runner = PoolRunner::new(vec![], &reply("同一份"));
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.paused, "the fan-out pushed dispatches past the cap");
+    assert_eq!(exec.state.dispatches, 5, "in(1) + pool(1) + 3 extra workers");
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Done);
+    assert_eq!(exec.state.runs["merge"].state, NodeState::Idle, "merge never got a dispatch");
+    assert!(!exec.state.completed);
+    assert_eq!(load_project(&store, &project.id).unwrap().status, ProjectStatus::Paused);
+    let evs = store.read_events(&project.id).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "project.budget_exhausted"), "{evs:?}");
+
+    // resume -> one more window of 3 -> merge + out run, nobody is re-dispatched to a bot
+    exec.resume(4_000, &runner).unwrap();
+    assert_eq!(exec.state.max_dispatches, 8, "dispatches(5) + window(3)");
+    assert!(!exec.state.paused);
+    assert!(exec.state.completed, "the resumed project finishes");
+    assert_eq!(exec.state.runs["merge"].state, NodeState::Done);
+    assert_eq!(exec.state.runs["out"].state, NodeState::Done);
+    assert_eq!(runner.calls().len(), 4, "the pool itself is not re-run by resume");
+    assert_eq!(load_project(&store, &project.id).unwrap().status, ProjectStatus::Completed);
+    let evs = store.read_events(&project.id).unwrap();
+    let ext = evs.iter().find(|e| e.kind == "project.budget_extended").unwrap();
+    assert_eq!(ext.text.as_deref(), Some("max_dispatches 3 -> 8"));
+
+    // the raised cap survives an executor restart (state.json reload must not shrink it back)
+    let mut exec2 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    assert_eq!(exec2.state.max_dispatches, 8);
+    assert_eq!(exec2.state.budget_window, 3);
+    let _ = &mut exec2;
+}
+
+/// F3: a bot that only answers with an `## ARTIFACT` block has an empty body — the pool keeps the
+/// raw reply as the candidate text so `merge_concat` does not fail with `no usable candidates`.
+#[test]
+fn pool_worker_with_empty_body_falls_back_to_the_raw_reply() {
+    let dir = temp_dir("empty-body");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&[b1.id.clone(), b2.id.clone()], NodeKind::MergeConcat, json!({}), "写一份 README"),
+    );
+
+    let bare = "## ARTIFACT\n- status: DONE\n- files: README.md\n";
+    let runner = PoolRunner::new(vec![(&b1.id, Ok(bare)), (&b2.id, Ok(bare))], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+
+    let out = exec.state.runs["pool"].output.clone().unwrap();
+    assert_eq!(out["ok"], 2);
+    assert_eq!(out["failed"], 0);
+    let cands = out["out"].as_array().unwrap();
+    assert!(
+        cands[0]["text"].as_str().unwrap().contains("## ARTIFACT"),
+        "empty body falls back to the raw reply: {}",
+        cands[0]
+    );
+    assert_eq!(exec.state.runs["merge"].state, NodeState::Done, "the merge has usable candidates");
+    let merged = exec.state.runs["merge"].output.as_ref().unwrap()["out"].as_str().unwrap();
+    assert!(merged.contains("## ARTIFACT"), "{merged}");
+    assert!(exec.state.completed);
+}
+
+/// F4 / F6: `config.botIds` of the wrong type is a loud config error (no silent fallback to the
+/// project members), and unknown/disabled bots are not charged to the dispatch budget.
+#[test]
+fn pool_rejects_bad_bot_ids_and_charges_only_dispatched_workers() {
+    let dir = temp_dir("bad-ids");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone(), b2.id.clone()]), 2_000).unwrap();
+
+    // (a) botIds as a string -> config error, no worker dispatched, node fails
+    let mut bad = pool_graph(&[b1.id.clone()], NodeKind::MergeConcat, json!({}), "写一份 README");
+    bad.nodes.iter_mut().find(|n| n.id == "pool").unwrap().config = json!({ "botIds": b1.id });
+    set_graph(&store, &project.id, bad);
+    let runner = PoolRunner::new(vec![], &reply("不该被调用"));
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Failed);
+    let err = exec.state.runs["pool"].error.clone().unwrap();
+    assert!(err.contains("must be an array of bot ids"), "{err}");
+    assert!(exec.state.failed);
+
+    // (b) one enabled bot + one unknown id: 1 worker dispatched -> 4 dispatches total (no extra)
+    let mut mixed = pool_graph(&[b1.id.clone(), "bot-does-not-exist".to_string()], NodeKind::MergeConcat, json!({}), "写一份 README");
+    mixed.nodes.iter_mut().find(|n| n.id == "pool").unwrap().config =
+        json!({ "botIds": [b1.id, "bot-does-not-exist"] });
+    set_graph(&store, &project.id, mixed.clone());
+    let runner = PoolRunner::new(vec![(&b1.id, Ok(&reply("甲"))), ("bot-does-not-exist", Err("x"))], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(4_000, &runner).unwrap();
+    assert_eq!(runner.calls().len(), 1, "only the enabled, known bot is dispatched");
+    let out = exec.state.runs["pool"].output.clone().unwrap();
+    assert_eq!(out["ok"], 1);
+    assert_eq!(out["failed"], 1);
+    assert_eq!(out["out"][1]["status"], "failed");
+    assert!(out["out"][1]["error"].as_str().unwrap().contains("unknown bot"));
+    assert_eq!(exec.state.dispatches, 4, "in + pool + merge + out, no charge for the unknown bot");
+    assert!(exec.state.completed);
+
+    // (c) disabled bot: same — a failed candidate, no dispatch, no budget charge
+    let mut disabled = mixed.clone();
+    disabled.nodes.iter_mut().find(|n| n.id == "pool").unwrap().config = json!({ "botIds": [b1.id, b2.id] });
+    set_graph(&store, &project.id, disabled);
+    update_bot(
+        &store,
+        &b2.id,
+        BotPatch { enabled: Some(false), ..Default::default() },
+        4_500,
+    )
+    .unwrap();
+    let runner = PoolRunner::new(vec![(&b1.id, Ok(&reply("甲")))], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(5_000, &runner).unwrap();
+    assert_eq!(runner.bot_ids(), vec![b1.id.clone()]);
+    let out = exec.state.runs["pool"].output.clone().unwrap();
+    assert_eq!(out["failed"], 1);
+    assert!(out["out"][1]["error"].as_str().unwrap().contains("is disabled"));
+    assert_eq!(exec.state.dispatches, 4);
+    assert!(exec.state.completed);
+}
+
+/// F11: single-character criteria keywords are dropped — as substrings they match nearly every
+/// reply (`a` is inside `banana`) and drown out the real keyword.
+#[test]
+fn judge_ignores_single_character_keywords() {
+    let dir = temp_dir("judge-1char");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone()];
+    let project = create_project(&store, project_draft(ids.clone()), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeJudge, json!({ "criteria": "a,性能" }), "评审：挑一份方案"),
+    );
+    let runner = PoolRunner::new(
+        vec![(&b1.id, Ok(&reply("banana"))), (&b2.id, Ok(&reply("这套方案性能很好")))],
+        "unused",
+    );
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.completed);
+    let judged = exec.state.runs["merge"].output.clone().unwrap();
+    assert_eq!(judged["keywords"], json!(["性能"]), "single-character keywords are dropped");
+    assert_eq!(judged["out"], "这套方案性能很好", "{judged}");
+    assert_eq!(judged["score"], 1);
+}

@@ -34,6 +34,7 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
+    tests/p6_pool.rs                 # 11 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
@@ -147,7 +148,9 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 - `projects.rs` — `ProjectDraft` / `ProjectPatch`, `create_project` / `load_project` /
   `update_project` / `list_projects`; `single_bot_graph(botId, title)` =
   `in(InputText) -> bot(BotChat) -> out(OutputFile)`; `role_salt` = FNV-1a 64 over
-  `[(botId, roleCard, outputFormat)]` (editing any role card changes every `cache_key`).
+  `[(botId, roleCard, outputFormat, privateMemory)]` (editing a role card / output format /
+  private memory changes every `cache_key`). `DEFAULT_MAX_DISPATCHES = 24` (raised from 12 in
+  P6: a `bot_pool` charges one dispatch per worker, so a 10-bot pool needs 13).
 - `executor.rs` — `Executor` drives `reduce_graph` and executes its commands:
   - `EmitEvent` → `projects/<id>/events.jsonl` (`ev-<projectId>-<seq>`), `Notify` → `notifications`,
     `AwaitHuman` → no-op, `RunNode` → cache lookup → `NodeCached`, else `NodeRunner::run` →
@@ -249,20 +252,46 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - per-worker reply → `finalize_reply(…, Some(bot_id), …)` writes
     `artifacts/<pool>-<bot>-<attempt>.md` (`Store::write_artifact_tagged`) and emits
     `node.pool_worker` (`bot_id` set, text `done (status=…, N chars)` / `failed: …`).
-  - node output: `{ out: [ { botId, name, status, done|failed, contract, text | error } ], candidates: […], ok, failed }`
-    — `out` is the array the merge nodes read.
+  - node output: `{ out: [ { botId, name, status: "done"|"failed", contract, text | error } ], candidates: […], ok, failed }`
+    — `out` is the array the merge nodes read; `contract` is the parsed `## ARTIFACT` status
+    string (`done` / `blocked` / …), `status` is whether the worker call itself succeeded.
   - partial failure keeps the survivors (`status=failed` entries are skipped by the merges); only
     an all-failed pool returns `Err("bot_pool <id>: all N worker(s) failed: …")` → `NodeFailed`
     (reducer retries the whole pool up to `max_attempts`).
+  - a worker whose reply is only an `## ARTIFACT` block (empty body) falls back to the trimmed
+    raw reply as its candidate `text`, so `merge_concat` does not fail with `no usable candidates`.
+  - **a partially failed pool (`failed > 0`) is not cached** (`cacheable(kind, value)`): the
+    output is degraded, so a rerun re-dispatches the pool instead of replaying the partial result
+    from `cache.json` (before this, one transient timeout dropped a bot from that node forever).
+  - `config.botIds` must be an array of bot id strings — `null` / missing = empty (fall back to
+    `project.member_bot_ids`), anything else (string, object, non-string element) is a config
+    error `bot_pool <id>: config.botIds must be …` and fails the node without dispatching.
   - fan-out charges the budget: new `GraphInput::Fanout { node_id, extra, now }` adds
-    `workers - 1` to `state.dispatches` (a 2-bot pool = 2 dispatches).
+    `workers - 1` to `state.dispatches` (a 2-bot pool = 2 dispatches). Only **known + enabled**
+    bots are counted (unknown/disabled ids fail as workers without being charged), and the charge
+    happens *before* the worker loop so a mid-loop event-write error cannot skip the accounting.
+- budget window (`graph.rs`): `GraphState.budget_window` (size of one window, default =
+  `project.max_dispatches`) + `GraphInput::Resume` grants **one more window** when
+  `dispatches >= max_dispatches` (`max_dispatches = dispatches + window`, event
+  `project.budget_extended` text `max_dispatches <from> -> <to>`). Before this, a pool that
+  overran the cap left the project `Paused` forever: `resume` re-tripped the same gate on the
+  next enqueue and the UI has no `maxDispatches` editor. `Executor::load_state` never shrinks
+  `max_dispatches` back to the project default (`max(project, state)`), so the raised cap
+  survives a restart.
+- `node.dispatched` is queued **before** `RunNode` in `enqueue_ready`, so the event log reads
+  `node.dispatched → node.pool_worker → node.completed` (previously the dispatched event landed
+  after the node had already finished).
 - `run_pure` grows five deterministic evaluators (no runner, no LLM):
   - `merge_concat` — joins the usable candidate bodies with `\n\n` → `{ out, count }`
   - `merge_vote` — tallies trimmed bodies, winner = highest count (first-seen wins ties) →
     `{ out: { winner, count, total, tally } }`
-  - `merge_judge` — splits `criteria` on whitespace / `,`/`，`/`;`/`；`/`、`/`|`/`/` into keywords,
+  - `merge_judge` — splits `criteria` on whitespace / `,`/`，`/`;`/`；`/`、`/`|`/`/` into keywords
+    (keywords shorter than 2 chars are dropped — as substrings they matched almost everything),
     scores each body by keyword hits (case-insensitive), winner = highest (first wins ties) →
-    `{ out, score, keywords, scores }`
+    `{ out, score, keywords, scores }`. `criteria` on the port: a non-empty string is used as
+    is, an object contributes its `out`/`text` field, otherwise `config.criteria`.
+  - all three merge nodes report `no usable candidates (<n> received, all failed or empty)` when
+    nothing survives (the count is the number of candidates that arrived).
   - `branch_if` — `config.field` reads a key out of a JSON input (empty field = the whole text);
     `config.equals` empty = truthy check, otherwise equality. Emits **only** the taken port
     (`{ "true": … }` / `{ "false": … }`) so the untaken branch is `Skipped` downstream.
@@ -275,10 +304,13 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   `merge_judge` / `branch_if` / `transform` (10 of 14 kinds); `bot_pool` label is now
   "Bot 池（扇出）" (it is sequential, not parallel).
 - `store.rs` — `write_artifact_tagged(project, task, tag, attempt, text)` →
-  `{task}-{tag}-{attempt}.md` (tag sanitised to `[A-Za-z0-9_-]`).
-- Tests: `tests/p6_pool.rs` (6) + `graph_flow` +2 (`skipped_branch_sink_still_completes_the_project`,
-  `fanout_input_charges_extra_dispatches_to_the_budget`), catalog test now pins the 10 executable
-  kinds and the 4 inert ones.
+  `{task}-{tag}-{attempt}.md`. Both `task_id` and `tag` go through `safe_component`: unicode
+  alphanumerics plus `-`/`_` are kept, everything else (including `/`, `\`, `.`, `:`, spaces)
+  becomes `_`, empty → `_`, so a node id from the graph JSON cannot escape `artifacts/`.
+- Tests: `tests/p6_pool.rs` (11) + `graph_flow` +3 (`skipped_branch_sink_still_completes_the_project`,
+  `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`),
+  catalog test now pins the 10 executable kinds and the 4 inert ones; `p3_flow` pins
+  `node.dispatched` before `node.completed` and `role_salt` tracking `private_memory`.
 
 ### Next (P7+)
 

@@ -248,7 +248,7 @@ const FAKE_TAURI = String.raw`
         memberBotIds: d.memberBotIds || [],
         graph: d.graph || (d.name.indexOf("闸门") >= 0 ? gateGraph(botId) : graphOf(botId)),
         status: "idle", requireHumanApproval: false,
-        maxDispatches: d.maxDispatches || 12, dispatches: 0,
+        maxDispatches: d.maxDispatches || 24, dispatches: 0,
         createdAt: 1, updatedAt: 1, completedAt: null,
       };
       db.projects.push(p);
@@ -385,7 +385,7 @@ const TEST_SRC = String.raw`
     "create_project draft payload",
     projCall && projCall.args.draft.name === "M1 单兵任务" && projCall.args.draft.brief === "写 README" &&
       projCall.args.draft.memberBotIds[0] === "bot-1" && projCall.args.draft.graph === null &&
-      projCall.args.draft.maxDispatches === 12,
+      projCall.args.draft.maxDispatches === 24,
     JSON.stringify(projCall && projCall.args)
   );
   ok("project auto-selected", $("wb-title").textContent === "M1 单兵任务", $("wb-title").textContent);

@@ -14,19 +14,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub const DEFAULT_MAX_DISPATCHES: u32 = 12;
+/// One budget window. Raised from 12 to 24 in P6: a `bot_pool` charges one dispatch per worker,
+/// so a 10-bot pool + 4 nodes needs 13. A `Resume` after exhaustion grants another window anyway.
+pub const DEFAULT_MAX_DISPATCHES: u32 = 24;
 
 pub fn new_project_id(now_ms: i64) -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("proj-{now_ms:x}-{n:x}")
 }
 
-/// Hash of the member role cards. Any change to a role card / output format changes the salt,
-/// which changes every `cache_key` (so cached node outputs are invalidated).
+/// Hash of the member role cards. Any change to a role card / output format / private memory
+/// changes the salt, which changes every `cache_key` (so cached node outputs are invalidated).
 pub fn role_salt(bots: &[Bot]) -> String {
-    let items: Vec<(&str, &str, &str)> = bots
+    let items: Vec<(&str, &str, &str, &str)> = bots
         .iter()
-        .map(|b| (b.id.as_str(), b.role_card.as_str(), b.output_format.as_str()))
+        .map(|b| {
+            (
+                b.id.as_str(),
+                b.role_card.as_str(),
+                b.output_format.as_str(),
+                b.private_memory.as_str(),
+            )
+        })
         .collect();
     let payload = serde_json::to_string(&items).unwrap_or_default();
     format!("{:016x}", fnv1a64(payload.as_bytes()))

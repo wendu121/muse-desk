@@ -291,6 +291,41 @@ fn budget_exhaustion_pauses_project() {
 }
 
 #[test]
+fn resume_after_budget_exhaustion_grants_another_window() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 1, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    // n1 dispatched (1/1) -> n2 hits the cap -> paused
+    let (st2, _) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "x" }),
+            now: 2,
+        },
+    );
+    assert!(st2.paused);
+    assert_eq!(st2.max_dispatches, 1);
+
+    // an explicit resume must actually let the project move: one more window of the same size
+    let (st3, cmds) = reduce_graph(&g, &st2, &GraphInput::Resume { now: 3 });
+    assert!(!st3.paused);
+    assert_eq!(st3.max_dispatches, 2, "dispatches(1) + window(1)");
+    assert_eq!(st3.budget_window, 1, "the window size itself does not grow");
+    assert!(event_kinds(&cmds).contains(&"project.budget_extended".to_string()));
+    assert_eq!(run_node_ids(&cmds), vec!["n2"], "the resumed project dispatches the blocked node");
+
+    // resume while the cap is not reached leaves the budget alone
+    let wide = GraphState::new("p1", &g, 5, "salt");
+    let (w1, _) = reduce_graph(&g, &wide, &GraphInput::Start { now: 1 });
+    let (w2, _) = reduce_graph(&g, &w1, &GraphInput::Pause { now: 2 });
+    let (w3, cmds3) = reduce_graph(&g, &w2, &GraphInput::Resume { now: 3 });
+    assert_eq!(w3.max_dispatches, 5);
+    assert!(!event_kinds(&cmds3).contains(&"project.budget_extended".to_string()));
+}
+
+#[test]
 fn branch_skips_untaken_port() {
     // n1 -> branch.if ; branch.true -> n3(output), branch.false -> n4(output)
     let g = Graph {
@@ -651,6 +686,18 @@ fn store_roundtrip() {
 
     let path = store.write_artifact("p1", "t1", 1, "hello").unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+
+    // F7: node ids / tags come from the graph JSON — a traversal attempt must stay inside
+    // `artifacts/` (before the fix `../..` in a node id wrote outside the project dir)
+    let artifacts = store.project_dir("p1").join("artifacts");
+    let evil = store.write_artifact("p1", "../../evil", 1, "x").unwrap();
+    assert_eq!(evil.parent().unwrap(), artifacts.as_path(), "{evil:?}");
+    assert!(!evil.to_string_lossy().contains(".."), "{evil:?}");
+    let evil_tag = store.write_artifact_tagged("p1", "t1", "../../a/b", 1, "x").unwrap();
+    assert_eq!(evil_tag.parent().unwrap(), artifacts.as_path(), "{evil_tag:?}");
+    assert!(!evil_tag.to_string_lossy().contains(".."), "{evil_tag:?}");
+    let empty = store.write_artifact("p1", "", 1, "x").unwrap();
+    assert_eq!(empty.parent().unwrap(), artifacts.as_path(), "{empty:?}");
 
     store.write_summary("p1", "- 完成 T1").unwrap();
     let summary = std::fs::read_to_string(store.project_dir("p1").join("summary.md")).unwrap();

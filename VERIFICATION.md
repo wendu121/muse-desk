@@ -330,3 +330,68 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 42s     EXIT=0
 - 池子的候选（含正文）整体进 `state.json` 与 `cache.json`，长回复会让这两个文件变大；worker 的 `raw` 只在产物文件里。
 - 扇出计费只在池子跑完后一次性记账（`Fanout`），中途 `max_dispatches` 不会打断正在进行的扇出。
 - 上一轮遗留缺口仍在：画布 UI 冒烟走假后端、节点 id 不可改、无撤销重做、`memberBotIds` 仅画布写回时重算、无 `REVIEW.md`。
+
+# VERIFICATION — P6 修复轮（回应 REVIEW.md 独立审议 F1–F11）
+
+## 交付物
+
+- `rust/crates/musedesk-core/src/graph.rs` — `GraphState.budget_window`（`#[serde(default)]`，窗口大小 = 创建时的 `max_dispatches`）；`GraphInput::Resume` 在 `dispatches >= max_dispatches` 时扩一窗：`max_dispatches = dispatches + window` 并 `EmitEvent project.budget_extended`（text `max_dispatches <from> -> <to>`）；`enqueue_ready` 把 `node.dispatched` 排在 `RunNode` **之前**
+- `rust/crates/musedesk-core/src/domain.rs` / `rust/crates/musedesk-runtime/src/projects.rs` — `default_max_dispatches()` 与 `DEFAULT_MAX_DISPATCHES` 12 → **24**（10-Bot 池需 13 次派发）；`role_salt` 的条目改为 4 元组 `(id, role_card, output_format, private_memory)`
+- `rust/crates/musedesk-core/src/store.rs` — 新增 `safe_component(s)`（保留 unicode 字母数字与 `-`/`_`，其余含 `/ \ . : 空格` 换 `_`，空串 → `_`）；`write_artifact` 的 `task_id`、`write_artifact_tagged` 的 `task_id` + `tag` 都过它
+- `rust/crates/musedesk-runtime/src/executor.rs`
+  - `load_state`：`st.max_dispatches = project.max_dispatches.max(st.max_dispatches)`、`budget_window` 为 0 时补 `project.max_dispatches`（扩过的上限重启后不被缩回）
+  - `cacheable(kind, value)`：`bot_pool` 且 `failed > 0` 不写缓存（F1）
+  - `run_pool`：`config.botIds` 严格解析（缺省/`null` → 空走成员回退；非数组或含非字符串 → `Err("bot_pool <id>: config.botIds must be …")`，F6）；计费按**已知且启用**的 worker 数（`planned`）且在 worker 循环**之前** `Fanout`（F4/F5）；空 body 候选回退到 `raw.trim()`（F3）
+  - merge 三个求值器错误文案带收到候选数：`no usable candidates (<n> received, all failed or empty)`；`merge_judge` 的 `criteria`：非空字符串直接用、对象取 `out`/`text`、否则回退 `config.criteria`；`split_keywords` 丢弃 `< 2` 字符的关键词（F11）
+- `rust/crates/musedesk-runtime/tests/p6_pool.rs` — 6 → **11 tests**（新增 5：F1 部分失败不入缓存、F2 超预算暂停 + resume 扩窗、F3 空 body 回退、F4/F6 坏 botIds + 只计已派发、F11 单字符关键词）
+- `rust/crates/musedesk-core/tests/graph_flow.rs` — +1 test（`resume_after_budget_exhaustion_grants_another_window`）；`store_roundtrip` 追加 F7 断言
+- `rust/crates/musedesk-runtime/tests/p3_flow.rs` — `role_salt_tracks_role_cards` 追加 F10 断言；`executor_runs_single_bot_project_end_to_end` 追加 F8 断言（`node.dispatched` 必须早于 `node.completed`）
+- `rust/scripts/ui_smoke.mjs` — `create_project` 断言 `maxDispatches === 24`，假后端默认 24
+- `rust/apps/desktop/ui/index.html` — `#p-max` `value="24"`，title 注明「Bot 池每个 worker 计 1 次」
+- `rust/README.md` — P6 段同步（输出形状笔误 F9 改为 `status: "done"|"failed", contract`、预算窗口、cacheable、严格 botIds、空 body 回退、safe_component、role_salt 4 元组、关键词 ≥2 字、`node.dispatched` 顺序、测试数 11）
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     23 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\p6_pool.rs        11 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0   （合计 84）
+
+$ node scripts/ui_smoke.mjs
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 40s     EXIT=0
+```
+
+## 对照实验
+
+（每次只回退一处改动，跑对应测试，再从备份还原）
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| G1 部分失败的池子不得入缓存（F1） | `executor.rs` `if cacheable(kind, &value)` → `if true` | `partial_pool_failure_is_not_cached_so_a_rerun_retries_every_worker ... FAILED` / `panicked at p6_pool.rs:575` / `a partially failed pool must be retried on the next run, not replayed from cache  left: []  right: ["bot-3e8-0", "bot-3e9-1"]` | 部分失败不缓存由 `cacheable` 管住（已还原） |
+| G2 resume 后必须扩窗（F2） | `graph.rs` Resume 分支 `if st.dispatches >= st.max_dispatches` → `if false && …` | `resume_after_budget_exhaustion_grants_another_window ... FAILED` / `panicked at graph_flow.rs:313` / `assertion failed: !st3.paused` | 扩窗逻辑由该断言管住（已还原） |
+| G3 空 body 回退 raw（F3） | `executor.rs` `let text = if body.trim().is_empty() { … } else { body };` → `let text = body;` | `pool_worker_with_empty_body_falls_back_to_the_raw_reply ... FAILED` / `panicked at p6_pool.rs:695` / `empty body falls back to the raw reply: {"botId":"bot-3e8-0","contract":"done","name":"甲","status":"done","text":""}` | 回退分支有鉴别力（已还原） |
+| G4a botIds 类型错误必须报错（F6） | `executor.rs` 严格 match 块 → 旧的 `and_then(Value::as_array)…unwrap_or_default()` | `pool_rejects_bad_bot_ids_and_charges_only_dispatched_workers ... FAILED` / `panicked at p6_pool.rs:727` / `[("pool", "bot-3e8-0"), ("pool", "bot-3e9-1")]`（字符串 botIds 静默扇给了两个成员） | 严格解析由该断言管住（已还原） |
+| G4b 只按已派发 worker 计费（F4） | `executor.rs` `let planned = bot_ids.iter().filter(…enabled).count();` → `let planned = bot_ids.len();` | 同上测试 FAILED / `panicked at p6_pool.rs:751` / `in + pool + merge + out, no charge for the unknown bot  left: 5  right: 4` | 计费范围由该断言管住（已还原） |
+| G5 task_id / tag 清洗（F7） | `store.rs` `write_artifact` 的 `safe_component(task_id)` → 原始 `{task_id}` | `store_roundtrip ... FAILED` / `panicked at graph_flow.rs:694` / `left: "…\projects\p1\artifacts\../.."  right: "…\projects\p1\artifacts"`（`../../evil` 写出了 artifacts 目录） | 白名单清洗由该断言管住（已还原） |
+| G6 role_salt 含 private_memory（F10） | `projects.rs` `role_salt` 的 4 元组 → 3 元组 | `role_salt_tracks_role_cards ... FAILED` / `panicked at p3_flow.rs:321` / `changing private memory must change the salt  left: "14cb5997b96641be"  right: "14cb5997b96641be"` | salt 纳入 private memory 受该断言管住（已还原） |
+| G7 单字符关键词丢弃（F11） | `executor.rs` `if k.chars().count() >= 2 && !keys.contains(&k)` → `if !k.is_empty() && …` | `judge_ignores_single_character_keywords ... FAILED` / `panicked at p6_pool.rs:807` / `single-character keywords are dropped  left: Array [String("a"), String("性能")]  right: Array [String("性能")]` | 关键词下限由该断言管住（已还原） |
+| G8 node.dispatched 必须早于 node.completed（F8） | `graph.rs` `enqueue_ready` 里 EmitEvent 块与 RunNode 块交换顺序 | `executor_runs_single_bot_project_end_to_end ... FAILED` / `panicked at p3_flow.rs:415` / `in: node.dispatched must precede node.completed` | 事件顺序由该断言管住（已还原） |
+| G9 重启不得缩回扩过的上限（F2 持久化） | `executor.rs` `st.max_dispatches = project.max_dispatches.max(st.max_dispatches);` → `= project.max_dispatches;` | `pool_overrunning_the_budget_pauses_and_resume_grants_another_window ... FAILED` / `panicked at p6_pool.rs:662` / `left: 3  right: 8` | `load_state` 不缩容受该断言管住（已还原） |
+
+十次回退后均已还原，还原后 Rust 84 tests 全绿、`103 passed, 0 failed`、`cargo build -p musedesk-desktop` EXIT=0。
+
+## 未验证 / 已知缺口（修复轮）
+
+- **F5 没有独立断言**：把 `Fanout` 计费从循环后移到循环前是结构性调整；现有测试里无法注入「循环中途 `record_event_bot` 写失败」的 IO 故障（`Store` 不是 trait，也没有测试钩子），所以 F5 没有可鉴别断言，也没做回退实验。残余风险：事件写失败仍会让池子当次 `Err` 并整池重试（只是不再跳过记账）。
+- **F7 的 tag 撞名未处理**：`safe_component` 把 `a/b` 与 `a_b` 映射到同一文件名（review 建议加短 hash 后缀，未做）；`task_id` 现在也清洗了，逃逸路径已封。
+- merge 错误文案（`no usable candidates (<n> received, …)`）只是文案，没有测试断言。
+- `merge_judge` 的 `criteria` 接对象（取 `out`/`text`）这一分支没有测试（`pool_graph` 只把 criteria 写进 config）。
+- 其余 P6 缺口（顺序扇出、真壳未端到端实跑多 Bot 图、关键词评审、vote 严格相等、branch_if 单层键、transform 不转义、4 种 kind 不可执行、候选整体进 state/cache）仍在，见上一节。
