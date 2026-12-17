@@ -16,10 +16,13 @@
 
 pub mod account;
 pub mod accounts_store;
+pub mod bots;
 pub mod broadcast;
+pub mod executor;
 pub mod extensions;
 pub mod handoff;
 pub mod hibernate;
+pub mod projects;
 pub mod site;
 pub mod theater;
 pub mod view_spec;

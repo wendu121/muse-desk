@@ -83,7 +83,7 @@ fn account_window(app: &AppHandle, account_id: &str) -> Result<WebviewWindow, St
 }
 
 /// Brings the account webview on stage (creating it if hibernated) and focuses it.
-async fn activate_window(
+pub(crate) async fn activate_window(
     app: &AppHandle,
     state: &AppState,
     account: &Account,

@@ -83,3 +83,62 @@ Id 29488  MainWindowTitle=MuseDesk  Responding=True    msedgewebview2 = 12    ru
 - `profileSync`、`quickCapture`、`updater`、WebDAV HTTP 传输（test/push/pull + `mergeSyncBundle`）未移植。
 - `theater_scripts.rs` 的字节一致性靠生成器保证，没有「TS 改了但没重跑生成器」的自动检测。
 - 无 UI 入口（广播/接力按钮未做），无 `REVIEW.md`。
+
+---
+
+# VERIFICATION — P3 (graph executor + Bot / Project CRUD, design §9 M0/M1)
+
+## 交付物
+
+- `rust/crates/musedesk-runtime/src/bots.rs` — Bot CRUD over `<root>/bots.json`（`BotDraft` / `BotPatch`，accountId + name 必填）
+- `rust/crates/musedesk-runtime/src/projects.rs` — Project CRUD、`single_bot_graph(botId, title)`（`in → bot → out`）、`role_salt`（FNV-1a 64 over `[(id, roleCard, outputFormat)]`）
+- `rust/crates/musedesk-runtime/src/executor.rs` — `Executor` + `NodeRunner` trait + `NodeRequest` / `NodeOutput`：把 `reduce_graph` 的 `Command` 落到磁盘（events.jsonl / artifacts / cache.json / state.json），`BotChat` 走 `assemble_prompt` → runner → `parse_output_contract`
+- `rust/crates/musedesk-runtime/src/lib.rs` — 注册 `bots` / `projects` / `executor`
+- `rust/crates/musedesk-runtime/tests/p3_flow.rs` — 13 tests
+- `rust/apps/desktop/src/bot_cmds.rs` — 15 个 Tauri 命令（bots/projects CRUD + `project_start/resume/pause/human_decision` + `project_events` / `project_graph_state`）+ `WebviewRunner`（账号 webview 派发）
+- `rust/apps/desktop/src/main.rs` — 注册 `mod bot_cmds` 与 15 个命令；`theater_cmds::activate_window` 改 `pub(crate)`
+- 顺手修掉一个 P2 遗留 flake：`tests/p2_parity.rs` 的篡改密文用例用 `format!("A{}", &ct[1..])`，随机密文首字符恰为 `A` 时是 no-op → 改成确定性翻转首字符
+
+## 实测输出
+
+```
+$ cargo test --offline --workspace --exclude musedesk-desktop --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     19 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0
+
+$ cargo test --offline -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'   # 连跑 3 次
+run1 exit=0  23 / 13 / 10 passed
+run2 exit=0  23 / 13 / 10 passed
+run3 exit=0  23 / 13 / 10 passed
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Compiling musedesk-runtime v0.1.0 → Compiling musedesk-desktop v0.1.0
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s     EXIT=0
+
+$ ./target/debug/musedesk-desktop.exe   (冒烟 6s)
+pid=4948 title=[MuseDesk] responding=True   msedgewebview2=12
+```
+
+p3_flow 覆盖：Bot CRUD（含校验/落盘 camelCase）、Project CRUD（默认单兵图 + 非法图拒绝）、`role_salt` 随角色卡变化、单兵端到端（prompt 六段齐全 / 契约解析 / 2 个产物文件 / 10 个事件 / `project.completed` / cache.json 3 键）、空状态重跑命中缓存（runner 0 次调用、`node.cache_hit`×3、`node.cached`×3）、改角色卡使缓存失效（runner 1 次）、runner 报错重试后成功（attempt 2、`node.retrying`、dispatches 4）、一直失败（2 次后 Failed + 下游 Skipped + `project.failed`）、预算耗尽（dispatches=2 时暂停，out 仍 Idle）、禁用 bot（不调 runner 直接 Failed）、HumanGate 批准/拒绝、`state.json` 跨 `Executor` 实例续跑（含「已完成项目再 start 是 no-op，completed_at 不被覆盖」）。
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| C1 `state.json` 跨实例续跑 | `Executor::new` 里 `Self::load_state(...).unwrap_or_else(...)` → 直接 `GraphState::new(...)` | `test graph_state_survives_executor_restart ... FAILED` / `panicked at crates\musedesk-runtime\tests\p3_flow.rs:668` / `assertion left == right failed: left: Idle, right: Done` / `test result: FAILED. 0 passed; 1 failed` | 持久化断言受该改动管住（已改回，全绿） |
+| C2 缓存命中不调 runner | `if let Some(cached) = self.cache.get(&cache_key).cloned()` → `if let Some(cached) = Option::<Value>::None` | `test second_run_reuses_cache_and_skips_runner ... FAILED` / `panicked at p3_flow.rs:417` / `assertion left == right failed: cached nodes must not hit the runner  left: 1  right: 0` | 缓存分支有鉴别力（已改回） |
+| C3 runner 失败必须走 `NodeFailed`（触发重试/终态） | `Ok(req) => runner.run(&req)` → `runner.run(&req).or_else(|_| Ok(NodeOutput::reply("")))` | `runner_error_retries_then_succeeds ... FAILED`（`left: 1, right: 2`）+ `runner_always_failing_fails_the_project_and_skips_downstream ... FAILED`（`left: 1, right: 2`）/ `test result: FAILED. 11 passed; 2 failed` | 失败回灌链路受该改动管住（已改回） |
+
+（三次回退后均已恢复 `executor.rs`，恢复后全量 65 tests 全绿。）
+
+## 未验证 / 已知缺口
+
+- `WebviewRunner` 只到「编译 + 壳启动」层面：**没有对真实 muse.ai 页面跑过一次完整派发**（输入 prompt → 等回复 → 契约解析）。与 P2 的 theater 缺口同源。
+- 回复判定是启发式的：以发送前的最后一条 assistant 气泡为 baseline，要求「与 baseline 不同 + 连续 2 次轮询（1.5s 间隔）不变」；如果模型这次回复与上一条**逐字相同**会被判成超时；流式输出中途停顿 1.5s 可能提前截断（截断的回复会走 `parse_output_contract` 落成 `status = unknown`）。
+- 执行器只实现了 `InputText` / `BotChat` / `OutputFile`（`HumanGate` 由 reducer 处理 + `human_decision` 放行）；`BotPool` / `Merge*` / `BranchIf` / `LoopMap` / `Transform` / `Subgraph` 会走 runner 并在 `WebviewRunner` 里报 "only BotChat nodes can be dispatched to a webview"（即失败重试 2 次后 Failed），`bot.pool` 路由未接。
+- 事件顺序：`node.dispatched` 可能排在其下游节点的 `node.completed` 之后（`chain` 是深度优先递归，`enqueue_ready` 先 push `RunNode` 再 push `EmitEvent`）。事件 id 唯一且递增，但文件内的时序不是严格时间序。
+- 改角色卡后旧 `cache.json` 条目不会被清理（key 变了，成死条目；无害但不回收）。
+- P3 命令没有 UI 入口（画布/项目面板属 P4）；无 `REVIEW.md`。

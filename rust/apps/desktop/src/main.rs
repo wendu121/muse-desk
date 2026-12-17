@@ -17,6 +17,7 @@ use tauri::{
     WebviewWindowBuilder,
 };
 
+mod bot_cmds;
 mod theater_cmds;
 
 pub(crate) fn now_ms() -> i64 {
@@ -416,7 +417,21 @@ fn main() {
             theater_cmds::theater_new_side_chat,
             theater_cmds::theater_extract_conversation,
             theater_cmds::broadcast_prompt,
-            theater_cmds::handoff_conversation
+            theater_cmds::handoff_conversation,
+            bot_cmds::list_bots,
+            bot_cmds::create_bot,
+            bot_cmds::update_bot,
+            bot_cmds::delete_bot,
+            bot_cmds::list_projects,
+            bot_cmds::create_project,
+            bot_cmds::update_project,
+            bot_cmds::get_project,
+            bot_cmds::project_events,
+            bot_cmds::project_graph_state,
+            bot_cmds::project_start,
+            bot_cmds::project_resume,
+            bot_cmds::project_pause,
+            bot_cmds::project_human_decision
         ])
         .run(tauri::generate_context!())
         .expect("error while running MuseDesk desktop shell");

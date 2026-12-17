@@ -1,0 +1,338 @@
+//! P3 command layer: Bot / Project CRUD + graph execution driven by the account webviews.
+//!
+//! Persistence root is `<appData>/workspace` (`bots.json`, `projects/<id>/…`), separate from
+//! `accounts.json` so the existing account book stays untouched.
+//!
+//! `project_start` / `project_resume` / `project_human_decision` build a fresh `Executor` from
+//! disk (state.json is reloaded by `Executor::new`), run it inside `spawn_blocking` with the
+//! `WebviewRunner`, then report the resulting project + graph state back to the frontend.
+
+use crate::theater_cmds::{
+    activate_window, eval_value, inject_message, open_new_side_chat, wait_for_composer,
+};
+use crate::{lock_err, now_ms, AppState};
+use musedesk_core::domain::{Bot, Project, ProjectEvent};
+use musedesk_core::graph::GraphState;
+use musedesk_core::store::Store;
+use musedesk_runtime::bots::{
+    create_bot as bots_create, delete_bot as bots_delete, list_bots as bots_list,
+    update_bot as bots_update, BotDraft, BotPatch,
+};
+use musedesk_runtime::executor::{Executor, NodeOutput, NodeRequest, NodeRunner};
+use musedesk_runtime::handoff::{
+    HANDOFF_COMPOSER_TIMEOUT_MS, SIDE_CHAT_COMPOSER_TIMEOUT_MS, SIDE_CHAT_SETTLE_MS,
+};
+use musedesk_runtime::projects::{
+    create_project as proj_create, list_projects as proj_list, load_project as proj_load,
+    update_project as proj_update, ProjectDraft, ProjectPatch,
+};
+use musedesk_runtime::site::is_muse_host;
+use musedesk_runtime::theater::extract_last_reply_script;
+use serde::Serialize;
+use serde_json::Value;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+fn workspace(state: &AppState) -> Store {
+    Store::new(state.app_data_dir.join("workspace"))
+}
+
+// ---------------------------------------------------------------------------
+// Bot CRUD
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_bots(state: State<'_, AppState>) -> Result<Vec<Bot>, String> {
+    bots_list(&workspace(&state))
+}
+
+#[tauri::command]
+pub fn create_bot(state: State<'_, AppState>, draft: BotDraft) -> Result<Bot, String> {
+    bots_create(&workspace(&state), draft, now_ms())
+}
+
+#[tauri::command]
+pub fn update_bot(
+    state: State<'_, AppState>,
+    id: String,
+    patch: BotPatch,
+) -> Result<Bot, String> {
+    bots_update(&workspace(&state), &id, patch, now_ms())
+}
+
+#[tauri::command]
+pub fn delete_bot(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    bots_delete(&workspace(&state), &id)
+}
+
+// ---------------------------------------------------------------------------
+// Project CRUD
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
+    proj_list(&workspace(&state))
+}
+
+#[tauri::command]
+pub fn create_project(state: State<'_, AppState>, draft: ProjectDraft) -> Result<Project, String> {
+    proj_create(&workspace(&state), draft, now_ms())
+}
+
+#[tauri::command]
+pub fn update_project(
+    state: State<'_, AppState>,
+    id: String,
+    patch: ProjectPatch,
+) -> Result<Project, String> {
+    proj_update(&workspace(&state), &id, patch, now_ms())
+}
+
+#[tauri::command]
+pub fn get_project(state: State<'_, AppState>, id: String) -> Result<Project, String> {
+    proj_load(&workspace(&state), &id)
+}
+
+#[tauri::command]
+pub fn project_events(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<ProjectEvent>, String> {
+    workspace(&state)
+        .read_events(&project_id)
+        .map_err(|e| e.to_string())
+}
+
+/// The last persisted graph state, or `None` if the project has never been started.
+#[tauri::command]
+pub fn project_graph_state(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Option<GraphState>, String> {
+    let path = workspace(&state)
+        .project_dir(&project_id)
+        .join("state.json");
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Webview runner: drives one BotChat node through the bound account's webview
+// ---------------------------------------------------------------------------
+
+/// How often the last assistant reply is re-read while waiting for the bot to answer.
+const REPLY_POLL_MS: u64 = 1_500;
+/// Two identical consecutive reads count as "the reply has settled".
+const REPLY_STABLE_POLLS: u32 = 2;
+/// Upper bound for one node dispatch (an LLM answer can take minutes).
+const REPLY_TIMEOUT_MS: u64 = 240_000;
+/// The DOM extractor clips the reply at this many chars before it reaches the contract parser.
+const REPLY_MAX_CHARS: usize = 32_000;
+
+async fn last_reply(win: &tauri::WebviewWindow) -> Option<String> {
+    match eval_value(win, &extract_last_reply_script(REPLY_MAX_CHARS), 4_000).await {
+        Ok(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+async fn run_prompt_in_webview(
+    app: AppHandle,
+    account_id: String,
+    prompt: String,
+) -> Result<NodeOutput, String> {
+    let state = app.state::<AppState>();
+    let account = {
+        let inner = state.inner.lock().map_err(|_| lock_err())?;
+        inner
+            .book
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown account: {account_id}"))?
+    };
+
+    // Bring the account on stage (creates the webview if it was hibernated) and open a fresh chat.
+    let win = activate_window(&app, &state, &account).await?;
+    if !wait_for_composer(&win, HANDOFF_COMPOSER_TIMEOUT_MS).await {
+        return Err(format!(
+            "「{}」输入框加载超时，请确认已登录并处于对话页",
+            account.name
+        ));
+    }
+    if is_muse_host(&account.url) {
+        open_new_side_chat(&win).await;
+        tokio::time::sleep(Duration::from_millis(SIDE_CHAT_SETTLE_MS)).await;
+        wait_for_composer(&win, SIDE_CHAT_COMPOSER_TIMEOUT_MS).await;
+    }
+
+    // Baseline = whatever the last assistant bubble says before we send; a reply that never
+    // changes from it is treated as "no answer yet".
+    let baseline = last_reply(&win).await.unwrap_or_default();
+    if !inject_message(&win, &prompt, true).await {
+        return Err(format!("「{}」写入输入框失败", account.name));
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(REPLY_TIMEOUT_MS);
+    let mut candidate = String::new();
+    let mut stable = 0u32;
+    loop {
+        tokio::time::sleep(Duration::from_millis(REPLY_POLL_MS)).await;
+        let current = last_reply(&win).await.unwrap_or_default();
+        if current.is_empty() || current == baseline {
+            stable = 0;
+        } else if current == candidate {
+            stable += 1;
+            if stable >= REPLY_STABLE_POLLS {
+                return Ok(NodeOutput::reply(current));
+            }
+        } else {
+            candidate = current;
+            stable = 0;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+    if candidate.is_empty() {
+        Err(format!(
+            "等待「{}」回复超时（{}s）",
+            account.name,
+            REPLY_TIMEOUT_MS / 1000
+        ))
+    } else {
+        // Partial reply: let the contract parser mark it (usually status = unknown).
+        Ok(NodeOutput::reply(candidate))
+    }
+}
+
+pub struct WebviewRunner {
+    pub app: AppHandle,
+}
+
+impl NodeRunner for WebviewRunner {
+    fn run(&self, req: &NodeRequest) -> Result<NodeOutput, String> {
+        let prompt = req.prompt.clone().ok_or_else(|| {
+            format!(
+                "node {}: only BotChat nodes can be dispatched to a webview",
+                req.node_id
+            )
+        })?;
+        let account_id = req.account_id.clone().ok_or_else(|| {
+            format!("node {}: BotChat node is not bound to an account", req.node_id)
+        })?;
+        let app = self.app.clone();
+        tauri::async_runtime::block_on(run_prompt_in_webview(app, account_id, prompt))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Execution commands
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notice {
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRunReport {
+    pub project: Project,
+    pub state: GraphState,
+    pub notifications: Vec<Notice>,
+}
+
+fn report_of(exec: &Executor) -> ProjectRunReport {
+    ProjectRunReport {
+        project: exec.project.clone(),
+        state: exec.state.clone(),
+        notifications: exec
+            .notifications
+            .iter()
+            .map(|(level, message)| Notice {
+                level: level.clone(),
+                message: message.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn emit_report(app: &AppHandle, report: &ProjectRunReport) {
+    let _ = app.emit("project-changed", report);
+}
+
+/// Loads the project + bots, builds an `Executor` (which reloads `state.json` / `cache.json`)
+/// and applies `step` on a blocking thread.
+async fn run_project_step<F>(
+    app: AppHandle,
+    project_id: String,
+    step: F,
+) -> Result<ProjectRunReport, String>
+where
+    F: FnOnce(&mut Executor, &WebviewRunner, i64) -> Result<(), String> + Send + 'static,
+{
+    let store = {
+        let state = app.state::<AppState>();
+        Store::new(state.app_data_dir.join("workspace"))
+    };
+    let handle = app.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || -> Result<ProjectRunReport, String> {
+        let project = proj_load(&store, &project_id)?;
+        let bots = bots_list(&store)?;
+        let mut exec = Executor::new(store, project, bots);
+        let runner = WebviewRunner { app: handle };
+        step(&mut exec, &runner, now_ms())?;
+        Ok(report_of(&exec))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    emit_report(&app, &report);
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn project_start(
+    app: AppHandle,
+    project_id: String,
+) -> Result<ProjectRunReport, String> {
+    run_project_step(app, project_id, |exec, runner, now| exec.start(now, runner)).await
+}
+
+#[tauri::command]
+pub async fn project_resume(
+    app: AppHandle,
+    project_id: String,
+) -> Result<ProjectRunReport, String> {
+    run_project_step(app, project_id, |exec, runner, now| exec.resume(now, runner)).await
+}
+
+#[tauri::command]
+pub async fn project_pause(
+    app: AppHandle,
+    project_id: String,
+) -> Result<ProjectRunReport, String> {
+    run_project_step(app, project_id, |exec, runner, now| exec.pause(now, runner)).await
+}
+
+#[tauri::command]
+pub async fn project_human_decision(
+    app: AppHandle,
+    project_id: String,
+    node_id: String,
+    approve: bool,
+    note: Option<String>,
+) -> Result<ProjectRunReport, String> {
+    run_project_step(app, project_id, move |exec, runner, now| {
+        exec.human_decision(&node_id, approve, note, now, runner)
+    })
+    .await
+}

@@ -26,14 +26,19 @@ rust/
     src/extensions.rs                # P2: shared Skills / MCP hub (audit prompt, parser, sync prompts)
     src/webdav.rs                    # P2: WebDAV URL normalize + scrypt/AES-256-GCM envelope
     src/site.rs                      # P2: is_muse_host
+    src/bots.rs                      # P3: Bot CRUD over bots.json (BotDraft / BotPatch)
+    src/projects.rs                  # P3: Project CRUD, single_bot_graph, role_salt
+    src/executor.rs                  # P3: Executor (drives reduce_graph, cache.json, state.json, NodeRunner trait)
     tests/runtime_flow.rs            # 10 tests
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
+    tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   apps/desktop/                      # P1: Tauri 2 shell
     tauri.conf.json                  # frameless main window (1280x820, decorations:false), frontendDist: ui
     capabilities/default.json        # core:default + window start-dragging
     src/main.rs                      # commands: accounts CRUD, activate/hibernate, stage bounds, window controls
     src/theater_cmds.rs              # P2 commands: theater_* / broadcast_prompt / handoff_conversation
+    src/bot_cmds.rs                  # P3 commands: bots/projects CRUD + project_start/resume/pause/human_decision + WebviewRunner
     ui/                              # vanilla JS shell (no build step): sidebar + stage + add-account form
     icons/                           # icon.ico (generated from assets/icon.png) + icon.png
 ```
@@ -129,10 +134,47 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   (`testWebDav` / `pushWebDav` / `pullWebDav` + `mergeSyncBundle`), extension hub UI,
   broadcast/handoff UI buttons, `protectedSet` hibernation guard during a broadcast.
 
-### Next (P3+)
+### P3 — graph executor + Bot / Project CRUD (design §9 M0/M1)
 
-- `musedesk-runtime` graph executor wired to `musedesk-core::graph::reduce_graph` (P3).
+- `bots.rs` — `BotDraft` / `BotPatch`, `list_bots` / `create_bot` / `update_bot` / `delete_bot`
+  over `<root>/bots.json` (`accountId` + `name` required; role defaults to `worker`).
+- `projects.rs` — `ProjectDraft` / `ProjectPatch`, `create_project` / `load_project` /
+  `update_project` / `list_projects`; `single_bot_graph(botId, title)` =
+  `in(InputText) -> bot(BotChat) -> out(OutputFile)`; `role_salt` = FNV-1a 64 over
+  `[(botId, roleCard, outputFormat)]` (editing any role card changes every `cache_key`).
+- `executor.rs` — `Executor` drives `reduce_graph` and executes its commands:
+  - `EmitEvent` → `projects/<id>/events.jsonl` (`ev-<projectId>-<seq>`), `Notify` → `notifications`,
+    `AwaitHuman` → no-op, `RunNode` → cache lookup → `NodeCached`, else `NodeRunner::run` →
+    `NodeCompleted` / `NodeFailed` (the reducer decides retry vs. fail and queues follow-ups,
+    which are chained depth-first).
+  - Pure nodes run in-process: `InputText` (config `text`, falling back to `project.brief`),
+    `OutputFile` (writes `artifacts/<nodeId>-<attempt>.md` + `node.artifact` event).
+  - `BotChat` builds the layered prompt with `assemble_prompt(role_card, output_format,
+    private_memory, brief, rolling_summary, artifacts=[context], task_title=node.title,
+    task_brief=inputs.task)`, hands it to the `NodeRunner`, parses the `## ARTIFACT` contract,
+    writes the raw reply to `artifacts/bot-<attempt>.md` and emits
+    `{ out: body, raw, status, files, diff }`.
+  - Persistence: `cache.json` (cacheKey → output) and `state.json` (GraphState). `Executor::new`
+    reloads `state.json` when the node set + `role_salt` still match, so a project can be paused
+    at a human gate and resumed by the next command / process.
+  - `sync_project` mirrors state → `project.status / dispatches / completed_at`.
+- Shell commands (`apps/desktop/src/bot_cmds.rs`, root `<appData>/workspace`):
+  `list_bots / create_bot / update_bot / delete_bot`, `list_projects / create_project /
+  update_project / get_project`, `project_events`, `project_graph_state`,
+  `project_start / project_resume / project_pause / project_human_decision`
+  (each runs `Executor` in `spawn_blocking` with `WebviewRunner`, then emits `project-changed`).
+- `WebviewRunner` — one `BotChat` dispatch = activate the bot's account webview → wait composer →
+  new side chat → capture the current last reply as baseline → inject the prompt (auto-send) →
+  poll `extract_last_reply_script` every 1.5 s until the text differs from the baseline and is
+  unchanged for 2 polls (`REPLY_TIMEOUT_MS = 240_000`, clips at 32 000 chars).
+
+### Next (P4+)
+
+- Canvas UI (drag-and-drop nodes) + Bot / Project panels wired to the P3 commands; the P3
+  commands exist but have no UI entry yet.
+- `bot.pool` / `human.gate` / triggers (`merge.*`, `branch.if`, `loop.map`) execution: the
+  reducer handles them, the executor currently runs only `InputText` / `BotChat` / `OutputFile`
+  (other kinds go to the runner, which only accepts `BotChat`).
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
-- Canvas UI + `bot.pool` / `human.gate` / triggers (P4).
 - `musedesk-cli`: headless graph runner for CI.

@@ -458,7 +458,14 @@ fn encrypt_decrypt_roundtrip_and_envelope_shape() {
     // tampered ciphertext must fail authentication
     let mut tampered: serde_json::Value = serde_json::from_str(&envelope_json).unwrap();
     let ct = tampered["ciphertext"].as_str().unwrap().to_string();
-    tampered["ciphertext"] = serde_json::Value::String(format!("A{}", &ct[1..]));
+    // flip the first character deterministically (never a no-op, whatever the random ciphertext is)
+    let flipped = if ct.starts_with('A') {
+        format!("B{}", &ct[1..])
+    } else {
+        format!("A{}", &ct[1..])
+    };
+    assert_ne!(flipped, ct);
+    tampered["ciphertext"] = serde_json::Value::String(flipped);
     assert!(decrypt_sync_payload(&tampered.to_string(), "s3cret pass").is_err());
 
     // wrong envelope header is rejected
