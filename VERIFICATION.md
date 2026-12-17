@@ -395,3 +395,48 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 40s     EXIT=0
 - merge 错误文案（`no usable candidates (<n> received, …)`）只是文案，没有测试断言。
 - `merge_judge` 的 `criteria` 接对象（取 `out`/`text`）这一分支没有测试（`pool_graph` 只把 criteria 写进 config）。
 - 其余 P6 缺口（顺序扇出、真壳未端到端实跑多 Bot 图、关键词评审、vote 严格相等、branch_if 单层键、transform 不转义、4 种 kind 不可执行、候选整体进 state/cache）仍在，见上一节。
+
+# VERIFICATION — P6 R1 修复（空回复记 worker 失败）
+
+## 交付物
+
+- `rust/crates/musedesk-runtime/src/executor.rs` `run_pool`：`Ok(value)` 分支先算候选 `text`（body 为空时回退 `raw.trim()`，F3）；若 `text.trim().is_empty()`（空回复 / 纯空白回复）不再记 `done`，而是 `failed += 1`、`errors.push("{bid}: empty reply")`、事件 `node.pool_worker` text `failed: empty reply`、候选 `{ botId, name, status: "failed", error: "empty reply", text: "" }`。`ok` 不再计入 merge 用不上的候选；全为空回复时走 `ok == 0` → `Err("bot_pool <id>: all N worker(s) failed: … empty reply")` → 重试后 `Failed`
+- `rust/crates/musedesk-runtime/tests/p6_pool.rs`：新增 `pool_worker_with_an_empty_reply_is_a_failed_candidate`（11 → **12 tests**）
+- `rust/README.md`：P6 段补「raw 也空 → 记 failed `empty reply`」；测试数 11 → 12
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     23 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\p6_pool.rs        12 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0   （合计 85）
+
+$ node scripts/ui_smoke.mjs
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 11s     EXIT=0
+```
+
+`pool_worker_with_an_empty_reply_is_a_failed_candidate` 覆盖：(a) b1 回 `""`、b2 回 `乙的方案
+
+## ARTIFACT…` → pool `ok=1 failed=1`、`out[0] = {status:"failed", error:"empty reply", text:""}`、事件含 `node.pool_worker` text `failed: empty reply`、`merge.out == "乙的方案"`、项目 `Completed`；(b) b1 回 `""`、b2 回 `"  \n "` → pool `Failed`、error 含 `all 2 worker(s) failed` 与 `empty reply`、runner 被调 4 次（2 bot × 2 次尝试）、项目 `Failed`。
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| H1 空回复必须记 failed 而不是 `done` + `text:""`（R1） | `executor.rs` `if text.trim().is_empty() {` → `if false && text.trim().is_empty() {` | `pool_worker_with_an_empty_reply_is_a_failed_candidate ... FAILED` / `panicked at p6_pool.rs:837` / `assertion left == right failed  left: Number(2)  right: 1`（`ok` 变回 2） | 空回复判失败由该断言管住（已还原） |
+
+还原后 Rust 85 tests 全绿、`103 passed, 0 failed`、`cargo build -p musedesk-desktop` EXIT=0。
+
+## 未验证 / 已知缺口（R1 修复后）
+
+- 空回复现在算 worker 失败：一个 Bot 返回空串会以 `status: "failed"` 进候选（不再有 `done + text:""`），下游 merge 跳过它；但**部分失败不入缓存**（F1 的 `cacheable`）意味着这类池子下次重跑会重派所有 worker —— 这是预期行为。
+- `merge_judge` 的 `criteria` 对象缺 `out`/`text` 时仍得空关键词（R2 未动）；tag 撞名（R7）未动；F5 无独立断言（见上一节）。
+- 其余 P6 缺口（顺序扇出、真壳未端到端实跑多 Bot 图、关键词评审、vote 严格相等、branch_if 单层键、transform 不转义、4 种 kind 不可执行、候选整体进 state/cache）仍在，见 P6 修复轮一节。

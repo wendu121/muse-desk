@@ -642,7 +642,6 @@ impl Executor {
             };
             match outcome {
                 Ok(value) => {
-                    ok += 1;
                     let body = value
                         .get("out")
                         .and_then(Value::as_str)
@@ -665,19 +664,42 @@ impl Executor {
                     } else {
                         body
                     };
-                    self.record_event_bot(
-                        "node.pool_worker",
-                        Some(node_id.to_string()),
-                        Some(bid.clone()),
-                        Some(format!("done (status={status}, {} chars)", text.chars().count())),
-                    )?;
-                    candidates.push(json!({
-                        "botId": bid,
-                        "name": bot_name,
-                        "status": "done",
-                        "contract": status,
-                        "text": text,
-                    }));
+                    if text.trim().is_empty() {
+                        // R1: neither a body nor a raw reply — an empty reply is a failed worker,
+                        // not a `done` candidate with `text: ""` (that made `ok == N` while the
+                        // merge then reported `no usable candidates`).
+                        let err = "empty reply".to_string();
+                        failed += 1;
+                        errors.push(format!("{bid}: {err}"));
+                        self.record_event_bot(
+                            "node.pool_worker",
+                            Some(node_id.to_string()),
+                            Some(bid.clone()),
+                            Some(format!("failed: {err}")),
+                        )?;
+                        candidates.push(json!({
+                            "botId": bid,
+                            "name": bot_name,
+                            "status": "failed",
+                            "error": err,
+                            "text": "",
+                        }));
+                    } else {
+                        ok += 1;
+                        self.record_event_bot(
+                            "node.pool_worker",
+                            Some(node_id.to_string()),
+                            Some(bid.clone()),
+                            Some(format!("done (status={status}, {} chars)", text.chars().count())),
+                        )?;
+                        candidates.push(json!({
+                            "botId": bid,
+                            "name": bot_name,
+                            "status": "done",
+                            "contract": status,
+                            "text": text,
+                        }));
+                    }
                 }
                 Err(err) => {
                     failed += 1;

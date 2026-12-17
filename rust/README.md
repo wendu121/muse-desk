@@ -34,7 +34,7 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
-    tests/p6_pool.rs                 # 11 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
+    tests/p6_pool.rs                 # 12 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
@@ -260,6 +260,9 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
     (reducer retries the whole pool up to `max_attempts`).
   - a worker whose reply is only an `## ARTIFACT` block (empty body) falls back to the trimmed
     raw reply as its candidate `text`, so `merge_concat` does not fail with `no usable candidates`.
+    If the raw reply is empty too (empty / whitespace-only reply) the worker is counted as
+    **failed** (`error: "empty reply"`, `status: "failed"`), so `ok` never counts a candidate the
+    merges cannot use.
   - **a partially failed pool (`failed > 0`) is not cached** (`cacheable(kind, value)`): the
     output is degraded, so a rerun re-dispatches the pool instead of replaying the partial result
     from `cache.json` (before this, one transient timeout dropped a bot from that node forever).
@@ -307,7 +310,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   `{task}-{tag}-{attempt}.md`. Both `task_id` and `tag` go through `safe_component`: unicode
   alphanumerics plus `-`/`_` are kept, everything else (including `/`, `\`, `.`, `:`, spaces)
   becomes `_`, empty → `_`, so a node id from the graph JSON cannot escape `artifacts/`.
-- Tests: `tests/p6_pool.rs` (11) + `graph_flow` +3 (`skipped_branch_sink_still_completes_the_project`,
+- Tests: `tests/p6_pool.rs` (12) + `graph_flow` +3 (`skipped_branch_sink_still_completes_the_project`,
   `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`),
   catalog test now pins the 10 executable kinds and the 4 inert ones; `p3_flow` pins
   `node.dispatched` before `node.completed` and `role_salt` tracking `private_memory`.

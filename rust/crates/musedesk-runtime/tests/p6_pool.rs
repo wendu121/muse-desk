@@ -808,3 +808,66 @@ fn judge_ignores_single_character_keywords() {
     assert_eq!(judged["out"], "这套方案性能很好", "{judged}");
     assert_eq!(judged["score"], 1);
 }
+
+/// R1: a reply with neither a body nor a raw text (an empty reply) is a failed worker, not a
+/// `done` candidate with `text: ""` — so `ok` matches what the merges can actually use.
+#[test]
+fn pool_worker_with_an_empty_reply_is_a_failed_candidate() {
+    let dir = temp_dir("empty-reply");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone()];
+    let project = create_project(&store, project_draft(ids.clone()), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeConcat, json!({}), "写一份 README"),
+    );
+
+    // (a) one bot returns "" -> failed candidate; the other one still completes the merge
+    let runner = PoolRunner::new(vec![(&b1.id, Ok("")), (&b2.id, Ok(&reply("乙的方案")))], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    let out = exec.state.runs["pool"].output.clone().unwrap();
+    assert_eq!(out["ok"], 1);
+    assert_eq!(out["failed"], 1);
+    assert_eq!(out["out"][0]["status"], "failed");
+    assert_eq!(out["out"][0]["error"], "empty reply");
+    assert_eq!(out["out"][0]["text"], "");
+    assert_eq!(
+        exec.state.runs["merge"].output.as_ref().unwrap()["out"],
+        "乙的方案"
+    );
+    let evs = store.read_events(&project.id).unwrap();
+    assert!(
+        evs.iter()
+            .any(|e| e.kind == "node.pool_worker" && e.text.as_deref() == Some("failed: empty reply")),
+        "{evs:?}"
+    );
+    assert!(exec.state.completed);
+
+    // (b) every bot returns whitespace -> the pool fails after retry (no empty candidate leaks out)
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeConcat, json!({}), "再来一份"),
+    );
+    let runner = PoolRunner::new(vec![(&b1.id, Ok("")), (&b2.id, Ok("  \n "))], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(4_000, &runner).unwrap();
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Failed);
+    let err = exec.state.runs["pool"].error.clone().unwrap();
+    assert!(err.contains("all 2 worker(s) failed"), "{err}");
+    assert!(err.contains("empty reply"), "{err}");
+    assert_eq!(runner.calls().len(), 4, "2 bots x 2 attempts");
+    assert!(exec.state.failed);
+}

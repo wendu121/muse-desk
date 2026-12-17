@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev2: post-fix) -->
+<!-- reviewed-by: independent-subagent (rev3: r1-fix) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -130,4 +130,60 @@ G 抽查（备份 → 单点回退 → 跑对应测试 → `cp` 还原 → `sha2
 - **R6（F5 残余，已记录）**：循环中途事件写失败仍会整池 `Err` 并重试（只是不再漏记账），且无独立断言；VERIFICATION 已如实说明。
 - **R7（F7 残余，已记录）**：`safe_component` 会把 `a/b` 与 `a_b` 映射到同一文件名，tag 撞名未加短 hash；VERIFICATION 已如实说明。
 - **测试侧**：F5 无鉴别断言、merge 错误文案无断言、`merge_judge` 的 criteria 对象分支无测试，VERIFICATION 已列出；可在 P7 顺手补。
+
+## § rev3 — R1 修复增量复审（PASS）
+
+**结论：PASS。** R1 已修，实现与 README / VERIFICATION 描述一致；未发现新的阻断/中等问题。工作区 4 个未提交改动（`executor.rs` / `p6_pool.rs` / `rust/README.md` / `VERIFICATION.md`）保持原样，本次只改了 `REVIEW.md`（首行标记 + 本段）。H1 回退实验用 `/tmp` 备份还原，`sha256sum` 核对一致。
+
+### R1 核对（代码 + 测试）
+
+| 检查点 | 结论 | 证据 |
+|---|---|---|
+| 空回复判定 `text.trim().is_empty()` 覆盖范围 | **通过** | `executor.rs:657-666` 先按 F3 算 `text`（`body.trim()` 为空 → `raw.trim()`，否则 `body`），`:667` 判 `text.trim().is_empty()`。逐例核对：`NodeOutput::reply("")` → `contract.rs:28-44` 得 `body=""`、`raw=""` → `text=""` → **failed**；纯空白 `"  \n "` → `body` 经 `trim` 为 `""`、`raw.trim()` 为 `""` → **failed**；只有 `## ARTIFACT` 段（F3）→ `body=""`、`raw` 非空 → `text` 含 `## ARTIFACT` → **done**；body 非空但 `raw` 为空（如预解析 contract 的 `body="hi", raw=""`）→ `body.trim()` 非空 → `text=body` → **done**。 |
+| `ok`/`failed`/`errors`、事件文案、候选形状 | **通过** | `executor.rs:667-686`：`failed += 1`、`errors.push("{bid}: empty reply")`、`node.pool_worker` text `failed: empty reply`、候选 `{botId, name, status:"failed", error:"empty reply", text:""}`（与 `Err` 分支 `:704-720` 同形，不含 `contract`）；`else` 分支 `:687-702` 才 `ok += 1` + `done (status=…, N chars)` + `{botId, name, status:"done", contract, text}`。与 `rust/README.md:255-266` 输出形状和「空/纯空白 → failed `empty reply`」描述逐字一致；与 `VERIFICATION.md` R1 段一致。 |
+| 全空回复路径 | **通过** | `ok == 0` → `executor.rs:724-729` `Err("bot_pool <id>: all N worker(s) failed: …: empty reply")` → reducer 重试；测试 `p6_pool.rs:851-873` 断言 `pool=Failed`、error 含 `all 2 worker(s) failed` 与 `empty reply`、`runner.calls().len()==4`（2 bot × 2 attempt）、`state.failed`。 |
+| 部分空回复路径 | **通过** | 测试 `p6_pool.rs:833-849`：b1 回 `""`、b2 回正常回复 → `ok=1 failed=1`、`out[0]={status:"failed", error:"empty reply", text:""}`、存在 `node.pool_worker` text `failed: empty reply` 事件、`merge.out == "乙的方案"`（`candidate_texts` `:999-1002` 跳过 `status=failed`）、项目 `Completed`。 |
+| 空回复池不入缓存 | **通过** | `cacheable`（`executor.rs:956-961`）在 `kind == BotPool` 时要求 `failed == 0`；空回复池 `failed >= 1` → 不写 `cache`，重跑会重派。 |
+| F3 原测试仍绿 | **通过** | `p6_pool::pool_worker_with_empty_body_falls_back_to_the_raw_reply`（`p6_pool.rs:669-704`）在 12 tests 全绿中通过；只有 `## ARTIFACT` 段仍判 `done`。 |
+
+### 实际跑过的命令与结果
+
+```
+cd "E:/第二电脑/Muse desk/muse-desk/rust"
+cargo test --offline -p musedesk-core -p musedesk-runtime \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'
+→ EXIT=0
+  graph_flow 23 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 12 / runtime_flow 10
+  合计 85 passed, 0 failed（与 VERIFICATION 一致，p6_pool 11 → 12）
+
+node scripts/ui_smoke.mjs
+→ EXIT=0  "103 passed, 0 failed, 103 total"（一致）
+```
+
+H1 回退实验（`cp executor.rs /tmp/executor.rs.rev3.bak` → 改 `:667` `if text.trim().is_empty() {` → `if false && text.trim().is_empty() {` → 跑单测 → `cp` 还原 → `sha256sum` 核对 → 全量重跑）：
+
+```
+cargo test --offline -p musedesk-runtime --test p6_pool \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"' \
+  pool_worker_with_an_empty_reply
+→ EXIT=101  FAILED
+  test pool_worker_with_an_empty_reply_is_a_failed_candidate ... FAILED
+  panicked at crates\musedesk-runtime\tests\p6_pool.rs:837:5:
+    left: Number(2)
+   right: 1
+```
+
+与 VERIFICATION 的 H1 表逐字一致（`left: Number(2) right: 1`，`ok` 变回 2）。还原后 `executor.rs` sha256 = `437787fe7b81d2c3f461db77bd12e98238c989a05eeaaeae11694d114d1b0c67`，与实验前备份一致（`diff -q` 无差异），`:667` 已恢复 `if text.trim().is_empty() {`；全量重跑 `cargo test` → EXIT=0，仍 85 绿（23/23/13/4/12/10）。`git status --short` 仅原有 4 个未提交改动 + `REVIEW.md`。
+
+### 残余风险 / 建议（均非阻断）
+
+- **R1 已关闭**：原 R1（空回复记 `ok=N` + `text:""`）已修复并有测试 + H1 回退断言管住。
+- **R2（F11 文档小瑕疵）**：仍在，未动（`merge_judge` 的 `criteria` 对象缺 `out`/`text` 时得空关键词、不回退 `config.criteria`；README 表述仍略宽）。
+- **R3（F4 残余）**：仍在，未动（全 unknown/disabled 的池子仍按 `Err` 走 reducer 重试）。
+- **R4（F10 升级副作用）**：仍在，未动（`role_salt` 4 元组导致旧 `state.json`/`cache.json` 一次性失效）。
+- **R5（F2 边缘）**：仍在，未动（`load_state` 的 `max(project, state)` 不缩小上限）。
+- **R6（F5 残余）**：仍在，未动（循环内事件写失败仍整池 `Err` 重试，无独立断言）。
+- **R7（F7 残余）**：仍在，未动（`safe_component` 撞名未加短 hash）。
+- **R8（新观察，极低）**：空回复池现在进入全失败重试路径，每次重试都会再次 `Fanout` 记账 `planned-1` 并重派全部 worker（2 bot × 2 attempt 时多计 1 dispatch）；这是既有全失败池的重试语义（见 R3），非 R1 引入的新缺陷，但意味着一个持续返回空串的 Bot 会按 `max_attempts` 消耗派发预算。若后续想收紧，可在重试前对"配置/空回复类确定性失败"不做整池重试，或按剩余预算裁剪 worker。
+- **测试侧**：新测试 (b) 未断言空回复候选不入 `cache.json`（依赖 F1 的 `cacheable` 既有测试覆盖），也未断言 `node.pool_worker` 事件在 (b) 中的条数；非阻断，可在 P7 顺手补。
 
