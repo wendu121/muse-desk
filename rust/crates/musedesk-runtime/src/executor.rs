@@ -92,6 +92,37 @@ pub trait NodeRunner {
     fn run(&self, req: &NodeRequest) -> Result<NodeOutput, String>;
 }
 
+/// A node failure plus whether the reducer should spend a retry dispatch on it (R3).
+struct NodeFail {
+    msg: String,
+    retryable: bool,
+}
+
+impl NodeFail {
+    /// Transient failure (runner error, empty reply, I/O): retried up to `max_attempts`.
+    fn retryable(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            retryable: true,
+        }
+    }
+
+    /// Deterministic failure (node config): a retry cannot change the outcome, so the node
+    /// fails on the first attempt instead of burning a dispatch on it.
+    fn config(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            retryable: false,
+        }
+    }
+}
+
+impl From<String> for NodeFail {
+    fn from(msg: String) -> Self {
+        Self::retryable(msg)
+    }
+}
+
 pub struct Executor {
     store: Store,
     pub project: Project,
@@ -152,11 +183,15 @@ impl Executor {
         {
             return None;
         }
-        // a `Resume` after exhaustion may have raised the cap (and the window); never shrink it
-        // back to the project default, otherwise the deadlock would return on the next command
-        st.max_dispatches = project.max_dispatches.max(st.max_dispatches);
-        if st.budget_window == 0 {
+        // R5: an edited project budget (`project.max_dispatches != budget_window`) starts a new
+        // window — adopt it, never dropping the cap below what was already dispatched. When the
+        // project budget is unchanged, keep a cap that a `Resume` after exhaustion has extended
+        // (shrinking it back would bring the deadlock back on the next command).
+        if st.budget_window != project.max_dispatches {
             st.budget_window = project.max_dispatches;
+            st.max_dispatches = st.dispatches.max(project.max_dispatches);
+        } else {
+            st.max_dispatches = project.max_dispatches.max(st.max_dispatches);
         }
         Some(st)
     }
@@ -262,20 +297,26 @@ impl Executor {
         }
 
         // 2. execute: pure kinds compute locally, BotPool fans out, everything else is a runner call
-        let outcome: Result<Value, String> = match kind {
+        let outcome: Result<Value, NodeFail> = match kind {
             NodeKind::InputText
             | NodeKind::OutputFile
             | NodeKind::MergeConcat
             | NodeKind::MergeVote
             | NodeKind::MergeJudge
             | NodeKind::BranchIf
-            | NodeKind::Transform => self.run_pure(node_id, kind, inputs, attempt),
+            | NodeKind::Transform => self
+                .run_pure(node_id, kind, inputs, attempt)
+                .map_err(NodeFail::retryable),
             NodeKind::BotPool => self.run_pool(node_id, inputs, attempt, runner),
             _ => match self.build_request(node_id, kind, inputs, attempt) {
                 Ok(req) => runner
                     .run(&req)
-                    .and_then(|out| self.finalize_output(node_id, kind, attempt, out)),
-                Err(e) => Err(e),
+                    .map_err(NodeFail::retryable)
+                    .and_then(|out| {
+                        self.finalize_output(node_id, kind, attempt, out)
+                            .map_err(NodeFail::retryable)
+                    }),
+                Err(e) => Err(NodeFail::retryable(e)),
             },
         };
 
@@ -301,7 +342,8 @@ impl Executor {
                 &self.state,
                 &GraphInput::NodeFailed {
                     node_id: node_id.to_string(),
-                    error: err,
+                    error: err.msg,
+                    retryable: err.retryable,
                     now: self.now,
                 },
             ),
@@ -449,11 +491,13 @@ impl Executor {
                 // silently scoring every candidate 0.
                 let from_port: Option<String> = match inputs.get("criteria") {
                     Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-                    Some(Value::Object(o)) => o
-                        .get("out")
-                        .or_else(|| o.get("text"))
-                        .map(value_to_text)
-                        .filter(|s| !s.trim().is_empty()),
+                    Some(Value::Object(o)) => {
+                        // R9: `out: null` / `out: ""` falls through to `text`
+                        let pick = |k: &str| {
+                            o.get(k).map(value_to_text).filter(|s| !s.trim().is_empty())
+                        };
+                        pick("out").or_else(|| pick("text"))
+                    }
                     _ => None,
                 };
                 let criteria = from_port.unwrap_or_else(|| {
@@ -560,7 +604,7 @@ impl Executor {
         inputs: &BTreeMap<String, Value>,
         attempt: u32,
         runner: &R,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, NodeFail> {
         let node = self
             .project
             .graph
@@ -579,18 +623,18 @@ impl Executor {
                     match v.as_str() {
                         Some(s) => ids.push(s.to_string()),
                         None => {
-                            return Err(format!(
+                            return Err(NodeFail::config(format!(
                                 "bot_pool {node_id}: config.botIds must contain only bot id strings, got {v}"
-                            ))
+                            )))
                         }
                     }
                 }
                 ids
             }
             Some(other) => {
-                return Err(format!(
+                return Err(NodeFail::config(format!(
                     "bot_pool {node_id}: config.botIds must be an array of bot ids, got {other}"
-                ))
+                )))
             }
         };
         if bot_ids.is_empty() {
@@ -598,9 +642,9 @@ impl Executor {
             bot_ids = self.project.member_bot_ids.clone();
         }
         if bot_ids.is_empty() {
-            return Err(format!(
+            return Err(NodeFail::config(format!(
                 "bot_pool {node_id}: no bots configured (config.botIds is empty and the project has no members)"
-            ));
+            )));
         }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         bot_ids.retain(|b| seen.insert(b.clone()));
@@ -611,6 +655,14 @@ impl Executor {
             .iter()
             .filter(|bid| self.bots.iter().any(|b| b.id == **bid && b.enabled))
             .count();
+        if planned == 0 {
+            // R3: every configured id is unknown or disabled — a config error, not a transient
+            // failure. Retrying would re-run the same roster and burn another dispatch.
+            return Err(NodeFail::config(format!(
+                "bot_pool {node_id}: no runnable worker ({} configured bot(s), all unknown or disabled)",
+                bot_ids.len()
+            )));
+        }
         let extra = planned.saturating_sub(1) as u32;
         if extra > 0 {
             let (st, _) = reduce_graph(
@@ -727,10 +779,10 @@ impl Executor {
         }
 
         if ok == 0 {
-            return Err(format!(
+            return Err(NodeFail::retryable(format!(
                 "bot_pool {node_id}: all {failed} worker(s) failed: {}",
                 errors.join("; ")
-            ));
+            )));
         }
         Ok(json!({
             "out": candidates.clone(),

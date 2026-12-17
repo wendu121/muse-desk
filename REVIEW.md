@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev5: r7-fix) -->
+<!-- reviewed-by: independent-subagent (rev6: residuals-fix) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -307,3 +307,67 @@ cargo test --offline -p musedesk-core --test graph_flow \
 - **R9（极低）**：仍在，未动（`criteria` 对象 `out` 为 `null`/空串、`text` 非空时不回落 `text`，直接回退 `config.criteria`）。
 - **R10（新观察，极低）**：空串分支仍直接返回 `"_"`（`store.rs:171-172`），与干净 id 字面量 `"_"` 撞名（`safe_component("") == safe_component("_") == "_"`）——这是 R7 之前的既有行为，非本次引入；同样 `a/b` 的 `a_b-<8hex>` 理论上可能与某个字面就叫 `a_b-<同 hash>` 的干净 id 撞名（2^-32 级，VERIFICATION 已如实列为缺口）。如需彻底消歧，可让空串也带 hash（如 `_-<8hex>`）或对所有含 `-<8hex>` 结尾的干净 id 也追加标记；实用上可忽略，不阻断。
 - **测试侧（非阻断）**：新断言未直接断言 `slash` 的 hash 具体值（只断言前缀/后缀/不等），若 fnv1a64 实现意外变化不会报警，但确定性断言（`:714-715`）与 H3 已足够；未覆盖 `task_id` 侧（只测了 `tag`）的撞名分支，实现上同一函数，风险极低。
+
+## § rev6 — 残余项收口增量复审（PASS）
+
+**结论：PASS。** rev5 留下的 7 条残余（R3/R4/R5/R6/R8/R9/R10）本轮逐条成立：R3/R5/R9/R10 代码 + 新断言关闭，R8 以断言钉住现状，R4/R6 如实记为文档/已知缺口；未发现新的阻断或中等问题。本轮我只改了 `REVIEW.md`（首行标记 + 本段）；三处对照实验（H5/H6/H7）均用 `/tmp` 备份还原，`sha256sum` 与 `diff -q` 核对字节一致，`git diff --stat` 与复审开始时完全一致（7 files, +375/−34）。
+
+### 逐条核对
+
+| 项 | 结论 | 证据 |
+|---|---|---|
+| **R3 确定性失败不重试** | **已关闭** | `graph.rs:302-307` 新增 `#[serde(default = "default_retryable")] retryable: bool`，`default_retryable() -> true`（`:353-357`）；reducer 闸 `graph.rs:680` `if *retryable && r.attempt < r.max_attempts {` → 否则落 `else`（`:701-711`）置 `Failed` / `node.failed`，随后 `enqueue_ready` + `check_terminal` 照常跳过下游并置 `project.failed`。executor 侧：`NodeFail { msg, retryable }`（`executor.rs:96-125`，`From<String>` 默认 retryable → 覆盖 `run_pool` 里 `record_event_bot(...)?`、`unknown node` 的 `?`）；`run_node` `outcome: Result<Value, NodeFail>`（`:300`），纯节点 / runner / `finalize_output` 全走 `NodeFail::retryable`（`:307-317`），`NodeFailed { error: err.msg, retryable: err.retryable, .. }`（`:343-348`，部分移动后读 `bool` 合法）。`run_pool` 的 `NodeFail::config`：`botIds` 含非字符串（`:626`）、非数组（`:633`）、`no bots configured`（`:643`）、`planned == 0` 新短路（`:658-665`，在 `Fanout` 计费之前，无 charge）→ 非重试；`ok == 0` 仍 `NodeFail::retryable`（`:782`）。`planned == 0` 短路不破坏既有语义：`planned` 只数「已知 + enabled」，既有 `pool_rejects_bad_bot_ids_...`(a) 的 `must be an array` 断言、`pool_all_failed_...`（2 bots × 2 attempts = 4 calls，仍 retryable）、(b)(c)（1 enabled + 1 unknown/disabled → `planned == 1`，仍走候选）全绿。 |
+| **R3 JSON 形状** | **通过（实测）** | 在 `/tmp/serdechk` 建临时 crate 直接依赖 `musedesk-core` 实测：`{"kind":"node_failed","node_id":"n1","error":"boom","now":7}`（缺 `retryable`）→ `NodeFailed { retryable: true }`；显式 `false` 保留 `false`；重新序列化为 `{"kind":"node_failed",…,"retryable":true,"now":7}`。旧 payload 语义不变，形状变化已在 `VERIFICATION.md` 缺口里如实列出。 |
+| **R5 改项目预算重置窗口** | **已关闭** | `executor.rs:186-194`：`st.budget_window != project.max_dispatches` → 新窗口 `budget_window = project.max_dispatches`、`max_dispatches = max(dispatches, project.max_dispatches)`；相等时保留 `Resume` 扩过的上限（`max(project, state)`）。既有 `pool_overrunning_the_budget_pauses_and_resume_grants_another_window` 仍绿：resume 后 `budget_window == 3 == project.max_dispatches` → 走 `else`，`max_dispatches` 仍 8（`p6_pool.rs:662-663` 断言通过）。新测试 `editing_the_project_budget_resets_the_window_on_reload` 24→8→3 三态都断言（`:1008-1041`）。 |
+| **R5 旧 `budget_window == 0` state** | **通过（不退化）** | `budget_window` 的 `#[serde(default)]` 是给 `02ad669` 之前写的 `state.json` 用的；而同一提交把 `role_salt` 改成 4 元组，这类旧 state 在 `load_state` 开头的 `st.role_salt != salt` 就被判 `None`（回落到新建 state，`budget_window = max_dispatches`），因此新分支的 `0 != project.max_dispatches` 只会走「已失效、不会被采用」的路径；正常 P6 state 的 `budget_window` 恒 ≥1（`GraphState::new` 取 `max_dispatches`，`graph.rs:263`）。 |
+| **R8 全失败重试重复计 Fanout** | **保持现状 + 已钉住** | `p6_pool.rs:873-878` 断言 `dispatches == 5`（in 1 + attempt1 2 + attempt2 2），`README.md:268-271` 写明每次重试重新计 `Fanout`，`VERIFICATION.md` 列为「只钉现状、未改语义」——如实。 |
+| **R9 `out` 空回落 `text`** | **已关闭** | `executor.rs:494-501`：`pick(k) = o.get(k).map(value_to_text).filter(!trim().is_empty())`，`pick("out").or_else(|| pick("text"))`。逐例：`{"out":"安全"}` → `安全`；`{"out":null,"text":"安全"}` → `pick("out")` 得 `""` 被过滤 → 回落 `"安全"`；`{"verdict":"x"}` → 两者皆 `None` → 回退 `config.criteria`；`{"out":42}` 仍 `value_to_text` → `"42"`（与 rev4 一致，非回归）。新 (c) 段 `p6_pool.rs:960-983` 断言 `keywords == ["安全"]`、`out == "这套方案谈安全"`、`score == 1`；任务文本「第三份方案」与前两段不同 → 不命中缓存。 |
+| **R10 空串撞 `_`** | **已关闭** | `store.rs:171-174`：空串分支 `format!("_{:08x}", fnv1a64(s.as_bytes()) as u32)` → `_cbf29ce4`；`"_"` 走 `out == s` 原样 → `_-1.md`，两者不再同名。新断言 `graph_flow.rs:749-752` 管住。`..`/路径逃逸性质不变（两分支字符集仍只含 unicode 字母数字 + `-` + `_` + hex）。 |
+| **R4 升级说明** | **保持现状 + 已记录** | `rust/README.md:298-301` 写明 `role_salt` 4 元组导致 P6 前 `state.json`/`cache.json` 一次性失效（在途项目回 Idle、`dispatches` 清零、旧 cache 不可达），与 `graph.rs` 的 `role_salt` 计算一致（`02ad669`）。 |
+| **R6 循环内事件写失败** | **保持现状 + 已记录** | 行为未变：`run_pool` 内 `record_event_bot(...)?` 经 `From<String> → NodeFail::retryable`（`executor.rs:961-967` 返回 `Result<(), String>`），仍是「整池 `Err`（retryable）→ 重试」，`Fanout` 在循环前记账（`:667-678`）不漏账。`VERIFICATION.md` 如实写「无独立断言、需 Store 故障注入缝，本轮不做」。 |
+| **文档一致性** | **通过** | `rust/README.md`：`p6_pool.rs # 15 tests`（`:37`）、`graph_flow +4`（`:337-339`）、R3 三种 config 错误与 `no runnable worker (N configured bot(s), all unknown or disabled)` 文案、R8 的 `in 1 + attempt1 2 + attempt2 2 = 5`、R5 的新窗口公式、R9 的 `out`→`text` 回落、R10 的 `_{8hex}` 均与代码逐字对得上；`VERIFICATION.md` 新增节（`:527-581`）的交付物 / 实测 / H4–H8 表与本次实测一致。 |
+
+### 实际跑过的命令与结果
+
+```
+cd "E:/第二电脑/Muse desk/muse-desk/rust"
+cargo test --offline -p musedesk-core -p musedesk-runtime \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'
+→ EXIT=0
+  graph_flow 24 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 15 / runtime_flow 10
+  合计 89 passed, 0 failed（86 → 89：+1 graph_flow（R3）、+2 p6_pool（R5、R3））
+
+node scripts/ui_smoke.mjs
+→ EXIT=0  "103 passed, 0 failed, 103 total"
+
+cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+→ EXIT=0  Finished `dev` profile in 57.15s
+```
+
+### 对照实验（抽查 H5 / H6 / H7，均与 VERIFICATION 表逐字对上）
+
+- **H5（R5）**：`cp executor.rs /tmp/executor.rs.rev6.bak` → 把 `load_state` 的 `if/else` 改回旧单行 `st.max_dispatches = project.max_dispatches.max(st.max_dispatches);` →
+  `cargo test … -p musedesk-runtime --test p6_pool editing_the_project_budget_resets_the_window_on_reload` → **EXIT=101**
+  `panicked at crates\musedesk-runtime\tests\p6_pool.rs:1024:5: assertion left == right failed  left: 24  right: 8`。
+  还原后 `executor.rs` sha256 = `9a05ea95eca2ff6bf2c6c280bfda43db4ab7e15f10e57a51a7512aead6c4fc82`，`diff -q` 无差异。
+- **H6（R10）**：`cp store.rs /tmp/store.rs.rev6.bak` → 空串分支改回 `"_".to_string()` →
+  `cargo test … -p musedesk-core --test graph_flow store_roundtrip` → **EXIT=101**
+  `panicked at crates\musedesk-core\tests\graph_flow.rs:751:5: assertion left != right failed: empty id vs literal `_`  left: "…\artifacts\_-1.md"  right: "…\artifacts\_-1.md"`。
+  还原后 `store.rs` sha256 = `b309d4ce14cd80291de3131ff2723f9716f084f39998f020be0853acc4e5095f`，`diff -q` 无差异。
+- **H7（R3）**：`cp graph.rs /tmp/graph.rs.rev6.bak` → 重试闸改回 `if r.attempt < r.max_attempts {` →
+  全量 `cargo test` → **EXIT=101**，`graph_flow` 23 passed / 1 failed：`panicked at crates\musedesk-core\tests\graph_flow.rs:214:5: assertion left == right failed  left: Running  right: Failed`（cargo 在首个失败二进制处停下，故另跑 p6_pool）：
+  `cargo test … -p musedesk-runtime --test p6_pool pool_with_no_runnable_worker` → **EXIT=101**
+  `panicked at crates\musedesk-runtime\tests\p6_pool.rs:1074:5: assertion left == right failed: no retry attempt was started  left: 2  right: 1`。
+  还原后 `graph.rs` sha256 = `b019f90cde03495488981bfa0cf5531a53ea1111b64a521a7f04d4ebcf755d60`，`diff -q` 无差异；全量重跑 **EXIT=0，仍 89 绿（24/23/13/4/15/10）**。
+
+（H4 / H8 未单独复现：H4 与 rev4 的 H2 同属 `merge_judge` criteria 分支、H8 只是把 `extra` 置 0 的计费断路；VERIFICATION 表里这两行的断言文案与现行测试源码一致，未发现对不上之处。）
+
+### 新发现的问题 / 残余（均非阻断）
+
+- **R5 新窗口的上限回退（低）**：`Resume` 扩过的上限在用户改动 `project.max_dispatches` 后会被丢弃——例：`budget_window=3 / max=8 / dispatches=5`，把项目预算 3→4（上调）后重载得 `max = max(5, 4) = 5`，反而比原来的 8 更紧、下一次派发即 `project.budget_exhausted` 暂停。这不是卡死（`resume` 再给一个 4 的窗口 → 9），且与 README「改预算 = 开新窗口、上限不低于已派发」的表述一致；但「上调预算却把可用额度压小」读起来反直觉，可在 P7 顺手把 `else` 语义改成 `max(dispatches, project, 已扩上限 - 已消耗…)` 之类，或在 README 里点一句。
+- **R3 的 `planned == 0` 让「运行中被禁用」的项目直接终态（低）**：以前全 unknown/disabled 的池子会烧满 `max_attempts` 次重试再 `Failed`；现在第一次就 `Failed`。`planned == 0` 之前不再有任何计费与 `node.retrying`，与「确定性错误不重试」的意图一致，但若运维中途禁用某 bot 想再启用后继续跑，项目会直接进 `Failed`（`max_attempts` 之外的语义变化）。建议 README 的 R3 段顺带点明「禁用全部 worker 会立即终结项目」。
+- **R3 覆盖面**（VERIFICATION 已如实列出，确认属实）：`bot_chat` 的 `unknown bot` / `disabled`、`transform` 模板非法 JSON 等仍 `retryable`；`run_pool` 里 `unknown node` 的 `?` 也仍是 retryable（实际不可达：节点来自图本身）。
+- **R6 仍无独立断言**（VERIFICATION 已列缺口）：`record_event_bot` 写失败路径无故障注入缝，只能靠磁盘故障复现；代码路径与 rev5 一致，未被本轮改动改变（`From<String>` 映射到 retryable）。
+- **R8 语义未改**（只钉现状）：全失败重试仍重派整池并再计 `Fanout`，`max_attempts × workers` 的派发成本不变。
+- **测试侧（低）**：`NodeFailed` 的 `retryable` 缺省值（旧 JSON 无该字段 → `true`）没有仓内断言（我用 `/tmp` 临时 crate 实测通过，建议 P7 在 `graph_flow` 里补一条 `serde_json::from_str` 往返断言）；新 `pool_with_no_runnable_worker_...` 只断言 `no runnable worker` 文案，未断言 `planned == 0` 时 `Fanout` 未计费（当前由 `dispatches == 2` 间接覆盖，尚可）。
+- **rev5 的其余残余**：R3/R4/R5/R6/R8/R9/R10 已全部关闭或如实记录；P6 的既有缺口（顺序扇出、真壳端到端多 Bot、vote 严格相等、branch_if 单层键、transform 不转义、4 种 inert kind、候选整体进 state/cache）未变，仍见 P6 修复轮一节。

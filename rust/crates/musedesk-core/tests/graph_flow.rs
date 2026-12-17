@@ -164,6 +164,7 @@ fn failure_retries_then_skips_downstream() {
         &GraphInput::NodeFailed {
             node_id: "n1".into(),
             error: "timeout".into(),
+            retryable: true,
             now: 2,
         },
     );
@@ -179,6 +180,7 @@ fn failure_retries_then_skips_downstream() {
         &GraphInput::NodeFailed {
             node_id: "n1".into(),
             error: "timeout".into(),
+            retryable: true,
             now: 3,
         },
     );
@@ -187,6 +189,36 @@ fn failure_retries_then_skips_downstream() {
     assert_eq!(st3.runs["n3"].state, NodeState::Skipped);
     assert!(st3.failed);
     assert!(event_kinds(&cmds).contains(&"project.failed".to_string()));
+}
+
+/// R3: a deterministic failure (`retryable: false`, e.g. a bad node config) fails the node on the
+/// first attempt — no `node.retrying`, no extra dispatch — and skips downstream exactly like a
+/// terminal retryable failure.
+#[test]
+fn non_retryable_failure_fails_immediately_without_a_retry_dispatch() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let dispatches_before = st1.dispatches;
+
+    let (st2, cmds) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeFailed {
+            node_id: "n1".into(),
+            error: "bad config".into(),
+            retryable: false,
+            now: 2,
+        },
+    );
+    assert_eq!(st2.runs["n1"].state, NodeState::Failed);
+    assert_eq!(st2.runs["n1"].attempt, 1, "no retry attempt was started");
+    assert_eq!(st2.runs["n1"].error.as_deref(), Some("bad config"));
+    assert_eq!(st2.dispatches, dispatches_before, "no retry dispatch was charged");
+    assert!(!event_kinds(&cmds).contains(&"node.retrying".to_string()), "{cmds:?}");
+    assert!(event_kinds(&cmds).contains(&"node.failed".to_string()));
+    assert_eq!(st2.runs["n2"].state, NodeState::Skipped);
+    assert!(st2.failed);
 }
 
 #[test]
@@ -713,6 +745,11 @@ fn store_roundtrip() {
     // deterministic: the same raw id always maps to the same file name
     let again = store.write_artifact_tagged("p1", "t1", "a/b", 1, "x").unwrap();
     assert_eq!(slash, again);
+    // R10: an empty id must not collide with a literal `_` id
+    let empty_name = store.write_artifact("p1", "", 1, "x").unwrap();
+    let underscore = store.write_artifact("p1", "_", 1, "x").unwrap();
+    assert_ne!(empty_name, underscore, "empty id vs literal `_`");
+    assert_eq!(underscore.file_name().unwrap(), "_-1.md", "a clean `_` id keeps its plain name");
 
     store.write_summary("p1", "- 完成 T1").unwrap();
     let summary = std::fs::read_to_string(store.project_dir("p1").join("summary.md")).unwrap();

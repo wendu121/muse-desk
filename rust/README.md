@@ -34,7 +34,7 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
-    tests/p6_pool.rs                 # 13 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
+    tests/p6_pool.rs                 # 15 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
@@ -258,6 +258,17 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - partial failure keeps the survivors (`status=failed` entries are skipped by the merges); only
     an all-failed pool returns `Err("bot_pool <id>: all N worker(s) failed: …")` → `NodeFailed`
     (reducer retries the whole pool up to `max_attempts`).
+  - **deterministic config errors do not retry** (`NodeFail::config` → `GraphInput::NodeFailed
+    { retryable: false }`): a malformed `config.botIds` (`must be …`), an empty roster with no
+    project members (`no bots configured`), or a roster with **no runnable worker** (every id
+    unknown or disabled → `bot_pool <id>: no runnable worker (N configured bot(s), all unknown
+    or disabled)`) fails the node on its first attempt — no `node.retrying`, no second dispatch.
+    Runtime failures (runner error, empty reply, all workers failed) stay retryable
+    (`retryable: true`, the `#[serde(default)]` value for older payloads).
+  - each retry of an all-failed pool re-fans-out and charges `Fanout` (`workers - 1`) again, so a
+    pool that keeps failing costs `max_attempts` × `workers` dispatches (2 bots × 2 attempts with
+    a 4-node graph = `in` 1 + attempt1 2 + attempt2 2 = 5); pinned by
+    `pool_worker_with_an_empty_reply_is_a_failed_candidate`.
   - a worker whose reply is only an `## ARTIFACT` block (empty body) falls back to the trimmed
     raw reply as its candidate `text`, so `merge_concat` does not fail with `no usable candidates`.
     If the raw reply is empty too (empty / whitespace-only reply) the worker is counted as
@@ -279,8 +290,15 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   `project.budget_extended` text `max_dispatches <from> -> <to>`). Before this, a pool that
   overran the cap left the project `Paused` forever: `resume` re-tripped the same gate on the
   next enqueue and the UI has no `maxDispatches` editor. `Executor::load_state` never shrinks
-  `max_dispatches` back to the project default (`max(project, state)`), so the raised cap
-  survives a restart.
+  `max_dispatches` back to the project default (`max(project, state)`) **while the project budget
+  is unchanged**, so the raised cap survives a restart. **Editing `project.max_dispatches`**
+  (`state.budget_window != project.max_dispatches`) starts a new window on the next load:
+  `budget_window = project.max_dispatches` and `max_dispatches = max(dispatches, project.max_dispatches)`
+  — a lower budget takes effect, but the cap never drops below what was already dispatched.
+  - upgrade note: `role_salt` now hashes the 4-tuple `(id, role_card, output_format,
+    private_memory)`, so a `state.json` / `cache.json` written before P6 no longer matches: the
+    saved state is discarded and rebuilt (in-flight project returns to Idle, `dispatches` = 0)
+    and old cache entries become unreachable — an expected one-time invalidation.
 - `node.dispatched` is queued **before** `RunNode` in `enqueue_ready`, so the event log reads
   `node.dispatched → node.pool_worker → node.completed` (previously the dispatched event landed
   after the node had already finished).
@@ -292,8 +310,9 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
     (keywords shorter than 2 chars are dropped — as substrings they matched almost everything),
     scores each body by keyword hits (case-insensitive), winner = highest (first wins ties) →
     `{ out, score, keywords, scores }`. `criteria` on the port: a non-empty string is used as
-    is; an object contributes its `out`/`text` field (if that is missing or blank, or the port
-    is not connected / carries something else, `config.criteria` is used instead).
+    is; an object contributes its `out` field, falling through to `text` when `out` is missing,
+    `null` or blank (each is filtered on non-blank text); if neither yields text, or the port is
+    not connected / carries something else, `config.criteria` is used instead).
   - all three merge nodes report `no usable candidates (<n> received, all failed or empty)` when
     nothing survives (the count is the number of candidates that arrived).
   - `branch_if` — `config.field` reads a key out of a JSON input (empty field = the whole text);
@@ -310,12 +329,14 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 - `store.rs` — `write_artifact_tagged(project, task, tag, attempt, text)` →
   `{task}-{tag}-{attempt}.md`. Both `task_id` and `tag` go through `safe_component`: unicode
   alphanumerics plus `-`/`_` are kept, everything else (including `/`, `\`, `.`, `:`, spaces)
-  becomes `_`, empty → `_`, so a node id from the graph JSON cannot escape `artifacts/`.
+  becomes `_`, empty → `_{8hex}` (hash of the empty string, so it cannot collide with a literal
+  `_` id), so a node id from the graph JSON cannot escape `artifacts/`.
   When anything was replaced the component gets a short hash of the original appended
   (`a/b` → `a_b-1f2e3d4c`), so two raw ids that sanitise alike (`a/b` vs `a_b`) do not overwrite
   each other; clean ids keep their plain name (`out` → `out`).
-- Tests: `tests/p6_pool.rs` (13) + `graph_flow` +3 (`skipped_branch_sink_still_completes_the_project`,
-  `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`),
+- Tests: `tests/p6_pool.rs` (15) + `graph_flow` +4 (`skipped_branch_sink_still_completes_the_project`,
+  `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`,
+  `non_retryable_failure_fails_immediately_without_a_retry_dispatch`),
   catalog test now pins the 10 executable kinds and the 4 inert ones; `p3_flow` pins
   `node.dispatched` before `node.completed` and `role_salt` tracking `private_memory`.
 

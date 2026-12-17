@@ -169,7 +169,8 @@ fn safe_component(s: &str) -> String {
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
     if out.is_empty() {
-        "_".to_string()
+        // R10: a bare `_` would collide with a literal `_` id; the hash keeps them apart
+        format!("_{:08x}", fnv1a64(s.as_bytes()) as u32)
     } else if out == s {
         out
     } else {

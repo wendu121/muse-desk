@@ -299,6 +299,11 @@ pub enum GraphInput {
     NodeFailed {
         node_id: Id,
         error: String,
+        /// R3: `false` marks a deterministic failure (bad node config such as a malformed
+        /// `botIds`, or a pool with no runnable worker) — the reducer fails the node right away
+        /// instead of spending a retry dispatch on an error that cannot change between attempts.
+        #[serde(default = "default_retryable")]
+        retryable: bool,
         now: i64,
     },
     HumanDecision {
@@ -344,6 +349,12 @@ pub enum Command {
 // ---------------------------------------------------------------------------
 // Cache key (FNV-1a 64 over canonical JSON; no external hashing dep)
 // ---------------------------------------------------------------------------
+
+/// `NodeFailed` defaults to retryable so state/input payloads written before the `retryable`
+/// field existed keep their old semantics.
+fn default_retryable() -> bool {
+    true
+}
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -662,11 +673,11 @@ pub fn reduce_graph(graph: &Graph, state: &GraphState, input: &GraphInput) -> (G
                 check_terminal(graph, &mut st, &mut cmds, *now);
             }
         }
-        GraphInput::NodeFailed { node_id, error, now } => {
+        GraphInput::NodeFailed { node_id, error, retryable, now } => {
             let mut retry: Option<Command> = None;
             if let Some(r) = st.runs.get_mut(node_id) {
                 if r.state == NodeState::Running {
-                    if r.attempt < r.max_attempts {
+                    if *retryable && r.attempt < r.max_attempts {
                         r.attempt += 1;
                         r.started_at = Some(*now);
                         let attempt = r.attempt;

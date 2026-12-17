@@ -869,6 +869,12 @@ fn pool_worker_with_an_empty_reply_is_a_failed_candidate() {
     assert!(err.contains("all 2 worker(s) failed"), "{err}");
     assert!(err.contains("empty reply"), "{err}");
     assert_eq!(runner.calls().len(), 4, "2 bots x 2 attempts");
+    // R8: each retry re-fans-out the pool and charges `Fanout` again (pool 1 + extra 1 per
+    // attempt) — pinned here so a change to retry accounting is visible: in(1) + 2 + 2 = 5
+    assert_eq!(
+        exec.state.dispatches, 5,
+        "per-attempt accounting: in(1) + attempt1(1 pool + 1 extra) + attempt2(1 pool + 1 extra)"
+    );
     assert!(exec.state.failed);
 }
 
@@ -950,4 +956,161 @@ fn judge_uses_config_criteria_when_the_port_object_has_no_text() {
     assert_eq!(judged["keywords"], json!(["安全"]), "{judged}");
     assert_eq!(judged["out"], "这套方案谈安全");
     assert_eq!(judged["score"], 1);
+
+    // (c) R9: port object `{"out":null,"text":"安全"}` — a null `out` falls through to `text`
+    // instead of being treated as present-but-empty (which would have scored with config criteria)
+    set_graph(&store, &project.id, graph_with("{\"out\":null,\"text\":\"安全\"}", "评审：第三份方案"));
+    let runner = PoolRunner::new(
+        vec![
+            (&b1.id, Ok(&reply("这套方案只谈性能"))),
+            (&b2.id, Ok(&reply("这套方案谈安全"))),
+        ],
+        "unused",
+    );
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(5_000, &runner).unwrap();
+    exec.human_decision("gate", true, None, 5_500, &runner).unwrap();
+    assert!(exec.state.completed);
+    let judged = exec.state.runs["merge"].output.clone().unwrap();
+    assert_eq!(judged["keywords"], json!(["安全"]), "null out falls back to text: {judged}");
+    assert_eq!(judged["out"], "这套方案谈安全");
+    assert_eq!(judged["score"], 1);
+}
+
+/// R5: editing `project.max_dispatches` starts a new budget window on reload — the cap follows
+/// the new budget (never below what was already dispatched), while an unedited project keeps a
+/// cap that `Resume` had extended (see `pool_overrunning_the_budget_pauses_and_resume_...`).
+#[test]
+fn editing_the_project_budget_resets_the_window_on_reload() {
+    let dir = temp_dir("budget-edit");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone()];
+    let project = create_project(&store, project_draft(ids.clone()), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeConcat, json!({}), "写一份 README"),
+    );
+    let runner = PoolRunner::new(vec![], &reply("同一份"));
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.completed);
+    assert_eq!(exec.state.dispatches, 5, "in + pool + 1 extra worker + merge + out");
+    assert_eq!(exec.state.budget_window, 24, "default window");
+
+    // lowering the project budget 24 -> 8 takes effect on the next load (old cap was 24)
+    update_project(
+        &store,
+        &project.id,
+        ProjectPatch { max_dispatches: Some(8), ..Default::default() },
+        3_500,
+    )
+    .unwrap();
+    let exec2 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    assert_eq!(exec2.state.budget_window, 8);
+    assert_eq!(exec2.state.max_dispatches, 8, "the edited budget replaces the old cap");
+
+    // lowering it below what was already dispatched never drops the cap below `dispatches`
+    update_project(
+        &store,
+        &project.id,
+        ProjectPatch { max_dispatches: Some(3), ..Default::default() },
+        3_600,
+    )
+    .unwrap();
+    let exec3 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    assert_eq!(exec3.state.budget_window, 3);
+    assert_eq!(exec3.state.max_dispatches, 5, "cap stays at the dispatches already spent");
+}
+
+/// R3: a pool whose roster has no runnable worker (every id unknown or disabled) is a config
+/// error — the node fails on its first attempt, with no `node.retrying` event and no second
+/// dispatch charged, and no runner call is made.
+#[test]
+fn pool_with_no_runnable_worker_fails_once_without_retry() {
+    let dir = temp_dir("no-runnable");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+
+    // (a) every id unknown
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(
+            &["ghost-1".to_string(), "ghost-2".to_string()],
+            NodeKind::MergeConcat,
+            json!({}),
+            "写一份 README",
+        ),
+    );
+    let runner = PoolRunner::new(vec![], &reply("不该被调用"));
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Failed);
+    assert_eq!(exec.state.runs["pool"].attempt, 1, "no retry attempt was started");
+    let err = exec.state.runs["pool"].error.clone().unwrap();
+    assert!(err.contains("no runnable worker"), "{err}");
+    assert_eq!(exec.state.dispatches, 2, "in + pool only; the retry was not charged");
+    let evs = store.read_events(&project.id).unwrap();
+    assert!(
+        !evs.iter().any(|e| e.kind == "node.retrying"),
+        "a config error must not emit node.retrying: {evs:?}"
+    );
+    assert!(evs.iter().any(|e| e.kind == "node.failed" && e.text.as_deref() == Some(err.as_str())));
+    assert!(exec.state.failed);
+
+    // (b) the only bot exists but is disabled -> same config failure, still no retry
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&[b1.id.clone()], NodeKind::MergeConcat, json!({}), "再写一份 README"),
+    );
+    update_bot(
+        &store,
+        &b1.id,
+        BotPatch { enabled: Some(false), ..Default::default() },
+        3_500,
+    )
+    .unwrap();
+    let runner = PoolRunner::new(vec![], &reply("不该被调用"));
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(4_000, &runner).unwrap();
+    assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Failed);
+    assert_eq!(exec.state.runs["pool"].attempt, 1);
+    assert!(exec.state.runs["pool"]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("no runnable worker"));
+    assert_eq!(exec.state.dispatches, 2);
+    assert!(exec.state.failed);
 }
