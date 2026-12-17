@@ -170,19 +170,19 @@ const FAKE_TAURI = String.raw`
 
   const CATALOG = [
     { kind: "input_text", label: "任务输入", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { text: "" } },
-    { kind: "input_file", label: "文件输入", inputs: [], outputs: [{ name: "out", ty: "file" }], executable: false, defaultConfig: { path: "" } },
+    { kind: "input_file", label: "文件输入", inputs: [], outputs: [{ name: "out", ty: "file" }], executable: true, defaultConfig: { path: "" } },
     { kind: "bot_chat", label: "Bot 对话", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { botId: "" } },
     { kind: "bot_pool", label: "Bot 池（扇出）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { botIds: [] } },
     { kind: "merge_concat", label: "合并·拼接", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: {} },
     { kind: "merge_vote", label: "合并·投票", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: {} },
     { kind: "merge_judge", label: "合并·评审", inputs: [{ name: "candidates", ty: "json" }, { name: "criteria", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { criteria: "" } },
     { kind: "branch_if", label: "条件分支", inputs: [{ name: "in", ty: "text" }], outputs: [{ name: "true", ty: "text" }, { name: "false", ty: "text" }], executable: true, defaultConfig: { field: "", equals: "" } },
-    { kind: "loop_map", label: "循环展开", inputs: [{ name: "list", ty: "json" }, { name: "template", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: false, defaultConfig: { maxItems: 10 } },
+    { kind: "loop_map", label: "循环展开", inputs: [{ name: "list", ty: "json" }, { name: "template", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { maxItems: 10 } },
     { kind: "human_gate", label: "人工闸门", inputs: [{ name: "in", ty: "any" }], outputs: [{ name: "out", ty: "any" }], executable: true, defaultConfig: {} },
     { kind: "transform", label: "转换", inputs: [{ name: "in", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { template: "" } },
     { kind: "output_file", label: "产出文件", inputs: [{ name: "content", ty: "any" }], outputs: [], executable: true, defaultConfig: {} },
-    { kind: "trigger_schedule", label: "定时触发", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: false, defaultConfig: { cron: "" } },
-    { kind: "subgraph", label: "子图", inputs: [{ name: "in", ty: "any" }], outputs: [{ name: "out", ty: "any" }], executable: false, defaultConfig: { projectId: "" } },
+    { kind: "trigger_schedule", label: "定时触发", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { cron: "" } },
+    { kind: "subgraph", label: "子图", inputs: [{ name: "in", ty: "any" }], outputs: [{ name: "out", ty: "any" }], executable: true, defaultConfig: { projectId: "" } },
   ];
   // mirrors musedesk_core::graph::validate (ids / ports / direction / types / cycle)
   function validateGraph(g) {
@@ -469,7 +469,7 @@ const TEST_SRC = String.raw`
   $("wb-add-node").click();
   await sleep(30);
   ok("P5: palette opens with 14 kinds", !$("wb-palette").classList.contains("hidden") && document.querySelectorAll("#wb-palette .palette-item").length === 14, document.querySelectorAll("#wb-palette .palette-item").length);
-  ok("P6: palette marks 4 reducer-only kinds", document.querySelectorAll("#wb-palette .palette-item.reducer-only").length === 4, document.querySelectorAll("#wb-palette .palette-item.reducer-only").length);
+  ok("P7: every palette kind is executable (0 reducer-only)", document.querySelectorAll("#wb-palette .palette-item.reducer-only").length === 0, document.querySelectorAll("#wb-palette .palette-item.reducer-only").length);
   document.querySelector('#wb-palette .palette-item[data-kind="bot_pool"]').click();
   await sleep(150);
   const g1 = lastGraph();

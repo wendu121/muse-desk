@@ -14,7 +14,7 @@ rust/
     src/prompt.rs                    # assemble_prompt + layered truncation
     src/store.rs                     # bots.json + projects/<id>/ JSON store, atomic writes
     src/catalog.rs                   # P5: node palette catalog (labels, ports, default config, executability)
-    tests/graph_flow.rs              # 20 tests
+    tests/graph_flow.rs              # 25 tests
   crates/musedesk-runtime/           # P1: account model + isolation + hibernation policy (no Tauri dep)
     src/account.rs                   # Account / AccountDraft / AccountPatch, UA & proxy resolution
     src/accounts_store.rs            # accounts.json atomic store, create/update/delete
@@ -34,7 +34,8 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
-    tests/p6_pool.rs                 # 17 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window)
+    tests/p6_pool.rs                 # 22 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window, event-write retry)
+    tests/p7_kinds.rs                # 9 tests (input_file, loop_map, trigger_schedule, subgraph, judge bot, transform escapes, dotted field)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
@@ -208,8 +209,8 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   for every `NodeKind` (14) the palette gets `{ kind, label, inputs, outputs, executable,
   defaultConfig }`. Ports are derived from `domain::node_ports`, so the UI never hard-codes a
   port table. `executable` was true only for `input_text` / `bot_chat` / `human_gate` /
-  `output_file` in P5 (the other 10 were marked "执行器未支持"); P6 raises it to 10 kinds (see
-  below) and leaves `input_file` / `loop_map` / `trigger_schedule` / `subgraph` marked.
+  `output_file` in P5 (the other 10 were marked "执行器未支持"); P6 raises it to 10 kinds, and
+  **P7 makes every kind executable (14/14, `is_executable` = `NodeKind::ALL.contains(&kind)`)**.
 - Shell command `graph_catalog` (registered in `main.rs`) returns `node_catalog()`.
 - `update_project { graph }` semantics (`projects.rs`): a **changed** graph drops `state.json`,
   sets `status = idle`, `dispatches = 0`, `completed_at = null` and appends a
@@ -339,27 +340,89 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 - `store.rs` — `write_artifact_tagged(project, task, tag, attempt, text)` →
   `{task}-{tag}-{attempt}.md`. Both `task_id` and `tag` go through `safe_component`: unicode
   alphanumerics plus `-`/`_` are kept, everything else (including `/`, `\`, `.`, `:`, spaces)
-  becomes `_`, empty → `_{8hex}` (hash of the empty string, so it cannot collide with a literal
+  becomes `_`, empty → `_{16hex}` (hash of the empty string, so it cannot collide with a literal
   `_` id), so a node id from the graph JSON cannot escape `artifacts/`.
-  When anything was replaced the component gets a short hash of the original appended
-  (`a/b` → `a_b-1f2e3d4c`), so two raw ids that sanitise alike (`a/b` vs `a_b`) do not overwrite
-  each other; clean ids keep their plain name (`out` → `out`).
-- Tests: `tests/p6_pool.rs` (17) + `graph_flow` +5 (`skipped_branch_sink_still_completes_the_project`,
+  When anything was replaced the component gets a **full 64-bit FNV-1a** hash of the original
+  appended (`{:016x}`, 16 hex — P7; was 8 hex) so two raw ids that sanitise alike (`a/b` vs `a_b`)
+  do not overwrite each other; clean ids keep their plain name (`out` → `out`).
+- Tests: `tests/p6_pool.rs` (17 → 22 in P7: merge no-candidates / bot_chat config errors /
+  OutputFile I/O retryable / R6 mid-loop event-write failure / R5b overrun) + `graph_flow` +5
+  (`skipped_branch_sink_still_completes_the_project`,
   `fanout_input_charges_extra_dispatches_to_the_budget`, `resume_after_budget_exhaustion_grants_another_window`,
   `non_retryable_failure_fails_immediately_without_a_retry_dispatch`,
   `node_failed_retryable_defaults_to_true_for_old_payloads`),
-  catalog test now pins the 10 executable kinds and the 4 inert ones; `p3_flow` pins
+  catalog test now pins all 14 executable kinds (0 inert); `p3_flow` pins
   `node.dispatched` before `node.completed` and `role_salt` tracking `private_memory`.
+
+### P7 — every palette kind executes (gap close, no release package)
+
+- **`input_file`** (pure) — `config.path` is required (`input_file <id>: config.path is required`
+  → config error, no retry). `resolve_project_path` rejects absolute paths
+  (`path <rel> must be relative to the project directory`) and any `..` / `Prefix` component
+  (`path <rel> must stay inside the project directory`) — purely lexical, no `canonicalize`, so a
+  symlink inside the project dir is not resolved — then reads `<projectDir>/<path>` via
+  `fs::read_to_string` (I/O failure → retryable `input_file <id>: cannot read <rel>: <e>`).
+  Output `{ out: <text>, path: <rel>, bytes: <len> }` (UTF-8 text only; `bytes` = `text.len()`).
+- **`loop_map`** (pure) — `list` input must be a JSON array (any element type: strings stay raw,
+  non-strings are `to_string()`-ed; a JSON-encoded array string is also accepted; `null` = empty),
+  anything else → `loop_map <id>: list input must be a JSON array` (non-string non-null values add
+  `, got <value>`). `config.maxItems` (default 10, floored at 1) truncates. Template = non-empty `template`
+  port string, else `config.template`, else `"{{item}}"`; substitutes `{{item_json}}` (JSON-encoded
+  value), `{{item}}` (raw string), `{{index}}` (0-based). Output
+  `{ out: [String], count, truncated }`. No sub-graph iteration: the mapped strings are data.
+- **`trigger_schedule`** (pure) — there is no cron daemon; the node fires whenever the executor
+  drives it. Output `{ out: <now as text>, firedAt: <now>, cron: <config.cron> }`.
+- **`subgraph`** — `config.projectId` is required; pointing at itself, nesting deeper than
+  `MAX_SUBGRAPH_DEPTH = 3`, or an unknown project is a config error (no retry). Runs the child
+  project through `Executor::nested(store, child, bots, depth + 1)` — fresh `GraphState`, empty
+  cache, own notifications — with `child.start(now, runner)`. If the child fanned out, the parent
+  is charged `GraphInput::Fanout { extra: child.dispatches }` (a child's dispatches count against
+  the parent budget). A failed child is a retryable error `subgraph <id>: project <pid> failed (…)`;
+  a child that is not `Completed` (paused / waiting for a human decision) is a config error
+  `… did not complete (paused / waiting for a human decision)`. Sink output: one sink → its `out`
+  port value; several sinks → `{ <sinkId>: <value> }`. Output `{ out, projectId, dispatches }`.
+  Limits: the child does not receive the parent node's `in` ports, and the child's budget is its
+  own (an overrun inside the child pauses the child, not the parent).
+- **`merge_judge` with a judge bot** — new `config.judgeBotId` (or `judge_bot_id`): when set,
+  `run_node` routes to `run_judge` instead of keyword scoring. Unknown / disabled judge bot →
+  config error; `no usable candidates` → config error. The judge is asked via
+  `chat_request_for(node_id, title, config, judge_inputs, attempt, judge_bot)` with the task
+  `你是评审。根据下面的评审标准，从候选中选出最好的一份。\n评审标准：{criteria}\n候选：\n{i}. [{botId}] {text}\n只回复入选候选的编号（1 到 N 之间的一个整数），不要解释。`;
+  a runner error / contract error is retryable. `parse_choice` takes the **first ASCII digit run**
+  in the reply and requires `1..=N`, otherwise the node fails retryable
+  (`merge_judge <id>: judge bot <bid> did not name a candidate number (1..=N): <reply>`).
+  Output `{ out, choice, judge, score, keywords, scores: [{ botId, score, choice }] }`.
+- **`transform` escaping** — `{{in_json}}` embeds the input parsed as JSON (falling back to a JSON
+  string literal), `{{in_str}}` embeds the JSON-string-escaped text **without** the quotes, and
+  `{{in}}` stays the raw legacy substitution (order: `in_json` → `in_str` → `in`).
+- **`branch_if` dotted fields** — `lookup_field` checks an exact top-level key first, then walks
+  `.`-separated segments through objects (`data.verdict` reads `inputs.data.verdict`).
+- **R5b overrun** — `load_state`'s raising branch now uses `st.max_dispatches.max(project.max_dispatches).max(st.dispatches)`:
+  raising the budget over an already-overrun run can no longer leave the cap below the number of
+  dispatches already spent (cap 3, dispatches 5 → raise to 4 gives cap 5, then `resume` extends to 9).
+- **R6 event-write test seam** — `Executor` grows `depth`, `event_writes`, `event_fail_at` and
+  `#[doc(hidden)] pub fn fail_event_write_at(&mut self, n: u32)`; the n-th `record_event_bot` call
+  returns `Err("injected event write failure")`. Pinned by
+  `pool_mid_loop_event_failure_retries_the_pool_and_recharges_fanout`: the first worker's
+  `node.pool_worker` write fails → the whole pool retries (workers called `[b1, b1, b2]`,
+  `dispatches == 7` = in 1 + attempt1 (pool 1 + extra 1) + attempt2 (pool 1 + extra 1) + … + out 1,
+  `node.retrying.text == "injected event write failure"`).
+- `safe_component` hash suffix is now 16 hex (`{:016x}`, full 64-bit FNV-1a; was 8 hex / 2^-32).
+- Tests: new `tests/p7_kinds.rs` (9) + `p6_pool` 17 → 22 + `graph_flow` catalog/16-hex assertions
+  (25). Total Rust tests: **106** (was 92). `scripts/ui_smoke.mjs` catalog fixture marks all 14
+  kinds `executable: true` and asserts 0 reducer-only palette entries (103 assertions).
 
 ### Next (P7+)
 
-- `input_file` / `loop_map` / `subgraph` / `trigger_schedule` execution: still reducer-only, the
-  palette marks them "执行器未支持" and they have no hard gate (a run fails in `WebviewRunner`
-  with `only BotChat nodes can be dispatched to a webview` after 2 attempts).
 - `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
   a real parallel mode needs per-account headless webviews or a worker pool.
-- `merge_judge` is keyword scoring, not an LLM judge; a `judgeBotId` config that dispatches a
-  judge bot over the candidates is the natural next step.
+- `subgraph` port passthrough (`in` of the parent node → child input node) and shared budget;
+  `loop_map` iteration over a sub-graph per item; a real cron scheduler for `trigger_schedule`.
+- `merge_vote` uses strict trimmed-equality on whole bodies (no semantic grouping); merge
+  candidates are stored whole in state/cache.
+- No end-to-end run of a multi-bot graph through the real Tauri shell (`WebviewRunner`) yet —
+  all P6/P7 tests use a scripted `NodeRunner`.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.
+- Release packaging (explicitly deferred).

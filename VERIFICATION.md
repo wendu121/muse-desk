@@ -630,3 +630,86 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 29s     EXIT=0
 - `OutputFile` 的 I/O 错误（`write_artifact` / `record_event`）保持 retryable，未专门测（需磁盘故障注入）。
 - 项目进入 `Failed` 后只能靠改图（重置 `state.json`）重跑：`start` 对 `started == true` 直接返回、`resume` 只重排 `Idle` 节点 —— 既有语义，非本轮引入，未改。
 - 其余 P6 缺口（顺序扇出、真壳未端到端实跑多 Bot 图、关键词评审、vote 严格相等、branch_if 单层键、transform 不转义、4 种 kind 不可执行、候选整体进 state/cache、R6 无断言、R8 语义未改）仍在。
+
+# VERIFICATION — P7 缺口补齐（4 种 kind 可执行 / judgeBotId / 转义 / 点路径 / R6 缝 / 16-hex）
+
+> 本轮按「先不要包，先把缺口补齐」执行：不打 release 包，只补 P6 遗留缺口 + 可补的 P6 既有缺口。
+
+## 交付物
+
+- **4 种 reducer-only kind 全部落地**（`catalog.rs` `is_executable` = `NodeKind::ALL.contains(&kind)`，**14/14**；`graph_flow::catalog_covers_every_kind_and_mirrors_ports` 断言 14 个可执行、0 个 inert）
+  - `input_file`（纯节点，`executor.rs`）：`config.path` 必填（缺失 → `input_file <id>: config.path is required`，config 错不重试）；`resolve_project_path` 拒绝绝对路径（`must be relative to the project directory`）与 `..` / `Prefix` 组件（`must stay inside the project directory`）→ config 错；`fs::read_to_string` 失败 → `NodeFail::retryable("input_file <id>: cannot read <rel>: <e>")`；输出 `{ out, path, bytes }`
+  - `loop_map`（纯节点）：`list` 端口接受 JSON 数组 / JSON 编码的字符串数组 / `null`（空），其它 → `loop_map <id>: list input must be a JSON array`（config 错）；`config.maxItems`（默认 10，`.max(1)`）截断；模板优先 `template` 端口非空字符串，否则 `config.template`，缺省 `"{{item}}"`；替换 `{{item_json}}` / `{{item}}` / `{{index}}`；输出 `{ out: [String], count, truncated }`（不做子图迭代，映射结果是数据）
+  - `trigger_schedule`（纯节点）：无 cron 守护，被驱动即触发；输出 `{ out: now.to_string(), firedAt: now, cron }`
+  - `subgraph`：`config.projectId`（或 `project_id`）必填；自引用 / `depth >= MAX_SUBGRAPH_DEPTH (3)` / `store.load_project` 失败 → config 错；`Executor::nested(store, child, bots, depth + 1)`（fresh `GraphState`、空 cache、独立 notifications）+ `child.start(now, runner)`（Err → retryable）；`child.state.dispatches > 0` 时对父发 `GraphInput::Fanout { node_id, extra: child.dispatches }` 计费（子图消耗计入父预算）；child failed → retryable `subgraph <id>: project <pid> failed (<n> dispatch(es))`；child 未 completed → config 错 `subgraph <id>: project <pid> did not complete (paused / waiting for a human decision)`；sink 输出：单 sink 取其 `out` 端口值，多 sink → `{ <sinkId>: value }`；输出 `{ out, projectId, dispatches }`。限制：不把父节点 `in` 透传给子图；子图预算独立（子图超支只暂停子图）
+- **`merge_judge` 支持 LLM 评审 bot**（`config.judgeBotId` / `judge_bot_id`）：`run_node` 中 `if self.judge_bot_id(node_id).is_some() { self.run_judge(..) } else { self.run_pure(..) }`；`run_judge`：unknown / disabled judge bot → config 错；`no usable candidates` → config 错；经 `chat_request_for(node_id, title, config, judge_inputs, attempt, &bot)` 派发（task = `你是评审。根据下面的评审标准，从候选中选出最好的一份。\n评审标准：{criteria}\n候选：\n{i}. [{botId}] {text}\n只回复入选候选的编号（1 到 N 之间的一个整数），不要解释。`）；runner / `finalize_reply` 错 → retryable；`parse_choice` 取首个 ASCII 数字串且 `1..=N`，否则 retryable `merge_judge <id>: judge bot <bid> did not name a candidate number (1..=N): <reply>`；输出 `{ out, choice, judge, score, keywords, scores: [{botId, score, choice}] }`
+- **`transform` 转义**：`{{in_json}}`（输入解析为 JSON 值，否则 JSON 引号字符串）、`{{in_str}}`（JSON 字符串转义后的内容，不含引号）、`{{in}}`（raw，保留）；替换顺序 `in_json` → `in_str` → `in`
+- **`branch_if.field` 点路径**：新增 `lookup_field(&Value, field)`（先顶层精确键，否则按 `.` 逐段走对象）
+- **R5b overrun 修补**：`load_state` 上调分支 `st.max_dispatches.max(project.max_dispatches).max(st.dispatches)`（dispatches 5 / cap 3 预算 3→4 → cap 5，仍 paused；`resume` 后 9）
+- **R6 事件写失败测试缝**：`Executor` 新增 `depth` / `event_writes` / `event_fail_at` + `#[doc(hidden)] pub fn fail_event_write_at(&mut self, n: u32)`；`record_event_bot` 第 n 次调用返回 `Err("injected event write failure")`
+- **`safe_component` 16 hex**（`store.rs`）：hash 后缀由 8 hex（`as u32`）改为 `{:016x}` 完整 64 位 FNV-1a（空串 `_{16hex}`；清洗过的 `{out}-{16hex}`；干净 id 原样）
+- **`ui_smoke.mjs`**：CATALOG fixture 4 个 inert kind `executable: false → true`；断言改为 0 个 `.reducer-only`（`P7: every palette kind is executable (0 reducer-only)`）
+- **测试**：新增 `crates/musedesk-runtime/tests/p7_kinds.rs`（9）；`p6_pool.rs` 17 → 22（+merge no-candidates 三兄弟、+bot_chat missing/unknown bot、+OutputFile I/O retryable、+R6 池内事件失败整池重试、+R5b overrun）；`graph_flow.rs` `store_roundtrip` 追加 16-hex 断言、catalog 断言改 14 项（仍 25）；`rust/README.md` 新增 P7 节并更新 `Next (P7+)`
+- 未做（仍记录）：`bot_pool` 并行（顺序扇出）、真壳端到端实跑多 Bot 图、`merge_vote` 严格相等、候选整体进 state/cache、`subgraph` 端口透传 / 共享预算、`loop_map` 子图迭代、真实 cron 调度、release 包
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+Running tests\graph_flow.rs     25 passed; 0 failed
+Running tests\p2_parity.rs      23 passed; 0 failed
+Running tests\p3_flow.rs        13 passed; 0 failed
+Running tests\p5_graph_edit.rs   4 passed; 0 failed
+Running tests\p6_pool.rs        22 passed; 0 failed
+Running tests\p7_kinds.rs        9 passed; 0 failed
+Running tests\runtime_flow.rs   10 passed; 0 failed
+EXIT=0   （合计 106，92 → 106：+5 p6_pool、+9 p7_kinds）
+
+$ node scripts/ui_smoke.mjs
+103 passed, 0 failed, 103 total        EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 34s     EXIT=0
+（target/debug/musedesk-desktop.exe 19:24，musedesk-runtime + musedesk-desktop 重编）
+```
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| E1 `merge_*` no usable candidates 不重试 | `run_pure` merge 分支 `NodeFail::config` → `NodeFail::retryable` | `merge_nodes_fail_once_without_retry_when_no_usable_candidates ... FAILED` / `panicked at p6_pool.rs:1251` / `merge_concat: no retry attempt was started` / `left: 2  right: 1` | 由新测试管住（已还原） |
+| E2 `bot_chat` unknown bot 不重试 | `build_request` unknown bot `NodeFail::config` → `NodeFail::retryable` | `bot_chat_missing_or_unknown_bot_fails_once_without_retry ... FAILED` / `panicked at p6_pool.rs:1298` / `unknown bot ghost: no retry attempt was started` / `left: 2  right: 1` | 由新测试管住（已还原） |
+| E3 `OutputFile` I/O 失败保持 retryable | `run_pure` OutputFile 的 `write_artifact(..).map_err(NodeFail::config)` | `output_file_io_failure_is_retryable ... FAILED` / `panicked at p6_pool.rs:1338` / `Some("拒绝访问。 (os error 5)")` / `left: Failed  right: Done` | 由新测试管住（已还原） |
+| E4 池内 worker 事件写失败整池重试 | `record_event_bot(..)?` → `record_event_bot(..).ok();`（吞掉 worker 事件错） | `pool_mid_loop_event_failure_retries_the_pool_and_recharges_fanout ... FAILED` / `panicked at p6_pool.rs:1383` / `the pool was retried as a whole` / `left: 1  right: 2` | 由新测试管住（已还原） |
+| E5 R5b overrun：上调预算 cap 不低于 dispatches | `load_state` 上调分支去掉 `.max(st.dispatches)` | `raising_the_budget_over_an_overrun_keeps_the_cap_above_dispatches ... FAILED` / `panicked at p6_pool.rs:1448` / `raising the budget keeps the cap >= dispatches` / `left: 4  right: 5` | 由新测试管住（已还原） |
+| E6 `input_file` 拒绝 `..` 逃逸 | `resolve_project_path` 删掉 components 循环（只剩 is_absolute 检查） | `input_file_reads_a_project_relative_file_and_rejects_escapes ... FAILED` / `panicked at p7_kinds.rs:207` / `dotdot: no retry attempt was started` / `left: 2  right: 1` | 由新测试管住（已还原） |
+| E7 `loop_map` maxItems 截断 | 去掉 `.take(max_items)` | `loop_map_renders_each_item_and_truncates_at_max_items ... FAILED` / `panicked at p7_kinds.rs:272` / `left: [第0项=a, 第1项=b, 第2项=c]  right: [第0项=a, 第1项=b]` | 由新测试管住（已还原） |
+| E8 `trigger_schedule` 输出时间戳 | 输出改 `out: ""`, `firedAt: 0` | `trigger_schedule_emits_the_trigger_timestamp ... FAILED` / `panicked at p7_kinds.rs:350` / `left: ""  right: "12345"` | 由新测试管住（已还原） |
+| E9 `subgraph` 子图 dispatches 计入父预算 | 删掉 `if child.state.dispatches > 0 { Fanout … }` 块 | `subgraph_runs_the_referenced_project_and_charges_its_dispatches ... FAILED` / `panicked at p7_kinds.rs:403` / `left: 3  right: 5` | 由新测试管住（已还原） |
+| E10 `subgraph` 深度上限 | `if self.depth >= MAX_SUBGRAPH_DEPTH` → `if false && …` | `subgraph_mutual_recursion_stops_at_the_depth_limit` → `has overflowed its stack`（EXIT=3221225477 栈溢出，A→B→A 无限递归） | 由新测试管住（已还原） |
+| E11 `merge_judge` judgeBotId 路由 | `if self.judge_bot_id(node_id).is_some() { run_judge } else { run_pure }` → `if false && …` | `judge_bot_picks_a_candidate_by_number ... FAILED` / `panicked at p7_kinds.rs:536` / `left: Null  right: 2` | 由新测试管住（已还原） |
+| E12 `transform` `{{in_str}}` 转义 | 去掉 `.replace("{{in_str}}", &in_str)` | `transform_escapes_input_for_strings_and_embeds_json_values ... FAILED` / `panicked at p7_kinds.rs:655` / `left: "{{in_str}}"  right: "他说\"你好\"\n换行"` | 由新测试管住（已还原） |
+| E13 `branch_if` 点路径 | `lookup_field(&v, &field)` → `v.get(&field)` | `branch_if_follows_a_dotted_field_path ... FAILED` / `panicked at p7_kinds.rs:700` / `the dotted path matches` / `left: Skipped  right: Done` | 由新测试管住（已还原） |
+| E14 `safe_component` 16 hex | `store.rs` `{:016x}` → `{:08x}`（截断为低 32 位） | `store_roundtrip ... FAILED` / `panicked at graph_flow.rs:758` / `full 64-bit hash suffix: t1-a_b-0468cf61-1.md` / `left: 8  right: 16` | 由新断言管住（已还原） |
+| E15 catalog 14/14 可执行 | `catalog.rs` `is_executable` 回到 P6 的 10 种列表 | `catalog_covers_every_kind_and_mirrors_ports ... FAILED` / `panicked at graph_flow.rs:827` / left 10 项 vs right 14 项 | 由改后的断言管住（已还原） |
+
+还原后 sha256：executor `4cb6c8bb…`、store `56e06bad…`、catalog `fedca274…`（全部 `identical=True`）；Rust 106 tests 全绿、`103 passed, 0 failed`、`cargo build -p musedesk-desktop` EXIT=0。
+
+## 未验证 / 已知缺口（P7 后）
+
+- `bot_pool` 仍是**顺序**扇出（真实 webview 抢焦点 + 回复 DOM 争用），非并行。
+- 真 Tauri 壳未端到端实跑多 Bot 图：所有 P6/P7 测试用脚本化 `NodeRunner`，`WebviewRunner` 路径未在真实 webview 上跑过。
+- `merge_vote` 仍是整段 body 的 trim 后严格相等（无语义归并）；`merge_*` 候选整体进 state/cache（未裁剪）。
+- `subgraph`：不把父节点 `in` 端口透传给子图输入节点；子图预算独立（子图内超支暂停子图，不暂停父）；子图失败重试会重新跑整张子图（不缓存子图结果）。
+- `loop_map` 只产出字符串数组，不做「每项跑一次子图」的迭代；`trigger_schedule` 无真实 cron 调度器（被驱动即触发）。
+- `merge_judge` 的 judge bot 路径只接受「首个 ASCII 数字串」；回复里若有多个数字（如「方案 2 比 1 好」）会取到第一个数字 `2` 当 choice，属已知解析局限（未做更严格解析）。
+- `input_file` 只读文本（UTF-8），二进制文件会读失败 → retryable（不是 config 错）。
+- 未打 release 包（用户明确「先不要包」）。
+
+## rev8 复审后的纯文档修正（复审通过后）
+
+独立子代理 rev8 结论 **PASS**（`REVIEW.md` 首行 `<!-- reviewed-by: independent-subagent (rev8: p7-gap-close) -->`，`## § rev8` 追加于末尾）。按复审非阻断项 6，仅改 `rust/README.md` 两处文案（不动任何代码/测试）：
+- `input_file` 段：绝对路径错误串补为 `path <rel> must be relative to the project directory`（原只写了 `must stay inside`）；并注明 `resolve_project_path` 纯词法、不 `canonicalize`（项目内 symlink 不解析）。
+- `loop_map` 段：`list` 实为任意 JSON 数组（非字符串元素 `to_string()`），非数组错误串带 `, got <value>`。
+
+代码文件 sha256 未变（executor `4cb6c8bb…`、store `56e06bad…`、catalog `fedca274…`），106 tests / 103 ui_smoke 结论不受影响。复审其余非阻断观察（`transform`/`loop_map` 串行 replace 可二次替换、`input_file` 出端口 `file` 与 `transform`/`bot_chat` 端口类型不通、`subgraph` 用 fresh state 会覆盖子项目 `state.json` 且每次重跑、`p7_kinds.rs:193` 的 `/etc/passwd` 用例 Windows-only、`run_judge` 每次写 `artifacts/<mergeNodeId>-<attempt>.md`）保留为已知项，未改。

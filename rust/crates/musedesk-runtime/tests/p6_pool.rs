@@ -1203,3 +1203,252 @@ fn pool_with_no_runnable_worker_fails_once_without_retry() {
     assert_eq!(exec.state.dispatches, 2);
     assert!(exec.state.failed);
 }
+
+/// R3 (coverage): all three merge nodes report `no usable candidates` as a deterministic config
+/// error — one attempt, no `node.retrying`, no retry dispatch. The candidates port is fed a
+/// single `status=failed` candidate through a transform so nothing usable survives.
+#[test]
+fn merge_nodes_fail_once_without_retry_when_no_usable_candidates() {
+    let dir = temp_dir("merge-no-usable");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    let runner = PoolRunner::new(vec![], "unused");
+    for (i, (kind, config, label)) in [
+        (NodeKind::MergeConcat, json!({}), "merge_concat"),
+        (NodeKind::MergeVote, json!({}), "merge_vote"),
+        (NodeKind::MergeJudge, json!({ "criteria": "性能" }), "merge_judge"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        set_graph(
+            &store,
+            &project.id,
+            Graph {
+                nodes: vec![
+                    node("in", NodeKind::InputText, json!({ "text": format!("任务-{label}") })),
+                    node(
+                        "x",
+                        NodeKind::Transform,
+                        json!({ "template": "[{\"botId\":\"b\",\"status\":\"failed\",\"text\":\"nope\"}]" }),
+                    ),
+                    node("merge", *kind, config.clone()),
+                ],
+                edges: vec![
+                    edge(("in", "out"), ("x", "in")),
+                    edge(("x", "out"), ("merge", "candidates")),
+                ],
+            },
+        );
+        let mut exec = Executor::new(
+            store.clone(),
+            load_project(&store, &project.id).unwrap(),
+            list_bots(&store).unwrap(),
+        );
+        exec.start(3_000 + i as i64, &runner).unwrap();
+        assert_eq!(exec.state.runs["merge"].state, NodeState::Failed, "{label}");
+        assert_eq!(exec.state.runs["merge"].attempt, 1, "{label}: no retry attempt was started");
+        let err = exec.state.runs["merge"].error.clone().unwrap();
+        assert!(err.contains(&format!("{label}: no usable candidates (1 received")), "{err}");
+        assert_eq!(exec.state.dispatches, 3, "{label}: in + transform + merge only");
+        let evs = store.read_events(&project.id).unwrap();
+        assert!(
+            !evs.iter().any(|e| e.kind == "node.retrying"),
+            "{label}: a config error must not emit node.retrying: {evs:?}"
+        );
+        assert!(exec.state.failed, "{label}");
+    }
+}
+
+/// R3 (coverage): a `bot_chat` node with a missing or unknown `botId` is a config error — one
+/// attempt, no retry dispatch, runner never called.
+#[test]
+fn bot_chat_missing_or_unknown_bot_fails_once_without_retry() {
+    let dir = temp_dir("bot-chat-config");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    let runner = PoolRunner::new(vec![], &reply("不该被调用"));
+    for (i, (config, needle)) in [
+        (json!({}), "config.botId is required"),
+        (json!({ "botId": "ghost" }), "unknown bot ghost"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        set_graph(
+            &store,
+            &project.id,
+            Graph {
+                nodes: vec![
+                    node("in", NodeKind::InputText, json!({ "text": "你好" })),
+                    node("bot", NodeKind::BotChat, config.clone()),
+                ],
+                edges: vec![edge(("in", "out"), ("bot", "task"))],
+            },
+        );
+        let mut exec = Executor::new(
+            store.clone(),
+            load_project(&store, &project.id).unwrap(),
+            list_bots(&store).unwrap(),
+        );
+        exec.start(3_000 + i as i64, &runner).unwrap();
+        assert_eq!(exec.state.runs["bot"].state, NodeState::Failed, "{needle}");
+        assert_eq!(exec.state.runs["bot"].attempt, 1, "{needle}: no retry attempt was started");
+        let err = exec.state.runs["bot"].error.clone().unwrap();
+        assert!(err.contains(needle), "{err}");
+        assert_eq!(exec.state.dispatches, 2, "{needle}: in + bot only");
+        let evs = store.read_events(&project.id).unwrap();
+        assert!(!evs.iter().any(|e| e.kind == "node.retrying"), "{needle}: {evs:?}");
+        assert!(runner.calls().is_empty(), "{needle}: the runner must not be called");
+        assert!(exec.state.failed, "{needle}");
+    }
+}
+
+/// `output_file` I/O stays retryable: attempt 1's artifact rename is blocked by a directory in
+/// its place, the reducer retries (`node.retrying`) and attempt 2 writes `out-2.md`.
+#[test]
+fn output_file_io_failure_is_retryable() {
+    let dir = temp_dir("output-io");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        Graph {
+            nodes: vec![
+                node("in", NodeKind::InputText, json!({ "text": "正文内容" })),
+                node("out", NodeKind::OutputFile, json!({})),
+            ],
+            edges: vec![edge(("in", "out"), ("out", "content"))],
+        },
+    );
+    // block attempt 1: a directory where `artifacts/out-1.md` would be renamed into place
+    let blocker = store.project_dir(&project.id).join("artifacts").join("out-1.md");
+    std::fs::create_dir_all(&blocker).unwrap();
+    let runner = PoolRunner::new(vec![], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert_eq!(
+        exec.state.runs["out"].state,
+        NodeState::Done,
+        "{:?}",
+        exec.state.runs["out"].error
+    );
+    assert_eq!(exec.state.runs["out"].attempt, 2, "the I/O failure was retried");
+    assert_eq!(exec.state.dispatches, 3, "in + out attempt1 + out attempt2");
+    let evs = store.read_events(&project.id).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "node.retrying"), "{evs:?}");
+    assert_eq!(artifact_text(&store, &project.id, "out-2.md"), "正文内容");
+    assert!(exec.state.completed);
+}
+
+/// R6: an event-write failure inside the `bot_pool` worker loop aborts the pool with a retryable
+/// `NodeFail` -> the reducer retries the whole pool, and the retry re-charges `Fanout` (R8).
+/// Write #6 is the first worker's `node.pool_worker` append (the one-shot fault seam).
+#[test]
+fn pool_mid_loop_event_failure_retries_the_pool_and_recharges_fanout() {
+    let dir = temp_dir("pool-event-fail");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone()];
+    let project = create_project(&store, project_draft(ids.clone()), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeConcat, json!({}), "写一份 README"),
+    );
+    let runner = PoolRunner::new(
+        vec![(&b1.id, Ok(&reply("甲"))), (&b2.id, Ok(&reply("乙")))],
+        "unused",
+    );
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    // appends before the fault: project.started(1), node.dispatched in(2), node.completed in(3),
+    // node.dispatched pool(4), node.artifact pool-<b1>-1(5), node.pool_worker b1(6) <- fails
+    exec.fail_event_write_at(6);
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.completed, "{:?}", exec.state.runs["pool"]);
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Done);
+    assert_eq!(exec.state.runs["pool"].attempt, 2, "the pool was retried as a whole");
+    assert_eq!(
+        runner.bot_ids(),
+        vec![b1.id.clone(), b1.id.clone(), b2.id.clone()],
+        "attempt 1 died after the first worker; attempt 2 re-dispatched both"
+    );
+    // in(1) + attempt1(pool 1 + extra 1) + attempt2(pool 1 + extra 1) + merge(1) + out(1) = 7
+    assert_eq!(exec.state.dispatches, 7, "the retry re-charged Fanout");
+    let evs = store.read_events(&project.id).unwrap();
+    let retry = evs
+        .iter()
+        .find(|e| e.kind == "node.retrying")
+        .expect("node.retrying");
+    assert_eq!(retry.text.as_deref(), Some("injected event write failure"), "{retry:?}");
+    assert_eq!(
+        evs.iter().filter(|e| e.kind == "node.pool_worker").count(),
+        2,
+        "attempt 2 logged both workers"
+    );
+}
+
+/// R5b (overrun): raising the budget while the project is paused over its cap keeps the cap at
+/// least at `dispatches` — an overrun (dispatches 5, cap 3) raised to 4 gives cap 5, not 4.
+#[test]
+fn raising_the_budget_over_an_overrun_keeps_the_cap_above_dispatches() {
+    let dir = temp_dir("budget-overrun");
+    let store = Store::new(&dir);
+    let mut ids = Vec::new();
+    for (i, name) in ["甲", "乙", "丙", "丁"].iter().enumerate() {
+        ids.push(create_bot(&store, bot_draft(name, BotRole::Worker), 1_000 + i as i64).unwrap().id);
+    }
+    let project = create_project(&store, project_draft(vec![ids[0].clone()]), 2_000).unwrap();
+    set_graph(&store, &project.id, pool_graph(&ids, NodeKind::MergeConcat, json!({}), "写一份 README"));
+    update_project(
+        &store,
+        &project.id,
+        ProjectPatch { max_dispatches: Some(3), ..Default::default() },
+        2_100,
+    )
+    .unwrap();
+    let runner = PoolRunner::new(vec![], &reply("同一份"));
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.paused);
+    assert_eq!(exec.state.dispatches, 5, "in(1) + pool(1) + 3 extra workers");
+    assert_eq!(exec.state.max_dispatches, 3, "the fan-out overran the cap of 3");
+
+    // raise 3 -> 4 without resuming: the cap must not drop below what was already dispatched
+    update_project(
+        &store,
+        &project.id,
+        ProjectPatch { max_dispatches: Some(4), ..Default::default() },
+        3_500,
+    )
+    .unwrap();
+    let mut exec2 = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    assert_eq!(exec2.state.budget_window, 4, "the new window size is adopted");
+    assert_eq!(exec2.state.max_dispatches, 5, "raising the budget keeps the cap >= dispatches");
+    assert!(exec2.state.paused, "still paused: 5 dispatches are already spent");
+    exec2.resume(4_000, &runner).unwrap();
+    assert_eq!(exec2.state.max_dispatches, 9, "dispatches(5) + window(4)");
+    assert!(exec2.state.completed);
+    assert_eq!(exec2.state.dispatches, 7, "in + pool + 3 extra + merge + out");
+}

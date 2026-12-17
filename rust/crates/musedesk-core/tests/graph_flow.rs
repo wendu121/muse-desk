@@ -750,6 +750,24 @@ fn store_roundtrip() {
     let underscore = store.write_artifact("p1", "_", 1, "x").unwrap();
     assert_ne!(empty_name, underscore, "empty id vs literal `_`");
     assert_eq!(underscore.file_name().unwrap(), "_-1.md", "a clean `_` id keeps its plain name");
+    // P7: the suffix is the full 64-bit FNV-1a (16 hex chars), not a truncated 32-bit one
+    let hash_part = slash_name
+        .trim_end_matches("-1.md")
+        .trim_start_matches("t1-a_b-")
+        .to_string();
+    assert_eq!(hash_part.len(), 16, "full 64-bit hash suffix: {slash_name}");
+    assert!(
+        hash_part.chars().all(|c| c.is_ascii_hexdigit()),
+        "hash suffix is hex: {slash_name}"
+    );
+    let empty_file = empty_name.file_name().unwrap().to_string_lossy().to_string();
+    assert_eq!(empty_file.len(), 1 + 16 + 5, "_<16hex>-1.md: {empty_file}");
+    assert!(
+        empty_file.starts_with('_')
+            && empty_file.ends_with("-1.md")
+            && empty_file[1..17].chars().all(|c| c.is_ascii_hexdigit()),
+        "empty id hashes to _<16hex>: {empty_file}"
+    );
 
     store.write_summary("p1", "- 完成 T1").unwrap();
     let summary = std::fs::read_to_string(store.project_dir("p1").join("summary.md")).unwrap();
@@ -800,7 +818,7 @@ fn catalog_covers_every_kind_and_mirrors_ports() {
         assert!(!info.label.is_empty());
     }
 
-    // the executor handles exactly these ten kinds today (P6 added pool + merges + branch/transform)
+    // P7: every kind in the palette now has an execution path (14 of 14)
     let exec: Vec<&str> = cat
         .iter()
         .filter(|c| c.executable)
@@ -810,24 +828,28 @@ fn catalog_covers_every_kind_and_mirrors_ports() {
         exec,
         vec![
             "input_text",
+            "input_file",
             "bot_chat",
             "bot_pool",
             "merge_concat",
             "merge_vote",
             "merge_judge",
             "branch_if",
+            "loop_map",
             "human_gate",
             "transform",
-            "output_file"
+            "output_file",
+            "trigger_schedule",
+            "subgraph"
         ]
     );
-    // the four kinds still unimplemented stay visible in the palette but marked
+    // nothing is left marked "执行器未支持"
     let inert: Vec<&str> = cat
         .iter()
         .filter(|c| !c.executable)
         .map(|c| c.kind.as_str())
         .collect();
-    assert_eq!(inert, vec!["input_file", "loop_map", "trigger_schedule", "subgraph"]);
+    assert!(inert.is_empty(), "{inert:?}");
 
     let bot = cat.iter().find(|c| c.kind == "bot_chat").unwrap();
     assert_eq!(bot.label, "Bot 对话");

@@ -7,11 +7,14 @@
 //! - `RunNode`    -> cache lookup -> `NodeCached`; otherwise `NodeRunner::run` -> `NodeCompleted`
 //!   or `NodeFailed` (the reducer decides retry vs. fail and may queue follow-up commands)
 //!
-//! Pure node kinds (`InputText`, `OutputFile`, `MergeConcat`, `MergeVote`, `MergeJudge`,
-//! `BranchIf`, `Transform`) are evaluated here without a runner; `BotChat` builds the layered
-//! prompt via `assemble_prompt` and hands it to the runner, then parses the `## ARTIFACT`
-//! contract from the reply. `BotPool` fans the task out to every configured bot — one `BotChat`
-//! dispatch per bot, sequentially — and emits the collected candidates as JSON for a merge node.
+//! Pure node kinds (`InputText`, `InputFile`, `OutputFile`, `MergeConcat`, `MergeVote`,
+//! `MergeJudge`, `BranchIf`, `Transform`, `LoopMap`, `TriggerSchedule`) are evaluated here
+//! without a runner; `BotChat` builds the layered prompt via `assemble_prompt` and hands it to
+//! the runner, then parses the `## ARTIFACT` contract from the reply. `BotPool` fans the task out
+//! to every configured bot — one `BotChat` dispatch per bot, sequentially — and emits the
+//! collected candidates as JSON for a merge node. `MergeJudge` with `config.judgeBotId`
+//! dispatches that judge bot over the candidates; `Subgraph` runs the referenced project in a
+//! fresh nested executor and forwards its sink output.
 //!
 //! Everything is synchronous: the Tauri shell runs `Executor` inside `spawn_blocking` and
 //! implements `NodeRunner` with a blocking bridge over `eval_with_callback`.
@@ -133,7 +136,18 @@ pub struct Executor {
     pub notifications: Vec<(String, String)>,
     now: i64,
     event_seq: u64,
+    /// Subgraph nesting level (0 = top-level). A `Subgraph` node runs a fresh nested executor
+    /// with `depth + 1`; at `MAX_SUBGRAPH_DEPTH` the node fails as a config error.
+    depth: u32,
+    /// Test seam (R6): total event appends attempted by this executor.
+    event_writes: u32,
+    /// Test seam (R6): 1-based index of the event append that fails once (`None` = no fault).
+    event_fail_at: Option<u32>,
 }
+
+/// A `Subgraph` node may nest at most this many levels deep (A → B → C); a deeper or cyclic
+/// reference fails as a deterministic config error instead of recursing forever.
+const MAX_SUBGRAPH_DEPTH: u32 = 3;
 
 impl Executor {
     pub fn new(store: Store, project: Project, bots: Vec<Bot>) -> Self {
@@ -154,7 +168,43 @@ impl Executor {
             notifications: Vec::new(),
             now: 0,
             event_seq,
+            depth: 0,
+            event_writes: 0,
+            event_fail_at: None,
         }
+    }
+
+    /// Fresh executor for a `Subgraph` node: no state / cache inherited from a previous
+    /// invocation of the referenced project, and `depth` incremented for the recursion guard.
+    fn nested(store: Store, project: Project, bots: Vec<Bot>, depth: u32) -> Self {
+        let salt = role_salt(&bots);
+        let state = GraphState::new(&project.id, &project.graph, project.max_dispatches, &salt);
+        let event_seq = store
+            .read_events(&project.id)
+            .map(|evs| evs.len() as u64)
+            .unwrap_or(0);
+        Self {
+            store,
+            project,
+            state,
+            bots,
+            cache: BTreeMap::new(),
+            notifications: Vec::new(),
+            now: 0,
+            event_seq,
+            depth,
+            event_writes: 0,
+            event_fail_at: None,
+        }
+    }
+
+    /// Test seam (R6): fail the `n`-th event append from now (1-based) once with
+    /// `"injected event write failure"`, then behave normally. Used to pin what a mid-loop
+    /// event-write failure does to a `bot_pool` (whole pool retried, `Fanout` re-charged).
+    #[doc(hidden)]
+    pub fn fail_event_write_at(&mut self, n: u32) {
+        self.event_writes = 0;
+        self.event_fail_at = Some(n);
     }
 
     pub fn store(&self) -> &Store {
@@ -192,8 +242,11 @@ impl Executor {
             st.budget_window = project.max_dispatches;
             st.max_dispatches = if project.max_dispatches > old_window {
                 // R5b: raising the budget never shrinks the cap — a cap a `Resume` already
-                // extended (window 3, cap 8 after a resume at 5) keeps its headroom
-                st.max_dispatches.max(project.max_dispatches)
+                // extended (window 3, cap 8 after a resume at 5) keeps its headroom; the clamp
+                // at `dispatches` keeps the cap above an overrun the project already made
+                st.max_dispatches
+                    .max(project.max_dispatches)
+                    .max(st.dispatches)
             } else {
                 // lowering the budget adopts the smaller cap, never below what was dispatched
                 st.dispatches.max(project.max_dispatches)
@@ -304,16 +357,27 @@ impl Executor {
             return self.chain(follow, runner);
         }
 
-        // 2. execute: pure kinds compute locally, BotPool fans out, everything else is a runner call
+        // 2. execute: pure kinds compute locally, BotPool fans out, MergeJudge with a judge bot
+        // dispatches that bot, Subgraph runs a nested project, everything else is a runner call
         let outcome: Result<Value, NodeFail> = match kind {
             NodeKind::InputText
             | NodeKind::OutputFile
             | NodeKind::MergeConcat
             | NodeKind::MergeVote
-            | NodeKind::MergeJudge
             | NodeKind::BranchIf
-            | NodeKind::Transform => self.run_pure(node_id, kind, inputs, attempt),
+            | NodeKind::Transform
+            | NodeKind::InputFile
+            | NodeKind::LoopMap
+            | NodeKind::TriggerSchedule => self.run_pure(node_id, kind, inputs, attempt),
+            NodeKind::MergeJudge => {
+                if self.judge_bot_id(node_id).is_some() {
+                    self.run_judge(node_id, inputs, attempt, runner)
+                } else {
+                    self.run_pure(node_id, kind, inputs, attempt)
+                }
+            }
             NodeKind::BotPool => self.run_pool(node_id, inputs, attempt, runner),
+            NodeKind::Subgraph => self.run_subgraph(node_id, inputs, attempt, runner),
             _ => match self.build_request(node_id, kind, inputs, attempt) {
                 Ok(req) => runner
                     .run(&req)
@@ -495,24 +559,7 @@ impl Executor {
                 // R2: a port value only wins if it actually yields text; an object without
                 // `out`/`text` (or with an empty one) falls back to `config.criteria` instead of
                 // silently scoring every candidate 0.
-                let from_port: Option<String> = match inputs.get("criteria") {
-                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-                    Some(Value::Object(o)) => {
-                        // R9: `out: null` / `out: ""` falls through to `text`
-                        let pick = |k: &str| {
-                            o.get(k).map(value_to_text).filter(|s| !s.trim().is_empty())
-                        };
-                        pick("out").or_else(|| pick("text"))
-                    }
-                    _ => None,
-                };
-                let criteria = from_port.unwrap_or_else(|| {
-                    node.config
-                        .get("criteria")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                });
+                let criteria = self.judge_criteria(node, inputs);
                 let keys = split_keywords(&criteria);
                 // deterministic scoring: how many criteria keywords each reply mentions
                 let scored: Vec<(String, String, usize)> = picked
@@ -556,10 +603,11 @@ impl Executor {
                 let actual = if field.is_empty() {
                     raw.trim().to_string()
                 } else {
-                    // `field` reads a key out of the JSON input; non-JSON input yields ""
+                    // `field` reads a key out of the JSON input; a dotted path walks nested
+                    // objects (`data.verdict`); non-JSON input yields ""
                     serde_json::from_str::<Value>(&raw)
                         .ok()
-                        .and_then(|v| v.get(&field).cloned())
+                        .and_then(|v| lookup_field(&v, &field).cloned())
                         .map(|v| value_to_text(&v).trim().to_string())
                         .unwrap_or_default()
                 };
@@ -587,7 +635,21 @@ impl Executor {
                         .unwrap_or_else(|_| json!({ "text": raw }));
                     return Ok(json!({ "out": parsed }));
                 }
-                let filled = template.replace("{{in}}", &raw);
+                // P7: `{{in}}` stays the raw substitution (numbers / JSON fragments in value
+                // position); `{{in_str}}` escapes the input for a JSON string literal and
+                // `{{in_json}}` embeds it as one JSON value (parsed JSON, else a quoted string)
+                let in_str = {
+                    let quoted = serde_json::to_string(&raw).unwrap_or_else(|_| "\"\"".into());
+                    quoted[1..quoted.len().saturating_sub(1)].to_string()
+                };
+                let in_json = match serde_json::from_str::<Value>(raw.trim()) {
+                    Ok(v) => v.to_string(),
+                    Err(_) => serde_json::to_string(&raw).unwrap_or_else(|_| "\"\"".into()),
+                };
+                let filled = template
+                    .replace("{{in_json}}", &in_json)
+                    .replace("{{in_str}}", &in_str)
+                    .replace("{{in}}", &raw);
                 let parsed: Value = serde_json::from_str(&filled).map_err(|e| {
                     NodeFail::config(format!(
                         "transform: template is not valid JSON after substitution: {e}"
@@ -595,10 +657,337 @@ impl Executor {
                 })?;
                 Ok(json!({ "out": parsed }))
             }
+            NodeKind::InputFile => {
+                let rel = node
+                    .config
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if rel.is_empty() {
+                    return Err(NodeFail::config(format!(
+                        "input_file {node_id}: config.path is required"
+                    )));
+                }
+                let path = self
+                    .resolve_project_path(&rel)
+                    .map_err(|e| NodeFail::config(format!("input_file {node_id}: {e}")))?;
+                // an I/O failure stays retryable (the file may be written by another process)
+                let text = std::fs::read_to_string(&path).map_err(|e| {
+                    NodeFail::retryable(format!("input_file {node_id}: cannot read {rel}: {e}"))
+                })?;
+                Ok(json!({ "out": text, "path": rel, "bytes": text.len() }))
+            }
+            NodeKind::LoopMap => {
+                let items: Vec<Value> = match inputs.get("list") {
+                    Some(Value::Array(a)) => a.clone(),
+                    Some(Value::String(s)) => match serde_json::from_str::<Value>(s.trim()) {
+                        Ok(Value::Array(a)) => a,
+                        _ => {
+                            return Err(NodeFail::config(format!(
+                                "loop_map {node_id}: list input must be a JSON array"
+                            )))
+                        }
+                    },
+                    Some(Value::Null) | None => Vec::new(),
+                    Some(other) => {
+                        return Err(NodeFail::config(format!(
+                            "loop_map {node_id}: list input must be a JSON array, got {other}"
+                        )))
+                    }
+                };
+                let max_items = node
+                    .config
+                    .get("maxItems")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .max(1) as usize;
+                let port_tpl = inputs.get("template").map(value_to_text).unwrap_or_default();
+                let template = if !port_tpl.trim().is_empty() {
+                    port_tpl
+                } else {
+                    node.config
+                        .get("template")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{{item}}")
+                        .to_string()
+                };
+                let truncated = items.len() > max_items;
+                let out: Vec<String> = items
+                    .iter()
+                    .take(max_items)
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let text = match item {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        let item_json = match item {
+                            Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
+                            other => other.to_string(),
+                        };
+                        template
+                            .replace("{{item_json}}", &item_json)
+                            .replace("{{item}}", &text)
+                            .replace("{{index}}", &i.to_string())
+                    })
+                    .collect();
+                Ok(json!({ "out": out, "count": out.len(), "truncated": truncated }))
+            }
+            NodeKind::TriggerSchedule => {
+                let cron = node
+                    .config
+                    .get("cron")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                // there is no scheduler daemon in the executor: the node fires when the graph is
+                // driven (`start` / `resume`) and emits the trigger timestamp for downstream nodes
+                Ok(json!({ "out": self.now.to_string(), "firedAt": self.now, "cron": cron }))
+            }
             other => Err(NodeFail::config(format!(
                 "node kind not handled by run_pure: {other:?}"
             ))),
         }
+    }
+
+    /// `config.path` of an `input_file` node: relative to the project directory, no absolute
+    /// path, no `..` / prefix component — a graph cannot read outside its own project dir.
+    fn resolve_project_path(&self, rel: &str) -> Result<PathBuf, String> {
+        use std::path::Component;
+        let p = std::path::Path::new(rel);
+        if p.is_absolute() {
+            return Err(format!("path {rel} must be relative to the project directory"));
+        }
+        for comp in p.components() {
+            match comp {
+                Component::Normal(_) | Component::CurDir => {}
+                _ => return Err(format!("path {rel} must stay inside the project directory")),
+            }
+        }
+        Ok(self.store.project_dir(&self.project.id).join(p))
+    }
+
+    /// The judge bot configured on a `merge_judge` node (`config.judgeBotId` / `judge_bot_id`),
+    /// if any — when present the node dispatches that bot instead of keyword scoring.
+    fn judge_bot_id(&self, node_id: &str) -> Option<String> {
+        let node = self.project.graph.nodes.iter().find(|n| n.id == node_id)?;
+        node.config
+            .get("judgeBotId")
+            .or_else(|| node.config.get("judge_bot_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// `merge_judge` criteria: a non-empty `criteria` port string wins, an object contributes
+    /// its `out` field falling through to `text` (each filtered on non-blank text), otherwise
+    /// `config.criteria`. Shared by keyword scoring and the judge-bot path.
+    fn judge_criteria(&self, node: &musedesk_core::domain::Node, inputs: &BTreeMap<String, Value>) -> String {
+        let from_port: Option<String> = match inputs.get("criteria") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(Value::Object(o)) => {
+                // R9: `out: null` / `out: ""` falls through to `text`
+                let pick = |k: &str| o.get(k).map(value_to_text).filter(|s| !s.trim().is_empty());
+                pick("out").or_else(|| pick("text"))
+            }
+            _ => None,
+        };
+        from_port.unwrap_or_else(|| {
+            node.config
+                .get("criteria")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
+    }
+
+    /// `merge_judge` with `config.judgeBotId`: dispatches the judge bot over the candidates
+    /// (task = criteria + numbered candidates) and uses its reply — a 1-based candidate number —
+    /// as the winner. A missing / unknown / disabled judge bot is a config error (no retry); a
+    /// judge reply without a usable number is retryable.
+    fn run_judge<R: NodeRunner>(
+        &mut self,
+        node_id: &str,
+        inputs: &BTreeMap<String, Value>,
+        attempt: u32,
+        runner: &R,
+    ) -> Result<Value, NodeFail> {
+        let node = self
+            .project
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
+        let bid = self.judge_bot_id(node_id).unwrap_or_default();
+        let bot = self
+            .bots
+            .iter()
+            .find(|b| b.id == bid)
+            .cloned()
+            .ok_or_else(|| NodeFail::config(format!("merge_judge {node_id}: unknown judge bot {bid}")))?;
+        if !bot.enabled {
+            return Err(NodeFail::config(format!(
+                "merge_judge {node_id}: judge bot {bid} is disabled"
+            )));
+        }
+        let picked = candidate_texts(inputs.get("candidates"));
+        if picked.is_empty() {
+            return Err(NodeFail::config(format!(
+                "merge_judge {node_id}: no usable candidates ({} received, all failed or empty)",
+                candidate_count(inputs.get("candidates"))
+            )));
+        }
+        let criteria = self.judge_criteria(&node, inputs);
+        let keys = split_keywords(&criteria);
+        let mut task = String::from("你是评审。根据下面的评审标准，从候选中选出最好的一份。\n");
+        if !criteria.trim().is_empty() {
+            task.push_str(&format!("评审标准：{}\n", criteria.trim()));
+        }
+        task.push_str("候选：\n");
+        for (i, (b, text)) in picked.iter().enumerate() {
+            let who = if b.is_empty() { "-" } else { b.as_str() };
+            task.push_str(&format!("{}. [{}] {}\n", i + 1, who, text));
+        }
+        task.push_str(&format!(
+            "只回复入选候选的编号（1 到 {} 之间的一个整数），不要解释。",
+            picked.len()
+        ));
+        let mut judge_inputs: BTreeMap<String, Value> = BTreeMap::new();
+        judge_inputs.insert("task".into(), Value::String(task));
+        let req = self.chat_request_for(node_id, &node.title, &node.config, &judge_inputs, attempt, &bot);
+        let out = runner.run(&req).map_err(NodeFail::retryable)?;
+        let value = self
+            .finalize_reply(node_id, None, attempt, out)
+            .map_err(NodeFail::retryable)?;
+        let body = value.get("out").and_then(Value::as_str).unwrap_or("").to_string();
+        let choice = parse_choice(&body, picked.len()).ok_or_else(|| {
+            NodeFail::retryable(format!(
+                "merge_judge {node_id}: judge bot {bid} did not name a candidate number (1..={}): {:?}",
+                picked.len(),
+                body.chars().take(120).collect::<String>()
+            ))
+        })?;
+        let idx = choice - 1;
+        let scores: Vec<Value> = picked
+            .iter()
+            .enumerate()
+            .map(|(i, (b, text))| {
+                let lower = text.to_lowercase();
+                let hits = keys.iter().filter(|k| lower.contains(k.as_str())).count();
+                json!({ "botId": b, "score": hits, "choice": i + 1 })
+            })
+            .collect();
+        Ok(json!({
+            "out": picked[idx].1,
+            "choice": choice,
+            "judge": bot.id,
+            "score": scores[idx]["score"],
+            "keywords": keys,
+            "scores": scores,
+        }))
+    }
+
+    /// `Subgraph`: runs the referenced project's graph in a fresh nested executor (fresh state
+    /// and cache, depth + 1) and forwards its sink output on `out`. The child's dispatches are
+    /// charged to the parent's budget via `Fanout` (the parent already paid 1 for this node).
+    fn run_subgraph<R: NodeRunner>(
+        &mut self,
+        node_id: &str,
+        _inputs: &BTreeMap<String, Value>,
+        _attempt: u32,
+        runner: &R,
+    ) -> Result<Value, NodeFail> {
+        let node = self
+            .project
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
+        let pid = node
+            .config
+            .get("projectId")
+            .or_else(|| node.config.get("project_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| NodeFail::config(format!("subgraph {node_id}: config.projectId is required")))?
+            .to_string();
+        if pid == self.project.id {
+            return Err(NodeFail::config(format!(
+                "subgraph {node_id}: project {pid} cannot reference itself"
+            )));
+        }
+        if self.depth >= MAX_SUBGRAPH_DEPTH {
+            return Err(NodeFail::config(format!(
+                "subgraph {node_id}: nesting deeper than {MAX_SUBGRAPH_DEPTH} levels (project {pid})"
+            )));
+        }
+        let child_project = self.store.load_project(&pid).map_err(|e| {
+            NodeFail::config(format!("subgraph {node_id}: cannot load project {pid}: {e}"))
+        })?;
+        let mut child = Executor::nested(self.store.clone(), child_project, self.bots.clone(), self.depth + 1);
+        child.start(self.now, runner).map_err(NodeFail::retryable)?;
+        if child.state.dispatches > 0 {
+            let (st, _) = reduce_graph(
+                &self.project.graph,
+                &self.state,
+                &GraphInput::Fanout {
+                    node_id: node_id.to_string(),
+                    extra: child.state.dispatches,
+                    now: self.now,
+                },
+            );
+            self.state = st;
+        }
+        if child.state.failed {
+            return Err(NodeFail::retryable(format!(
+                "subgraph {node_id}: project {pid} failed ({} dispatch(es))",
+                child.state.dispatches
+            )));
+        }
+        if !child.state.completed {
+            return Err(NodeFail::config(format!(
+                "subgraph {node_id}: project {pid} did not complete (paused / waiting for a human decision)"
+            )));
+        }
+        // sink outputs: one sink -> its `out` port value; several -> { sinkId: out }
+        let sinks: Vec<String> = child
+            .project
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| !child.project.graph.edges.iter().any(|e| e.from.node == n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        let sink_value = |id: &str| -> Value {
+            let out = child
+                .state
+                .runs
+                .get(id)
+                .and_then(|r| r.output.clone())
+                .unwrap_or(Value::Null);
+            match out {
+                Value::Object(ref m) if m.contains_key("out") => m.get("out").cloned().unwrap_or(Value::Null),
+                other => other,
+            }
+        };
+        let out = if sinks.len() == 1 {
+            sink_value(&sinks[0])
+        } else {
+            let mut m = serde_json::Map::new();
+            for s in &sinks {
+                m.insert(s.clone(), sink_value(s));
+            }
+            Value::Object(m)
+        };
+        Ok(json!({ "out": out, "projectId": pid, "dispatches": child.state.dispatches }))
     }
 
     /// `BotPool`: fans the node's task out to every configured bot (one `BotChat` dispatch per
@@ -979,6 +1368,12 @@ impl Executor {
         bot_id: Option<String>,
         text: Option<String>,
     ) -> Result<(), String> {
+        self.event_writes += 1;
+        if self.event_fail_at == Some(self.event_writes) {
+            // test seam: fail this one append, then behave normally
+            self.event_fail_at = None;
+            return Err("injected event write failure".into());
+        }
         self.event_seq += 1;
         let ev = ProjectEvent {
             id: format!("ev-{}-{}", self.project.id, self.event_seq),
@@ -1019,6 +1414,39 @@ fn value_to_text(v: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+/// Reads `field` out of a JSON value: an exact top-level key wins, otherwise a dotted path
+/// (`data.verdict`) walks nested objects; a missing / non-object segment yields `None`.
+fn lookup_field<'a>(v: &'a Value, field: &str) -> Option<&'a Value> {
+    if let Some(hit) = v.get(field) {
+        return Some(hit);
+    }
+    let mut cur = v;
+    for seg in field.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+/// First run of ASCII digits in a judge reply, accepted when it is a 1-based candidate number
+/// (`1..=n`). `"2"` -> 2, `"方案2更好"` -> 2, `"0"` / `"9"` / `"没有"` -> None.
+fn parse_choice(body: &str, n: usize) -> Option<usize> {
+    let mut num: Option<usize> = None;
+    for c in body.chars() {
+        if let Some(d) = c.to_digit(10) {
+            num = Some(num.unwrap_or(0).saturating_mul(10).saturating_add(d as usize));
+        } else if num.is_some() {
+            break;
+        }
+    }
+    match num {
+        Some(k) if (1..=n).contains(&k) => Some(k),
+        _ => None,
     }
 }
 

@@ -29,20 +29,11 @@ pub struct NodeKindInfo {
 }
 
 /// Kinds the executor (or the reducer, for `HumanGate`) actually handles today.
+/// P7: every kind in the palette has an execution path — pure nodes, BotChat, BotPool, the merge
+/// nodes (keyword or `judgeBotId`), branch/transform, `input_file` / `loop_map` /
+/// `trigger_schedule`, `subgraph`, and `HumanGate` (reducer-driven).
 pub fn is_executable(kind: NodeKind) -> bool {
-    matches!(
-        kind,
-        NodeKind::InputText
-            | NodeKind::OutputFile
-            | NodeKind::BotChat
-            | NodeKind::BotPool
-            | NodeKind::MergeConcat
-            | NodeKind::MergeVote
-            | NodeKind::MergeJudge
-            | NodeKind::BranchIf
-            | NodeKind::Transform
-            | NodeKind::HumanGate
-    )
+    NodeKind::ALL.contains(&kind)
 }
 
 fn label(kind: NodeKind) -> &'static str {

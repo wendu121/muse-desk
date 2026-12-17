@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev7: rev6-suggestions) -->
+<!-- reviewed-by: independent-subagent (rev8: p7-gap-close) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -437,3 +437,83 @@ node scripts/ui_smoke.mjs
 - **`OutputFile` I/O 仍 retryable、无测试**：代码确认经 `From<String>` 走 retryable（`:431/:436`），需磁盘故障注入才能测，`VERIFICATION.md` 已列缺口。
 - **`cargo build -p musedesk-desktop` 未复跑**：本轮改动不含 `apps/desktop` 与 `musedesk-desktop` 源码，且 `cargo test` 已重编 core/runtime；VERIFICATION 的 EXIT=0 未独立验证。
 - **剩余残余（同 rev6，均非阻断）**：R6（循环内事件写失败整池重试、无独立断言）、R8（全失败重试重计 `Fanout`，只钉现状）、R4（`role_salt` 4 元组旧 state/cache 失效，已记录）、`safe_component` 2^-32 级 hash 碰撞、以及 P6 既有缺口（顺序扇出、真壳未端到端实跑多 Bot 图、vote 严格相等、branch_if 单层键、transform 不转义、4 种 inert kind、候选整体进 state/cache）——本轮均未触碰，保持如实记录。
+
+## § rev8 — P7 缺口补齐复审（PASS）
+
+**结论：PASS。** 本轮 8 个文件的改动（+898/−73）我逐 hunk 读过，`VERIFICATION.md` P7 节与 `rust/README.md` P7 节的关键错误串、公式、计数与实现逐条对得上；4 个对照实验（E6 / E11 / E13 / E14）用 `/tmp` 备份还原复现，输出与 VERIFICATION 表逐字一致，还原后 `sha256sum` + `cmp` 字节一致、`git diff --stat` 与复审开始时完全相同。未发现阻断或中等缺陷；新发现均为非阻断观察（占位符二次替换、`input_file` 端口类型限制、`subgraph` 覆盖子项目持久化状态等）。本轮只改了 `REVIEW.md`（首行标记 + 本段），未 `git add` / `commit` / `push`。
+
+### 实测（本轮独立跑的）
+
+```
+cd "E:/第二电脑/Muse desk/muse-desk/rust"
+cargo test --offline -p musedesk-core -p musedesk-runtime \
+  --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"' \
+  > /tmp/rev8_test.log 2>&1; echo EXIT=$?
+→ EXIT=0
+  graph_flow 25 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 /
+  p6_pool 22 / p7_kinds 9 / runtime_flow 10  = 106 passed, 0 failed
+
+node scripts/ui_smoke.mjs | tail -3
+→ "103 passed, 0 failed, 103 total"  EXIT=0
+
+cargo build -p musedesk-desktop --offline --config '…tuna…' | tail -3
+→ Finished `dev` profile … in 1m 09s   EXIT=0（顺带复跑，与 VERIFICATION 一致）
+```
+
+计数与 VERIFICATION 一致：106 = 25+23+13+4+22+9+10（P6 时 92，+5 p6_pool、+9 p7_kinds）。`p7_kinds.rs` 9 个测试名都在（input_file / loop_map / trigger / subgraph ×3 / judge_bot / transform_escapes / branch_if）；`p6_pool.rs` 新增 5 个（merge no-candidates 三兄弟、bot_chat config、OutputFile I/O retryable、R6 池内事件失败、R5b overrun）。
+
+### 对照抽查（E6 / E11 / E13 / E14 复现，逐字对上）
+
+备份与起始哈希：`executor.rs` = `4cb6c8bbdc01ff7d9df63a1dbd8766a534e2fda85fe9c7778578c1aca0117a2d`，`store.rs` = `56e06bad0fb063351df7290f4602e419f382610d2176430503e895e9a309d4eb`，`catalog.rs` = `fedca274059392e4c1abc3da27635c4ab3e64fdabe19e71ac4606a381361625f`（与 VERIFICATION 记的 `4cb6c8bb…` / `56e06bad…` / `fedca274…` 前缀一致）。
+
+- **E6（input_file `..` 守卫）**：删掉 `resolve_project_path` 的 components 循环 →
+  `cargo test … -p musedesk-runtime --test p7_kinds input_file` → **FAILED**
+  `panicked at crates\musedesk-runtime\tests\p7_kinds.rs:207:9: assertion left == right failed: dotdot: no retry attempt was started  left: 2  right: 1`
+  与 VERIFICATION 表一致（`:207` / `dotdot: no retry attempt was started` / 2 vs 1）。还原后 `sha256sum` = `4cb6c8bb…`、`cmp` 字节一致。
+- **E11（judgeBotId 路由）**：`if self.judge_bot_id(node_id).is_some()` → `if false && …` →
+  `… --test p7_kinds judge_bot` → **FAILED**
+  `panicked at crates\musedesk-runtime\tests\p7_kinds.rs:536:5: assertion left == right failed  left: Null  right: 2`
+  与表一致。还原后 `4cb6c8bb…`、`cmp` 字节一致。
+- **E13（branch_if 点路径）**：`lookup_field(&v, &field)` → `v.get(&field)` →
+  `… --test p7_kinds branch_if_follows` → **FAILED**
+  `panicked at crates\musedesk-runtime\tests\p7_kinds.rs:700:5: assertion left == right failed: the dotted path matches  left: Skipped  right: Done`
+  与表一致。还原后 `4cb6c8bb…`、`cmp` 字节一致。
+- **E14（safe_component 16 hex）**：`store.rs` 两处 `{:016x}` → `{:08x}` + `as u32` →
+  `cargo test … -p musedesk-core --test graph_flow store_roundtrip` → **FAILED**
+  `panicked at crates\musedesk-core\tests\graph_flow.rs:758:5: assertion left == right failed: full 64-bit hash suffix: t1-a_b-0468cf61-1.md  left: 8  right: 16`
+  与表一致（连 `t1-a_b-0468cf61-1.md` 都相同）。还原后 `store.rs` = `56e06bad…`、`cmp` 字节一致。
+
+另：把 VERIFICATION 表里 E1/E2/E4/E5/E6/E13/E14 的行号与源码断言行对了一遍——`p6_pool.rs:1251 / 1298 / 1383 / 1448`、`p7_kinds.rs:207 / 700`、`graph_flow.rs:758` 全部命中对应断言（不是抄错的行号）。E10（栈溢出）未复跑（会让测试进程以 0xC00000FD 崩掉，风险高）；其守卫本身由 `subgraph_mutual_recursion_stops_at_the_depth_limit` 通过 + 代码 `depth >= MAX_SUBGRAPH_DEPTH`（`executor.rs:920`）双重支撑。
+
+### 文档核对（逐条对代码）
+
+- `catalog.rs:41` `is_executable = NodeKind::ALL.contains(&kind)`，`domain.rs:93` `ALL: [NodeKind; 14]` → 14/14；`graph_flow.rs:819-852` 断言 14 项可执行 + `inert.is_empty()`。✔
+- `input_file`（`executor.rs:660-681, 757-772`）：错误串逐字一致——`input_file {id}: config.path is required` / `path {rel} must be relative to the project directory` / `path {rel} must stay inside the project directory` / `input_file {id}: cannot read {rel}: {e}`（retryable）；输出 `{ out, path, bytes }`，`bytes = text.len()`（UTF-8 字节数，测试断言一致）。✔
+- `loop_map`（`:682-737`）：`list` 接受数组 / JSON 数组字符串 / `null`；错误串 `loop_map {id}: list input must be a JSON array`；`maxItems` 默认 10、`.max(1)`；模板优先级 port → config → `"{{item}}"`；替换顺序 `{{item_json}}` → `{{item}}` → `{{index}}`；输出 `{ out, count, truncated }`。✔
+- `trigger_schedule`（`:738-748`）：`{ out: now.to_string(), firedAt: now, cron }`。✔
+- `subgraph`（`:898-999`）：`projectId`/`project_id`；自引用 → `cannot reference itself`；`depth >= 3` → `nesting deeper than 3 levels`；`load_project` 失败 → `cannot load project {pid}: …`；`Executor::nested`（fresh `GraphState::new`、空 cache、独立 notifications、`depth+1`）；`Fanout { extra: child.state.dispatches }` 计费；child failed → retryable `subgraph {id}: project {pid} failed ({n} dispatch(es))`；未 completed → config `did not complete (paused / waiting for a human decision)`；单 sink 取 `out` 端口值、多 sink `{sinkId: value}`；输出 `{ out, projectId, dispatches }`。✔
+- `merge_judge` judge bot（`:372-378, 774-897, 1438-1451`）：`judgeBotId`/`judge_bot_id` 非空才路由；unknown/disabled/no-usable-candidates → config；`chat_request_for(node_id, title, config, judge_inputs, attempt, &bot)`（`req.kind = BotChat`、`bot_id`/`account_id`/`prompt` 都填）；`parse_choice` 取首个 ASCII 数字串且 `1..=n`；错误串 `merge_judge {id}: judge bot {bid} did not name a candidate number (1..={n}): "…"`（`{:?}` 引号 + 截断 120 字符）；输出含 `out/choice/judge/score/keywords/scores[{botId,score,choice}]`。✔（`scores[idx]` 安全：`choice` 已由 `parse_choice(body, picked.len())` 夹在 `1..=len`）
+- `transform`（`:626-659`）：`in_json`（解析 JSON 否则 JSON 引号串）→ `in_str`（`to_string` 去首尾引号）→ `in`（raw），顺序与文档一致；`quoted[1..len-1]` 两端必为 ASCII 引号，切片不会 panic。✔
+- `branch_if` 点路径（`:1422-1434`）：先顶层精确键、再按 `.` 逐段走对象、空段返回 `None`。✔
+- R5b（`:243-253`）：`st.max_dispatches.max(project.max_dispatches).max(st.dispatches)` 与文档公式逐字一致；测试场景 dispatches 5 / cap 3 → 上调 4 → cap 5、仍 paused → resume 9。✔
+- R6 测试缝（`:139-145, 205-208, 1364-1390`）：字段 `depth`/`event_writes`/`event_fail_at`，`fail_event_write_at(n)` 清零计数并置 `Some(n)`，`record_event_bot` 第 n 次返回 `Err("injected event write failure")` 并复位。✔
+- `safe_component`（`store.rs:166-179`）：`_{:016x}` / `{out}-{:016x}`，完整 64 位 FNV-1a；`graph_flow.rs:753-770` 断言 16 hex + 空 id 长度 1+16+5。✔
+- `ui_smoke.mjs`：4 个 fixture kind `false → true`；断言改为 0 个 `.reducer-only`。`apps/desktop/ui/app.js:627` 仍按 `info.executable` 加该类，断言不是空转（真回归会数出 14）。✔
+- 计数：`README.md` `graph_flow 25 / p6_pool 22 / p7_kinds 9`、`103 assertions`、`Total Rust tests: 106 (was 92)` 与实测一致。✔
+
+### 新发现的问题 / 观察（均非阻断）
+
+- **占位符二次替换（低，静态分析，未实跑）**：`transform` 是串行 `.replace`（`executor.rs:649-652`），替换进去的内容会被后续 `replace` 再扫一遍。例：输入 `a {{in}} b` + 模板 `{"v":"{{in_str}}"}` → `in_str` 先产出 `a {{in}} b`，随后 `.replace("{{in}}", raw)` 把它扩成 `{"v":"a a {{in}} b b"}`；输入含 `{{in_str}}` 而模板用 `{{in_json}}` 同理。`loop_map`（`:730-733`）同型：item 文本含 `{{index}}`（或 `{{item}}` 出现在 `item_json` 里）会被二次替换。建议单遍扫描替换（或先分段再拼接）。现有测试不覆盖此边界。
+- **`input_file` 出端口是 `file`，几乎接不进任何节点（中低，设计缺口）**：`domain.rs:170` `InputFile => out: File`，而 `graph.rs:113-118` 只对 `Any` 放行类型不等——`file → text/json` 全部被 `validate` 拒。所以 `input_file` 只能接 `output_file.content` / `human_gate.in` / `subgraph.in`，接不了 `transform` / `bot_chat` / `loop_map`。节点本身可执行、测试也绿，但「文件输入」在实际图里基本用不起来；后续可把 `File` 视为 `Text` 兼容或改端口类型。
+- **`subgraph` 覆盖子项目持久化状态 + 每次父运行都重跑子图（低，已部分记录）**：`Executor::nested` 用 `GraphState::new` + 空 cache（`executor.rs:181, 191`），子执行 `advance` 会 `save_project` / `save_state` / `save_cache`（`:322-327`）——一个此前 `Paused`/`Completed` 的子项目被父图一跑就重置成本次结果，`cache.json` 也只写本次内存里的条目。VERIFICATION/README 已写「fresh GraphState、空 cache」「子图失败重试会重新跑整张子图」，但「覆盖子项目 state.json / 状态」这半句没写。非阻断，建议补一句文档。
+- **`input_file` 路径校验是纯词法（低）**：`resolve_project_path` 不 `canonicalize`（`:757-772`），项目目录内若已有指向外部的符号链接会被 `read_to_string` 跟随。图 JSON 本身造不出 symlink，风险低；要更紧可 `canonicalize` 后校验前缀。
+- **`p7_kinds.rs:193` 的 `abs` 用例是 Windows-only 断言（低）**：`/etc/passwd` 在 Windows 上不是绝对路径（components 有 `RootDir` → 走 `must stay inside`），在 Linux/macOS 上是绝对路径 → 实际报 `must be relative to the project directory`，该断言会挂。仓是 Windows 目标，记录即可。
+- **README 两处小误差（低，文档）**：`README.md` P7 节写 `resolve_project_path` 拒绝绝对路径并报 `… must stay inside the project directory`——实际绝对路径报 `must be relative to the project directory`（VERIFICATION 写的是对的）；`loop_map` 写「`list` input must be a JSON array of strings」——实现接受任意 JSON 数组（非字符串元素 `to_string()` 兜底），且非数组分支错误串带 `, got {other}` 后缀（`executor.rs:696`），文档引的精确串少了这段。
+- **`run_judge` 会写 artifact（低，未记录）**：`run_judge` 调 `finalize_reply(node_id, None, attempt, out)`，而 `parse_output_contract` 的 `raw` 是全文（`contract.rs:42`），所以每次裁判调用都会写 `artifacts/<mergeNodeId>-<attempt>.md` 并产生 `node.artifact` 事件。无害（审计痕迹），文档未提。
+- **`subgraph_mutual_recursion` 断言偏弱（低，测试）**：`p7_kinds.rs:476-478` 只断言 `sg.state == Failed`、`attempt >= 1`、`failed`，没有钉 `nesting deeper than 3 levels` 文案和 `attempt == 2`；守卫本身由 E10 的栈溢出反证 + 现有通过兜着。
+- **`run_subgraph` 计费在 `child.start` 之后（极低）**：`executor.rs:925` 先 `child.start(...)?` 再 `Fanout` 计费，若子项目保存/事件 I/O 报错返回 `Err`，子图已花的 dispatches 不会记到父账上。仅 I/O 错误路径，可忽略。
+- **`MAX_SUBGRAPH_DEPTH` 注释与语义（极低）**：注释写「A → B → C」，实际 depth 0/1/2 都能再往下开一层（A→B→C→D，D 的子图节点才报错），多一层，无害。
+- **`catalog.rs:26-27` 字段注释未更新（极低）**：`NodeKindInfo.executable` 的 doc 还只列 P7 之前的 kind（函数注释 `:33-35` 已更新）。
+
+（E10 未复跑、`p7_kinds.rs` 里 `subgraph` 深度/递归相关只做了代码走查；其余 E1–E15 的还原哈希与 `VERIFICATION.md` 末尾记录的 `4cb6c8bb…` / `56e06bad…` / `fedca274…` 一致，本轮我自己复跑的 4 个实验全部字节还原。）
+

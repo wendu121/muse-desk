@@ -160,9 +160,9 @@ fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
 /// `artifacts/` directory) with `_`. Empty input becomes `_`.
 ///
 /// R7: two different raw ids can sanitise to the same string (`a/b` vs `a_b`), so whenever
-/// anything was replaced the result gets a short hash of the original appended
-/// (`a_b-1f2e3d4c`). Clean ids keep their plain name (`out` stays `out`), so existing artifact
-/// file names do not change.
+/// anything was replaced the result gets a hash of the original appended
+/// (`a_b-<16 hex>` = full 64-bit FNV-1a of the raw id). Clean ids keep their plain name
+/// (`out` stays `out`), so existing artifact file names do not change.
 fn safe_component(s: &str) -> String {
     let out: String = s
         .chars()
@@ -170,11 +170,11 @@ fn safe_component(s: &str) -> String {
         .collect();
     if out.is_empty() {
         // R10: a bare `_` would collide with a literal `_` id; the hash keeps them apart
-        format!("_{:08x}", fnv1a64(s.as_bytes()) as u32)
+        format!("_{:016x}", fnv1a64(s.as_bytes()))
     } else if out == s {
         out
     } else {
-        format!("{out}-{:08x}", fnv1a64(s.as_bytes()) as u32)
+        format!("{out}-{:016x}", fnv1a64(s.as_bytes()))
     }
 }
 
