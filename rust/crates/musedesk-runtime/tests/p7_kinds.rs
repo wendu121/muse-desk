@@ -420,6 +420,65 @@ fn subgraph_runs_the_referenced_project_and_charges_its_dispatches() {
     assert!(text.contains("hello world"), "{text}");
 }
 
+/// A child project with **two** sinks (`x` and `y`, both fed by `in`) must run both branches to
+/// `done` and forward `{ sinkId: out }` on the subgraph node's `out` port.
+#[test]
+fn subgraph_with_several_sinks_forwards_an_object_keyed_by_sink_id() {
+    let dir = temp_dir("subgraph-multisink");
+    let store = Store::new(&dir);
+    let child = scratch_project(&store, 2_000);
+    set_graph(
+        &store,
+        &child.id,
+        Graph {
+            nodes: vec![
+                node("in", NodeKind::InputText, json!({ "text": "multi" })),
+                node("x", NodeKind::Transform, json!({ "template": "{\"k\":\"x\",\"v\":\"{{in}}\"}" })),
+                node("y", NodeKind::Transform, json!({ "template": "{\"k\":\"y\",\"v\":\"{{in}}\"}" })),
+            ],
+            edges: vec![
+                edge(("in", "out"), ("x", "in")),
+                edge(("in", "out"), ("y", "in")),
+            ],
+        },
+    );
+    let parent = scratch_project(&store, 2_001);
+    set_graph(
+        &store,
+        &parent.id,
+        Graph {
+            nodes: vec![
+                node("sg", NodeKind::Subgraph, json!({ "projectId": child.id })),
+                node("out", NodeKind::OutputFile, json!({})),
+            ],
+            edges: vec![edge(("sg", "out"), ("out", "content"))],
+        },
+    );
+
+    let runner = ScriptRunner::new(vec![]);
+    let mut exec = exec_for(&store, &parent.id);
+    exec.start(3_000, &runner).unwrap();
+    assert!(
+        exec.state.completed,
+        "sg={:?} dispatches={}",
+        exec.state.runs["sg"],
+        exec.state.dispatches
+    );
+    let sg = exec.state.runs["sg"].output.clone().unwrap();
+    assert_eq!(sg["out"], json!({ "x": {"k":"x","v":"multi"}, "y": {"k":"y","v":"multi"} }), "{sg}");
+    assert_eq!(sg["dispatches"], 3, "child ran in + x + y: {sg}");
+    // parent graph here is just sg -> out: sg(1) + the child's 3 (charged via Fanout) + out(1)
+    assert_eq!(
+        exec.state.dispatches,
+        1 + 3 + 1,
+        "sg + child + out; got {} runs={:?}",
+        exec.state.dispatches,
+        exec.state.runs.values().map(|r| (r.node_id.clone(), r.state.clone(), r.attempt)).collect::<Vec<_>>()
+    );
+    let text = std::fs::read_to_string(store.project_dir(&parent.id).join("artifacts").join("out-1.md")).unwrap();
+    assert!(text.contains("\"k\":\"x\"") && text.contains("\"k\":\"y\""), "{text}");
+}
+
 fn dir_names(p: &std::path::Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(p)
         .map(|rd| {

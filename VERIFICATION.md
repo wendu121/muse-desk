@@ -1037,7 +1037,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 本轮未改任何源码（`ui_smoke` 仍 135 passed）；真壳两轮合计覆盖了 14 种节点全部：`input_text` / `input_file` /
 `bot_chat` / `bot_pool` / `merge_concat` / `merge_vote` / `merge_judge`（criteria 路径）/ `branch_if`（两分支）/
 `loop_map` / `human_gate`（批准 + 驳回）/ `transform` / `output_file` / `trigger_schedule` / `subgraph`
-（`subgraph` 多 sink 除外，见下；`merge_judge.judgeBotId` 见第四轮；`human_gate` 不消耗 dispatch —— 批准项目的
+（`merge_judge.judgeBotId` 见第四轮、`subgraph` 多 sink 见第七轮；`human_gate` 不消耗 dispatch —— 批准项目的
 `dispatches=3` 由 `in` + `bot` + `out` 构成）。
 
 ### 第三轮（P8.3）：阻塞步中途 pause / resume —— 第二个 `Executor` 并发跑同一个项目
@@ -1147,6 +1147,33 @@ stdout 落在 `verify-shell/run14.out`。
 壳 PID 27904 / CDP 64598 / mock 8765（进程启动于 15:36:58；磁盘上 `target/debug/musedesk-desktop.exe` 的 mtime 15:42:09
 是提交前同一源码的再次构建）。
 
+### 第七轮（P8.7）：`subgraph` 多 sink 子项目（`{<sinkId>: <sink 的 out>}` 聚合）
+
+旧缺口句「多 sink 的 `{sinkId: out}` 聚合只在 `p7_kinds` 单测里覆盖」不成立：`p7_kinds` 里没有多 sink 测试
+（`sinks.len` 只出现在 `executor.rs:1084` 的实现里）—— 本轮补上单测 + 真壳。脚本 `verify-shell/run15_subgraph_multisink.mjs`
+（stdout → `run15.out`）：子项目 `in(input_text "multi") → x(transform {"k":"x","v":"{{in}}"})` 且
+`in → y(transform {"k":"y","v":"{{in}}"})`（x、y 都无出边 = 两个 sink）；父 `in("go") → sg(subgraph{child}) → out`。
+
+| 项 | 值 |
+|---|---|
+| 项目 | 父 `proj-1a2882ba1b0-d` / 子 `proj-1a2882ba1a2-c` |
+| 父结果 | `completed`、dispatches **6**（in 1 + sg 1 + 子 3 经 `Fanout` 记账 + out 1）、10 events（含 `node.subgraph sg "project proj-1a2882ba1a2-c: 3 dispatch(es), completed=true failed=false cancelled=false"`）、`in/sg/out` 全 `done`（attempt 1） |
+| `sg` 节点 output | `{"dispatches":3,"out":{"x":{"k":"x","v":"multi"},"y":{"k":"y","v":"multi"}},"projectId":"proj-1a2882ba1a2-c"}` |
+| `out-1.md` | `{"x":{"k":"x","v":"multi"},"y":{"k":"y","v":"multi"}}` |
+| 子项目目录 | 跑前跑后 sha 一致 `{"artifacts/":"dir","project.json":"24e11c772926651a:1268"}`；child `project.json` 仍 `idle`，目录只有 `project.json` + 空 `artifacts/` |
+| mock 发送 | 0（子项目全是纯执行器节点） |
+
+单测（`crates/musedesk-runtime/tests/p7_kinds.rs` +1，`p7_kinds` 12 → **13 passed**）：
+`subgraph_with_several_sinks_forwards_an_object_keyed_by_sink_id` —— 断言 `sg.out == {"x":{"k":"x","v":"multi"},"y":{"k":"y","v":"multi"}}`、
+`sg.dispatches == 3`、父图 `sg → out` 的 dispatches 5（sg 1 + 子 3 + out 1）、`out-1.md` 含两个分支的 key。
+只改测试文件、未改实现；`ui_smoke` 未重跑（未改 UI，上轮 135）。
+
+附注（第一版脚本的误配，顺带覆盖「子项目失败 → sg retryable」）：把 transform 模板写成 `X:{{in}}`（不是合法 JSON）时，
+子项目里 `x`/`y` 都报 `transform: template is not valid JSON after substitution: expected value at line 1 column 1` →
+`child failed (3 dispatch(es))` → `node.retrying sg "subgraph sg: project … failed (3 dispatch(es))"` → attempt 2 再跑一遍 →
+父 `failed`、dispatches **9**（in 1 + sg 1 + 子 3 + sg 重试 1 + 子 3）、`out` skipped、`project.failed`
+（`proj-1a28828de74-b` / 子 `proj-1a28828de6a-a`；子项目盘上仍 `idle`）。首跑 stdout 未单独留档（`run15.out` 被成功那次覆盖），盘上可证的是父项目 `failed` / 9 dispatches / `sg` attempt 2 / 10 events 与子项目 `project.json` 的 `X:{{in}}`、`Y:{{in}}` 模板。
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
@@ -1163,7 +1190,7 @@ stdout 落在 `verify-shell/run14.out`。
   P8.3 `RunningGuard::try_enter`）：没有 `pause.flag` 那种跨命令投递，步中暂停不会排队到下一个检查点。UI 在
   `wb.busy` 时本来就禁用 pause/resume，所以按钮路径不受影响；错误只会出现在程序化调用或竞态下（`runStep` 的
   `catch` 会 `alert`）。
-- `subgraph` 在真壳只跑过单 sink 子项目（多 sink 的 `{sinkId: out}` 聚合只在 `p7_kinds` 单测里覆盖）。
+- `subgraph` 真壳已跑通单 sink（第一轮 `proj-1a287d222c3-4`）与多 sink（第七轮 `proj-1a2882ba1b0-d`，`{<sinkId>: <sink 的 out>}` 聚合、子项目目录不变）。仍缺：多 sink 里某个 sink 是 `Skipped`（例如 `branch_if` 未选中分支当 sink）时聚合对象里是 `null` 的情形；嵌套两层（父 → 子 → 孙）真壳没跑过（深度上限只在单测 `subgraph_mutual_recursion_stops_at_the_depth_limit` 覆盖）。
 - 单次阻塞步内的时间戳是冻结的：`bot_cmds.rs` 的 `run_project_step` 只取一次 `now_ms()`，`executor.rs` 全程复用
   `self.now`，所以同一步里 `events.ts` / `startedAt` / `finishedAt` / `completedAt` 都等于步开始时刻
   （实测：gate 项目 `completedAt=1797576216405`，而 mock 收到 A 的请求在 `…216464`；`merge_judge` 项目

@@ -35,7 +35,7 @@ rust/
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
     tests/p6_pool.rs                 # 26 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window, event-write retry, cancel)
-    tests/p7_kinds.rs                # 12 tests (input_file, loop_map, trigger_schedule, subgraph isolation, judge bot, transform escapes/one-pass, dotted field)
+    tests/p7_kinds.rs                # 13 tests (input_file, loop_map, trigger_schedule, subgraph isolation + multi-sink aggregation, judge bot, transform escapes/one-pass, dotted field)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
   scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 135 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
@@ -531,7 +531,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
-### P8.1 / P8.2 / P8.3 / P8.4 / P8.5 / P8.6 — real-shell end-to-end (Tauri 2 window + WebView2)
+### P8.1 / P8.2 / P8.3 / P8.4 / P8.5 / P8.6 / P8.7 — real-shell end-to-end (Tauri 2 window + WebView2)
 
 Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
 mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
@@ -572,9 +572,10 @@ the executor surface, driven through the real workbench buttons:
   `out` `skipped` with `status=completed` + `node.skipped`; **`merge_judge`** with
   `criteria:"[B]"` → winner is bot B's reply (1 hit vs 0), 5 dispatches, ~9.7s (two webview turns);
   **`merge_concat`** → `out-1.md` = A's reply + `\n\n` + B's reply.
-- All 14 node kinds now have a `done` instance in a real-shell project. Not exercised in the shell:
-  a `subgraph` child with more than one sink. The 驳回 *button* was added in the sixth pass below
-  (CDP Page domain); `merge_judge.judgeBotId` in the fourth pass.
+- All 14 node kinds now have a `done` instance in a real-shell project. Not exercised in the shell
+  at that point: a `subgraph` child with more than one sink — added in the seventh pass below. The
+  驳回 *button* was added in the sixth pass (CDP Page domain); `merge_judge.judgeBotId` in the
+  fourth pass.
 
 Third pass (P8.3 — a step is now exclusive per project; `ui_smoke` still 135, `cargo test -p
 musedesk-desktop` 1 passed). The real shell reproduced the missing `is_running` guard on
@@ -624,6 +625,22 @@ sends. Dismiss: `accept:false` → prompt returns null → `note=null` → `gate
 `node.human_rejected` text `null`, same shape. Re-run for reproducibility: `proj-1a2882200fa-8` /
 `proj-1a28822050c-9`, same results, stdout in the out-of-repo `verify-shell/run14.out`.
 
+Seventh pass (P8.7 — `subgraph` with several sinks; one new test in `p7_kinds` (12 → 13;
+crates total 117 → 118 = core 29 + runtime 89, desktop crate has 2 more), no implementation change,
+`ui_smoke` not re-run / still 135). The old gap note
+said the `{sinkId: out}` aggregation was covered by a `p7_kinds` test — it was not: `sinks.len`
+only appears in `executor.rs:1084`. New test
+`subgraph_with_several_sinks_forwards_an_object_keyed_by_sink_id` + real-shell driver: child
+`in("multi") → x(transform {"k":"x","v":"{{in}}"})` and `in → y(transform {"k":"y","v":"{{in}}"})`
+(both sinks), parent `in("go") → sg(subgraph) → out` → `completed`, 6 dispatches
+(in 1 + sg 1 + child 3 charged via `Fanout` + out 1), 10 events with
+`node.subgraph sg "project …: 3 dispatch(es), completed=true failed=false cancelled=false"`,
+`sg.output = {dispatches:3, out:{x:{k:"x",v:"multi"}, y:{k:"y",v:"multi"}}, projectId}`, `out-1.md`
+is that two-key object, child dir byte-identical before/after (still `idle`), 0 mock sends.
+Side note: a first run with a non-JSON transform template (`X:{{in}}`) also exercised the
+child-failed path — `x`/`y` config error → `sg` `node.retrying` → attempt 2 → parent `failed`,
+9 dispatches, `out` skipped.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -652,11 +669,13 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   unbounded, and there is no retry backoff.
 - Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
-  Still not run in a real shell window: a multi-sink `subgraph` child; the unparseable-judge-reply
-  error path (unit-only); three accounts at once; the focus switch on the real site. The 驳回 button
-  was run in the sixth pass (CDP Page domain, `window.prompt` filled and dismissed); the other JS
-  dialogs in `app.js` (5 `alert(`, 5 `window.confirm(`) were not driven in the shell — the CDP dialog
-  handler would auto-accept them.
+  Still not run in a real shell window: a multi-sink `subgraph` child where one sink is a `Skipped`
+  branch (the aggregate map would carry `null`); a two-level nesting (parent → child → grandchild);
+  the unparseable-judge-reply error path (unit-only); three accounts at once; the focus switch on
+  the real site. The multi-sink `subgraph` itself was run in the seventh pass, the 驳回 button in
+  the sixth (CDP Page domain, `window.prompt` filled and dismissed); the other JS dialogs in `app.js`
+  (5 `alert(`, 5 `window.confirm(`) were not driven in the shell — the CDP dialog handler would
+  auto-accept them.
   Two-account concurrency was measured in the fifth pass (different accounts run in
   parallel; same-account turns serialise).
   One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,

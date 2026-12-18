@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev17: p8.6-reject-button-dialog) -->
+<!-- reviewed-by: independent-subagent (rev18: p8.7-subgraph-multi-sink) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1023,3 +1023,69 @@ HEAD 仍 `9a4fb40`（P8.5），`git status --short` 只有 `M VERIFICATION.md`�
 - **nit 2（未修，留 nit）** — run14 仍不显式断言 `dialogsA.length === 1 && type === "prompt"`，也不校验点击 `Runtime.evaluate` 的响应。
 
 （此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/` 两脚本。）
+
+## § rev18 — P8.7（`subgraph` 多 sink 子项目 / `{sinkId: out}` 聚合）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；5 条非阻断：README 目录注释旧计数、失败首跑的子错误文本未落盘、run15 无断言恒退出 0、run15 文件头注释过期、文档两处措辞）
+
+### 范围
+
+HEAD `9f4cee9`（P8.6）；`git status --short` 为 ` M VERIFICATION.md`、` M rust/README.md`、` M rust/crates/musedesk-runtime/tests/p7_kinds.rs`（`git diff --stat`：`3 files changed, 116 insertions(+), 11 deletions(-)`）；产品源码 / 实现零 diff（`rust/crates/**/src`、`rust/apps/**`、`rust/scripts/**` 均不在内）。仓外 `verify-shell/` 新增 `run15_subgraph_multisink.mjs` + `run15.out`（mtime 16:01）。本轮只改 `REVIEW.md`。
+
+**独立执行**
+
+- `cargo test --offline --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"' -p musedesk-runtime --test p7_kinds` → `running 13 tests` / `test result: ok. 13 passed; 0 failed; 0 ignored`，含 `subgraph_with_several_sinks_forwards_an_object_keyed_by_sink_id ... ok`。
+- `node rust/scripts/ui_smoke.mjs` → `135 passed, 0 failed, 135 total`（本轮未改 UI，文档也如实写「未重跑」）。
+- `#[test]` 计数（grep；`rust/crates`、`rust/apps` 里无 `macro_rules!` 生成测试）：core 29（graph_flow 29）；runtime 89（p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 26 / p7_kinds 13 / runtime_flow 10）；合计 **118**；desktop `bot_cmds.rs` 2 → 含 desktop 120。`git show HEAD:…p7_kinds.rs` 为 12。
+- 环境：PID 27904 存活（`StartTime 15:36:56`，文档写 15:36:58，2s 差不影响结论）；64598 / 8765 在 LISTEN；`rust/target/debug/musedesk-desktop.exe` mtime 15:42:09。
+
+### 盘面逐值核对（PASS）
+
+| 项 | 盘上事实 | 与文档 |
+|---|---|---|
+| 父 `proj-1a2882ba1b0-d` project.json | `status=completed`、`dispatches=6`、`maxDispatches=24`、`completedAt=1797580890632` | 一致 |
+| 父 state.json | `in`/`sg`/`out` 全 `done`（`attempt=1`）；`sg.output == {"dispatches":3,"out":{"x":{"k":"x","v":"multi"},"y":{"k":"y","v":"multi"}},"projectId":"proj-1a2882ba1a2-c"}` 逐键=文档 | 一致 |
+| 父 events.jsonl | **10 行**：`project.started` → `node.dispatched in` → `node.completed in` → `node.dispatched sg` → `node.subgraph sg "project proj-1a2882ba1a2-c: 3 dispatch(es), completed=true failed=false cancelled=false"` → `node.completed sg` → `node.dispatched out` → `node.artifact out` → `node.completed out` → `project.completed` | 一致 |
+| 父 `artifacts/out-1.md` | **53 字节**，逐字节 == `{"x":{"k":"x","v":"multi"},"y":{"k":"y","v":"multi"}}`（无换行） | 一致 |
+| 子 `proj-1a2882ba1a2-c` | 只有 `project.json`（1268B，我独立算 sha256 前 16 hex = `24e11c772926651a`）+ 空 `artifacts/`；无 `state.json` / `events.jsonl` / `cache.json`；`status=idle`、`dispatches=0` | 一致（`run15.out` 跑前/跑后快照均 `{"artifacts/":"dir","project.json":"24e11c772926651a:1268"}`） |
+| mock | `verify-shell/events.jsonl` **44 行**，max ts=1797579448994 < 这两次运行的 createdAt（1797580709492 / 1797580890544），全文无 `ts ≥ 1797580890000` → 0 新发送 | 一致 |
+| 失败父 `proj-1a28828de74-b` | `status=failed`、`dispatches=9`、`sg` `attempt=2`/`failed`/`error="subgraph sg: project proj-1a28828de6a-a failed (3 dispatch(es))"`、`out` `skipped`、**10 events**（2×`node.subgraph` failed=true、`node.retrying`、`node.failed`、`node.skipped out`、`project.failed`） | 一致 |
+| 失败子 `proj-1a28828de6a-a` | 只有 `project.json`（1224B，模板 `X:{{in}}` / `Y:{{in}}`）+ 空 `artifacts/`；`idle`；无 state/events | 一致（除 x/y 错误文本，见发现 2） |
+
+### 逐项核对
+
+1. **新测确实打中多 sink 聚合，能抓「只转发首个 sink」回归（PASS）** — `executor.rs:1064-1071` 的 `sinks` = 子图里**没有任何出边**的节点；子图 `in→x`、`in→y` ⇒ `sinks=[x,y]`（len 2）→ 走 `:1086-1092` 的 else 分支逐 sink `insert(s, sink_value(s))`（`sink_value` 在 `:1079-1081` 拆 transform 的 `{"out": …}` 包装）。测试（`p7_kinds.rs:426-480`）：`:468` 断言 `sg["out"] == {"x":{"k":"x","v":"multi"},"y":{"k":"y","v":"multi"}}`，`:469` 断言 `sg["dispatches"]==3`，`:471-477` 断言父 `dispatches==1+3+1`，`:478-479` 断言 `out-1.md` 同时含 `"k":"x"` 与 `"k":"y"`。若实现退回 `sinks.len()==1` 分支取 `sinks[0]`（或只 insert 首个 sink），`sg["out"]` 变成 `{"k":"x","v":"multi"}`、`out-1.md` 缺 `"k":"y"`，`:468` 与 `:479` 双双失败；若某个 sink 未 done，`sink_value` 返回 `Null`，`:468` 同样失败。派发算术与 `Fanout` 语义一致：测试父图无 `in`，`sg` 无入边 → `enqueue_ready` 直接派发（`graph.rs:442-520`，每节点 `st.dispatches += 1` 在 `:509`）；`run_subgraph` 子跑完后发 `Fanout{extra: child.state.dispatches}`（`executor.rs:1035-1046` `graph.rs:683-688` 只加 `dispatches`、不动 attempt）→ `sg 1 + 子 3 + out 1 = 5`（实跑 13/13 绿）；真壳父图多一个 `in`（+1）⇒ 6（盘上 `dispatches=6`）。`sg` 的 `_inputs` 未使用（`executor.rs:984`），父图无 `in` 不影响。
+
+2. **比较按值、不依赖 Map 顺序；无 flaky（PASS）** — `:468` 是 `assert_eq!` 对 `serde_json::Value`（Map 相等），不是序列化字符串比较；全仓 `Cargo.toml` 无 `preserve_order`（grep 空）⇒ `Map=BTreeMap`，相等按 key/value 且与插入顺序无关。`temp_dir`（`:29-34`）= `%TEMP%\musedesk-p7-{tag}-{pid}`，本测 tag `subgraph-multisink` 在 13 个测试里唯一，与 `subgraph` / `subgraph-state` 等不撞；断言只用固定 `now=3_000`，无 sleep / 时间 / 并行共享状态依赖。`:479` 的 `contains` 依赖 compact 序列化（OutputFile 写盘走 `Value::to_string()`，`executor.rs:563`），确定性成立。
+
+3. **文档一致性（PASS；1 条存量旧数见发现 1）** — grep 两份文档：「只在 `p7_kinds` 单测里覆盖」只剩 `VERIFICATION.md:1152` 作为「旧缺口句…不成立」的引用；缺口条目 `:1193` 已重写「已跑通单 sink（第一轮 `proj-1a287d222c3-4`）与多 sink（第七轮 `proj-1a2882ba1b0-d`）…仍缺 Skipped sink 的 `null` 聚合 / 两层嵌套」；`:1040` 第二轮历史句改为「（`merge_judge.judgeBotId` 见第四轮、`subgraph` 多 sink 见第七轮；…）」在历史语境读得通。`rust/README.md`：标题 `:534` 已含 `/ P8.7`；`:575-578` 改为「Not exercised in the shell at that point: … — added in the seventh pass below」；`:628-641` 新增 `Seventh pass (P8.7 …)`；`:672-676` 的 Next 缺口改为「Skipped sink / 两层嵌套 / 不可解析 judge 回复 / 三账号 / 真实站点焦点」。`ui_smoke` 没冒充实跑：`VERIFICATION.md:1169` 写「未重跑（未改 UI，上轮 135）」、`README:628` 写「`ui_smoke` not re-run / still 135」。
+
+4. **新节每个数字 / 字符串对盘（PASS）** — 见上表：`proj-1a2882ba1b0-d` / `proj-1a2882ba1a2-c`、dispatches 6（in 1 + sg 1 + 子 3 + out 1）、10 events、`node.subgraph` 文本逐字、`sg` output 串逐键、`out-1.md` 53B 逐字节、子目录快照串（sha256[:16] + `:1268`，独立复算 `24e11c772926651a` 吻合）、mock 44 行 / 0 新发送、失败父 `-b` 9 dispatches / sg attempt 2 / error 串 / out skipped、失败子 `-a` idle + `X:{{in}}` / `Y:{{in}}`，`p7_kinds` 12 → **13 passed** 实跑确认。唯一未落盘的是失败首跑的子节点错误文本（见发现 2）。
+
+5. **`run15_subgraph_multisink.mjs` 无假阳性（PASS；缺断言见发现 3、旧注释见发现 4）** — 真点按钮：`:87` `document.getElementById("wb-start").click()`，`#wb-start` 在 `ui/index.html:130`，handler 在 `app.js:1254-1256` → `runStep("project_start", …)`，不是 invoke 绕过。先快照（`:84-85` `snapDir(ids.child)`，在 click 之前）再跑，结束后再快照并比较（`:124-126`）。等待循环（`:92-104`）最长 30s，条件 `!s.busy && status ∉ {idle, running}`，`done` 落盘；`final` 经 `get_project / project_graph_state / project_events / project_artifacts / project_artifact_text` 取回（`:107-121`），`run15.out` 里 `done: true`、`childDirUnchanged: true`、`status:"completed"`、`dispatches:6`，项目 id 正是盘上 `-d`/`-c`。文件内无 `cut`（grep 0）。缺陷是**没有任何断言 / 非零退出**：若 `#wb-start` 静默无效会 30s 后 `done:false` 仍打印 `final` 并写 `run15.out` 退出 0；`childDirUnchanged:false` 也只是打印——但本次实跑三方吻合，没有发生假阳性。
+
+6. **测试计数（PASS）** — 见「独立执行」：118 = core 29 + runtime 89（与文档「crates total 117 → 118 = core 29 + runtime 89, desktop crate has 2 more」一致）；无宏生成测试；HEAD p7_kinds 12 → 13。
+
+### 非阻断发现
+
+1. **（低，文档事实增量）`rust/README.md:38` 目录注释仍是旧数** — `tests/p7_kinds.rs  # 12 tests (...)`，加测后实为 13，且 `:628` 自己已写「(12 → 13)」，同一文件前后矛盾；括号里的主题列表也没提 multi-sink subgraph。修：改成 `# 13 tests (…, multi-sink subgraph)`。（`:532` 的 `Total Rust tests: 117` 属 P8.0 历史段，保持原样合理。）
+
+2. **（低，证据留痕）失败首跑的 `x`/`y` 错误文本只能按脚本输出采信** — `VERIFICATION.md:1172` 引的 `transform: template is not valid JSON after substitution: expected value at line 1 column 1` 在盘上无落点：嵌套执行器 `persist=false`（`executor.rs:186` `nested` / `:1018` 调用）所以子项目没有 events/state；`run15.out` 已被第二次（成功）运行覆盖，只含 `-c`/`-d`。盘上可独立证的是：父 `-b` failed / 9 dispatches / `sg` attempt 2 / error `subgraph sg: project proj-1a28828de6a-a failed (3 dispatch(es))` / 10 events，以及子 `project.json` 模板 `X:{{in}}`/`Y:{{in}}` 与 `idle`；错误串前缀在 `executor.rs:737` 逐字存在，子 `dispatches=3`（in + x + y 都派发，`graph.rs:731-780` 非 retry 失败不拦兄弟节点）与「x/y 都报」自洽。修：首跑也落盘（如 `run15_fail.out`），或把该句标「按首跑 stdout 采信」。
+
+3. **（低，脚本无断言）`run15_subgraph_multisink.mjs` 恒退出 0** — 缺 `if (!done) throw`、`if (!childDirUnchanged) throw` 与对 `final.status === "completed"` / `sg.output` 两键的断言（`:105-130` 只 `console.log` + 写文件）。本次无假阳性（`done:true` + 盘面互证），但下次按钮禁用 / 页面异常时脚本仍会「静默通过」。修：`:126` 之后加 `if (!done) throw new Error("run did not finish");`、`if (JSON.stringify(childBefore) !== JSON.stringify(childAfter)) throw new Error("child dir changed");`，并解析 `final` 断言 `status==="completed" && JSON.parse(final).runs.sg.output.dispatches===3`。
+
+4. **（极低，脚本注释过期）`run15_subgraph_multisink.mjs:1-4` 文件头还是第一版误配的描述** — 写「子项目 in → x(transform `X:{{in}}`) … → 子图输出 `{ x: "X:…", y: "Y:…" }`」，与脚本正文 `:48-49` 的模板 `{"k":"x","v":"{{in}}"}` / 实际输出 `{x:{"k":"x","v":"multi"},y:{"k":"y","v":"multi"}}` 对不上。修：改注释。
+
+5. **（极低，文档措辞）** — (a) `VERIFICATION.md:1150` 标题与 `:1193` 沿用旧简写 `{sinkId: out}`；实际聚合是 `{ <sinkId>: <该 sink 节点的 out 端口值> }`（`executor.rs:1063-1092`），建议写成 `{ <sinkId>: value }`（同 `:644`）或「`{sinkId: sink 的 out}`」；(b) `:1163` 表行首「子目录」应为「子项目目录」。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md` / 仓外脚本 / git 状态（未 commit、未 checkout）；改完后 `git status --short`：` M REVIEW.md`、` M VERIFICATION.md`、` M rust/README.md`、` M rust/crates/musedesk-runtime/tests/p7_kinds.rs`。
+
+### 主线程处理（rev18 之后，commit 前）
+
+- **nit 1（已修）** — `rust/README.md:38` 目录注释改为 `# 13 tests (…, subgraph isolation + multi-sink aggregation, …)`。
+- **nit 2（已修措辞）** — VERIFICATION 第七轮附注补「首跑 stdout 未单独留档（`run15.out` 被成功那次覆盖），盘上可证的是父项目 `failed` / 9 dispatches / `sg` attempt 2 / 10 events 与子项目 `project.json` 的 `X:{{in}}`、`Y:{{in}}` 模板」；未重跑首跑。
+- **nit 4（已修）** — `run15_subgraph_multisink.mjs:1-5` 头注释改成实际模板 `{"k":"x","v":"{{in}}"}` / `{"k":"y","v":"{{in}}"}`，并注明模板必须替换后仍是合法 JSON（首版 `X:{{in}}` 会让子项目 x/y config error → sg 重试 → failed）。
+- **nit 5（已修）** — VERIFICATION 第七轮标题与缺口句、附注的 `{sinkId: out}` → `{<sinkId>: <sink 的 out>}`；表行首「子目录」→「子项目目录」；1152 行对旧缺口句的引用保留原文（是引述）。
+- **nit 3（未修，留 nit）** — `run15_subgraph_multisink.mjs` 仍无退出码断言（`done:false` / 子目录变化也照打 `final` 写 `run15.out`）；本次实跑 `done:true` 且盘面三方吻合。
+
+（此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/run15_subgraph_multisink.mjs` 注释。）
