@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev14: p8.3-exclusive-steps) -->
+<!-- reviewed-by: independent-subagent (rev15: p8.4-judge-bot) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -882,3 +882,35 @@ cargo check --locked --offline -p musedesk-desktop                 → EXIT=0  F
 4. **`rust/README.md:575` 的 Third pass 段与 `### P8.1` 标题的从属**：P8.2 的 rev13 nit 3 已提过没有独立小节标题，本轮 P8.3 也继续挂在 `### P8.1 / P8.2` 节里，可一并给 `Second/Third pass` 各自加一行小标题或把节标题改成 `### P8.1 / P8.2 / P8.3`。
 
 无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md`；`git status --short` 与复审开始时一致（除 `REVIEW.md` 外仍是 `VERIFICATION.md`、`rust/README.md`、`rust/apps/desktop/src/bot_cmds.rs` 三个未提交文件）。
+
+## § rev15 — P8.4（真壳 `merge_judge.judgeBotId`）复审
+
+**结论：PASS**（无阻断问题；1 条文档事实偏差 + 3 条文档 nit）
+
+### 范围
+
+`git status --short` 只有 `M VERIFICATION.md`、`M rust/README.md`（`git diff HEAD --stat`：+37/-10）；HEAD 仍 `bff9215`（P8.3）；无源码 / 测试改动（`rust/crates/**`、`rust/apps/**` 不在 diff 内）；`REVIEW.md` 已随 P8.3 入库、复审开始时工作树干净。独立复跑 `node rust/scripts/ui_smoke.mjs` → **`135 passed, 0 failed, 135 total`**（EXIT=0），与文档「`ui_smoke` still 135」一致。
+
+### 逐项核对（读盘 + 读码）
+
+1. **盘面数据逐值核对（PASS）** — `%APPDATA%/com.musedesk.rust/workspace/projects/proj-1a28808fb78-0`：
+   - `state.json`：`dispatches=5`、`completed=true`、`runs` 的 `in/judge/out/pool` 全 `done`、`judge.attempt=1`；`runs.judge.output` 与文档表逐字段一致（`choice:2`、`judge:"bot-1a28808fb6d-0"`、`keywords:[]`、`score:0`、`scores` 两项 `{botId, choice, score:0}`、`out` = `[B] echo:… #1`）。
+   - `events.jsonl`：**16 行**，类型序列 = `project.started` → `node.dispatched(in)` → `node.completed(in)` → `node.dispatched(pool)` → `node.artifact` + `node.pool_worker`（A）→ `node.artifact` + `node.pool_worker`（B）→ `node.completed(pool)` → `node.dispatched(judge)` → `node.artifact(judge-1.md)` → `node.completed(judge)` → `node.dispatched(out)` → `node.artifact(out-1.md)` → `node.completed(out)` → `project.completed`；judge 仅 1 次 `node.dispatched`、无 `node.retrying`。
+   - `artifacts/`：`judge-1.md` = 裸 `2`（1 字节）、`out-1.md` = B 的回声（与 `pool-bot-1a287a8483a-1-1.md` 同为 124 字节且内容相同）、`pool-bot-1a287a847d3-0-1.md` = A 的回声。
+   - `project.json`：`memberBotIds = [bot-1a287a847d3-0, bot-1a287a8483a-1, bot-1a28808fb6d-0]`（含 J），`graph` 与文档一致（`merge_judge{criteria:"", judgeBotId: botJ}`）；`memberBotIdsOf` 确为 `rust/apps/desktop/ui/app.js:347` 的 P7.1 函数。
+   - 真壳环境：`accounts.json` 第三账号 `mock-J`（`acct-1a2880a0000-2` → `http://127.0.0.1:8765/chat?tag=J`）；`bots.json` 的 `mock-bot-J`（`bot-1a28808fb6d-0`，`accountId` 同上，role `judge`，`enabled:true`）；`DevToolsActivePort` = **54049**、进程 `musedesk-desktop.exe` PID **464** 在跑——与文档「PID 464、CDP 54049」一致。
+   - mock `verify-shell/events.jsonl` 最后 3 行：`A ts=1797578621197` → `B ts=1797578627138`（Δ5941ms）→ `J ts=1797578633127`（Δ5989ms），与「~5.9s、~6.0s」一致；J 的 prompt 全文含 `候选：` + 两行 `1. [bot-1a287a847d3-0] [A] echo:…` / `2. [bot-1a287a8483a-1] [B] echo:…` + `只回复入选候选的编号（1 到 2 之间的一个整数），不要解释。`，且无「评审标准：」行（`criteria` 空时 executor.rs:931-933 跳过），与文档一致。
+2. **代码表述核对（PASS）** — `NodeKind::MergeJudge` 在 `judge_bot_id` 存在时进 `run_judge`（executor.rs:427-431）；judge 节点在 reducer 只发 1 次 `RunNode`（graph.rs:509 `dispatches += 1`），`run_judge` 自身不 `Fanout`，故「评审 Bot 计 1 次 dispatch」成立（`p7_kinds.rs:649` 也断言 `dispatches == 5`）。`run_judge` 用 `finalize_reply(node_id, None, attempt, out)`（:947-949），`finalize_reply` 把 `contract.raw` 写成 `judge-1.md`（:1444-1457），即「`judge-1.md` 存的是评审回复正文」。`scores` 每项 `hits = keys 在候选 text 小写中的出现次数`（:959-967），`score = scores[idx]["score"]`、`keywords = keys`（:972-973），`criteria` 为空 → `split_keywords("") = []` → `score=0`，与文档一致。`parse_choice`（:1656-1669）取首个 ASCII 数字串并要求 `1..=n`，`"2"` → 2。
+3. **mock `?tag=J` 改动（PASS）** — `SCRIPTED = QS.get('reply') || (TAG === 'J' ? '2' : null)`：tag=A/B 时两者皆 null → 仍走 `[<tag>] echo:<last60> #<seq>`；盘上 A/B 的 artifact / state / 事件日志均为回声、仅 J 为 `2`，实证未影响 A/B；docstring 已同步（`?tag=J` 或 `?reply=<text>`）。
+
+### 新发现问题（非阻断）
+
+1. **（文档事实偏差）`VERIFICATION.md:1098-1099` 的「单候选 / 候选 >9 / 评审 Bot 被禁用的真壳路径都只在 `p7_kinds` 单测里覆盖」与代码库不符**：`p7_kinds.rs:610` 的 `judge_bot_picks_a_candidate_by_number` 只覆盖 (a) 回复 `"2"`、(b) `"选 1"`、(c) unknown judge bot `"ghost"`、(d) 不可解析 `"都不错"` 重试；全仓 `grep judgeBotId` 仅此一处测试，**没有**单候选（`parse_choice(body, 1)`）、候选 >9（`n >= 10`，如回复 `"10"`）、评审 Bot 被禁用（executor.rs:916-920）的用例，`parse_choice` 也无直接单测。建议改成「这三条路径**尚无单测覆盖**」，或补上用例；`rust/README.md:598-600` 的 `Still unit-only: … single-candidate / >9-candidate shapes` 同样应改为「未覆盖」（不可解析回复那条确实由 `p7_kinds.rs` (d) 单测覆盖）。
+
+### 文档 nit
+
+1. **`VERIFICATION.md:1088` 措辞不准确**：「`run_judge` 无论是否走 `judgeBotId` 都会按 `criteria` 算 `scores`」——`run_judge` 只在配置了 `judgeBotId` 时调用；不配置时走 `run_pure`（executor.rs:629-668），也按 `criteria` 算 `keywords / score / scores`，但 `scores` 项只有 `{botId, score}`、无 `choice` 字段。建议改为「两条 `merge_judge` 路径都按 `criteria` 算 `scores`，`run_judge` 额外给每项带 `choice`」。
+2. **`VERIFICATION.md:1080` 的「18.18s」无法从盘上复核**：盘上所有事件/状态 `ts` 都是 `Executor` 启动时冻结的 `now = 1797578619874`（`rust/README.md` 已注明单步共用 `now_ms()`），完成时间不落盘；18.18s 取自 run12 控制台输出（与 mock ts 跨度 A→J ≈ 11.93s 不矛盾）。建议表里注一句「18.18s 取自 run12 输出；盘上 ts 冻结」。
+3. **`VERIFICATION.md:1082` 的 `judge-1.md`（内容 `"2"`）**：文件实际是裸 `2`（1 字节、无引号无换行）；用 `"2"` 表示字符串可接受，怕误读可写「内容为文本 `2`」。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md`；`git status --short` 除新增的 `M REVIEW.md` 外与复审开始时一致（`M VERIFICATION.md`、`M rust/README.md`）。

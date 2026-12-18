@@ -531,7 +531,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
-### P8.1 / P8.2 / P8.3 — real-shell end-to-end (Tauri 2 window + WebView2)
+### P8.1 / P8.2 / P8.3 / P8.4 — real-shell end-to-end (Tauri 2 window + WebView2)
 
 Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
 mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
@@ -573,9 +573,8 @@ the executor surface, driven through the real workbench buttons:
   `criteria:"[B]"` → winner is bot B's reply (1 hit vs 0), 5 dispatches, ~9.7s (two webview turns);
   **`merge_concat`** → `out-1.md` = A's reply + `\n\n` + B's reply.
 - All 14 node kinds now have a `done` instance in a real-shell project. Not exercised in the shell:
-  the 驳回 *button* (it opens `window.prompt`, which would block the automation),
-  `merge_judge.judgeBotId` (the mock's `#<seq>` suffix is the first number `parse_choice` sees),
-  and a `subgraph` child with more than one sink.
+  the 驳回 *button* (it opens `window.prompt`, which would block the automation) and a `subgraph`
+  child with more than one sink. `merge_judge.judgeBotId` was added in the fourth pass below.
 
 Third pass (P8.3 — a step is now exclusive per project; `ui_smoke` still 135, `cargo test -p
 musedesk-desktop` 1 passed). The real shell reproduced the missing `is_running` guard on
@@ -589,6 +588,16 @@ once). Fix: `RunningGuard::try_enter` is an atomic check-and-claim inside `run_p
 its "cancel.flag only" path on that error. After the fix the same scripts show pause/resume
 refused, 2 mock sends, one `project.completed`; cancel mid-run and gate pause/resume/approve
 regressions unchanged.
+
+Fourth pass (P8.4 — `merge_judge.judgeBotId`, no source change, `ui_smoke` still 135). The mock
+page now answers `?tag=J` (or `?reply=<text>`) with a scripted `2` instead of the echo, and a
+third account `mock-J` / bot `mock-bot-J` (role `judge`) runs it in the shell:
+`in → pool{A,B} → merge_judge{judgeBotId:J, criteria:""} → out` → `completed`, 5 dispatches
+(in + 2 pool + judge + out), 3 serial mock sends A → B → J, the judge prompt carries the numbered
+candidates, `judge-1.md` = `2`, `runs.judge.output` = `{choice:2, judge:<botJ>, score:0, scores:[…]}`,
+`out-1.md` = B's reply (candidate 2). Still unit-only (p7_kinds `judge_bot_picks_a_candidate_by_number`):
+reply `"2"` / `"选 1"` / unknown judge bot / unparseable reply (retryable). Not covered anywhere: a
+disabled judge bot, a single candidate, more than nine candidates.
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
@@ -616,9 +625,10 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   unbounded, and there is no retry backoff.
 - Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
-  The 驳回 button, `merge_judge.judgeBotId` and a multi-sink `subgraph` child were not run in a
-  real shell window; concurrent two-account stress is not covered either (the pool is still
-  sequential). One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
+  The 驳回 button and a multi-sink `subgraph` child were not run in a real shell window
+  (`merge_judge.judgeBotId` was, fourth pass — the unparseable-judge-reply error path is still
+  unit-only); concurrent two-account stress is not covered either (the pool is still sequential).
+  One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
   `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
   measure per-node wall time.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.

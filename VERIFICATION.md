@@ -1037,7 +1037,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 本轮未改任何源码（`ui_smoke` 仍 135 passed）；真壳两轮合计覆盖了 14 种节点全部：`input_text` / `input_file` /
 `bot_chat` / `bot_pool` / `merge_concat` / `merge_vote` / `merge_judge`（criteria 路径）/ `branch_if`（两分支）/
 `loop_map` / `human_gate`（批准 + 驳回）/ `transform` / `output_file` / `trigger_schedule` / `subgraph`
-（`merge_judge.judgeBotId` 路径与 `subgraph` 多 sink 除外，见下；`human_gate` 不消耗 dispatch —— 批准项目的
+（`subgraph` 多 sink 除外，见下；`merge_judge.judgeBotId` 见第四轮；`human_gate` 不消耗 dispatch —— 批准项目的
 `dispatches=3` 由 `in` + `bot` + `out` 构成）。
 
 ### 第三轮（P8.3）：阻塞步中途 pause / resume —— 第二个 `Executor` 并发跑同一个项目
@@ -1070,14 +1070,33 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 
 对照判据 = 「同项目同时有几个 `Executor`」：修复前 `-e` 的 pause 写入 `paused=true` 后被在途步覆盖为 `completed`（2 次 mock 发送、1 份 `project.completed`），`-10` 是 4 次 mock 发送、两份 `project.completed`（两个 `Executor`）；修复后 `-1` / `-0` 的 pause、resume 均报错，2 次 mock 发送、一份 `project.completed`（一个 `Executor`）。
 
+### 第四轮（P8.4）：`merge_judge.judgeBotId` —— 评审 Bot 走 webview（mock 加 `?tag=J` 脚本回复）
+
+上一轮缺口里最后一条派发路径。mock 页 `mock_muse.py` 新增：`?tag=J`（或 `?reply=<text>`）时回复固定为 `2`（其余 tag 仍是回声）；真壳 `accounts.json` 加了第三个账号 `mock-J`（`acct-1a2880a0000-2` → `/chat?tag=J`；壳命令里其实有 `create_account`，本轮改文件 + 重启：PID 464、CDP 54049）；`create_bot` 建 `mock-bot-J`（`bot-1a28808fb6d-0`，role `judge`）。图：`in(input_text "评审测试：谁更好") → pool(bot_pool{A,B}) → judge(merge_judge{judgeBotId: J, criteria: ""}) → out`，`memberBotIds = [A, B, J]`。
+
+| 项 | 值 |
+|---|---|
+| 项目 | `proj-1a28808fb78-0` |
+| 结果 | `completed`、18.18s、dispatches **5**（in 1 + pool 2 + judge 1 + out 1）、16 events、`in/judge/out/pool` 全 `done`、`judge` attempt 1 |
+| artifacts | `out-1.md`、`judge-1.md`（内容 `"2"`）、`pool-bot-1a287a8483a-1-1.md`、`pool-bot-1a287a847d3-0-1.md` |
+| `state.json` 的 `runs.judge.output` | `{"choice":2,"judge":"bot-1a28808fb6d-0","keywords":[],"out":"[B] echo:… #1","score":0,"scores":[{"botId":"bot-1a287a847d3-0","choice":1,"score":0},{"botId":"bot-1a287a8483a-1","choice":2,"score":0}]}` |
+| `out-1.md` | B 的回声（`[B] echo:… #1`）—— `choice:2` 选中的就是候选 2（bot B） |
+| mock 发送 | 3 次、串行：`A ts=1797578621197` → `B ts=1797578627138` → `J ts=1797578633127`（间隔 ~5.9s、~6.0s，各一轮 webview turn） |
+| 发给 J 的 prompt | 含 `候选：` 两行（`1. [bot-1a287a847d3-0] [A] echo:…`、`2. [bot-1a287a8483a-1] [B] echo:…`）与 `只回复入选候选的编号（1 到 2 之间的一个整数），不要解释。` |
+| `project.json` | `memberBotIds` 含 `bot-1a28808fb6d-0`（P7.1 的 `memberBotIdsOf` 收集生效） |
+
+（`criteria:""` → `keywords:[]`、`score:0`；`scores` 仍列两项，`choice` 是评审选的编号。不走 `judgeBotId` 的关键词路径是 `run_pure`，输出里没有 `choice` / `judge` 字段。18.18s 取自 `run12_judge_bot.mjs` 的 `Date.now()` 差：盘上时间戳冻结在步开始时刻，见下。）
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
   真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测层面验证过。
 - 真壳下没点「驳回」按钮：它走 `window.prompt`，模态框会把 CDP 自动化卡住；驳回的后端语义已用
   `invoke("project_human_decision", {approve:false})` 实测（见上表）。
-- `merge_judge.judgeBotId`（评审 Bot 走 webview）没在真壳跑：mock 回声尾巴的 `#<seq>` 会成为 `parse_choice`
-  读到的第一个数字（`seq` 超过候选数就报错），需要 mock 支持可控的评审回复后才能稳定验证。
+- `merge_judge.judgeBotId` 已在第四轮真壳跑通（`?tag=J` 的 mock 页固定回 `2`）。**仍缺**：评审 Bot 回复不可解析
+  （`parse_choice` 失败 → retryable）只在 `p7_kinds` 单测里覆盖、没在真壳跑；同理 unknown judge bot 只有单测
+  （`judge_bot_picks_a_candidate_by_number` 覆盖回复 `"2"` / `"选 1"` / unknown / 不可解析四种）。
+  评审 Bot 被禁用、单候选、候选 >9 三种路径**真壳与单测都没有**。
 - 阻塞步进行中 `pause / resume / human_decision` 不再静默生效，而是直接报错（`项目正在运行：等当前步骤结束后再试`，
   P8.3 `RunningGuard::try_enter`）：没有 `pause.flag` 那种跨命令投递，步中暂停不会排队到下一个检查点。UI 在
   `wb.busy` 时本来就禁用 pause/resume，所以按钮路径不受影响；错误只会出现在程序化调用或竞态下（`runStep` 的
