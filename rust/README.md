@@ -531,7 +531,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
-### P8.1 / P8.2 / P8.3 / P8.4 / P8.5 — real-shell end-to-end (Tauri 2 window + WebView2)
+### P8.1 / P8.2 / P8.3 / P8.4 / P8.5 / P8.6 — real-shell end-to-end (Tauri 2 window + WebView2)
 
 Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
 mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
@@ -573,8 +573,8 @@ the executor surface, driven through the real workbench buttons:
   `criteria:"[B]"` → winner is bot B's reply (1 hit vs 0), 5 dispatches, ~9.7s (two webview turns);
   **`merge_concat`** → `out-1.md` = A's reply + `\n\n` + B's reply.
 - All 14 node kinds now have a `done` instance in a real-shell project. Not exercised in the shell:
-  the 驳回 *button* (it opens `window.prompt`, which would block the automation) and a `subgraph`
-  child with more than one sink. `merge_judge.judgeBotId` was added in the fourth pass below.
+  a `subgraph` child with more than one sink. The 驳回 *button* was added in the sixth pass below
+  (CDP Page domain); `merge_judge.judgeBotId` in the fourth pass.
 
 Third pass (P8.3 — a step is now exclusive per project; `ui_smoke` still 135, `cargo test -p
 musedesk-desktop` 1 passed). The real shell reproduced the missing `is_running` guard on
@@ -611,6 +611,19 @@ sends 6.2 s apart, `#3` / `#5`), other accounts are unaffected. Not covered by t
 `broadcast_prompt` / `handoff_conversation` and the raw `theater_*` commands drive the same
 account window directly.
 
+Sixth pass (P8.6 — the 驳回 button / `window.prompt` dialog, no source change, `ui_smoke` 135).
+The 驳回 button calls `window.prompt("驳回理由（可选）", "")` before `runStep("project_human_decision", {approve:false, note})`,
+so the modal blocks the renderer (and any later `Runtime.evaluate` on the same socket). The CDP helper
+now has `on(method, fn)` / `send(method, params)` (fire-and-forget, for the blocked evaluate) /
+`call(method, params)`; the driver does `Page.enable` → `Page.javascriptDialogOpening` →
+`Page.handleJavaScriptDialog` → clicks `.node-card .node-gate button:not(.ok)`. Fill-in: dialog
+`{type:"prompt", message:"驳回理由（可选）", defaultPrompt:""}`, accepted with
+`promptText:"驳回：理由从对话框填入"` → `status=failed`, `gate` failed with that text,
+`node.human_rejected` text = that text, `bot`/`out` skipped, 1 dispatch, 8 events, no artifacts, 0 mock
+sends. Dismiss: `accept:false` → prompt returns null → `note=null` → `gate.error="rejected by human"`,
+`node.human_rejected` text `null`, same shape. Re-run for reproducibility: `proj-1a2882200fa-8` /
+`proj-1a28822050c-9`, same results, stdout in the out-of-repo `verify-shell/run14.out`.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -639,11 +652,13 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   unbounded, and there is no retry backoff.
 - Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
-  The 驳回 button and a multi-sink `subgraph` child were not run in a real shell window
-  (`merge_judge.judgeBotId` was, fourth pass — the unparseable-judge-reply error path is still
-  unit-only). Two-account concurrency was measured in the fifth pass (different accounts run in
-  parallel; same-account turns serialise). Still unmeasured: three accounts at once, and the
-  focus switch on the real site.
+  Still not run in a real shell window: a multi-sink `subgraph` child; the unparseable-judge-reply
+  error path (unit-only); three accounts at once; the focus switch on the real site. The 驳回 button
+  was run in the sixth pass (CDP Page domain, `window.prompt` filled and dismissed); the other JS
+  dialogs in `app.js` (5 `alert(`, 5 `window.confirm(`) were not driven in the shell — the CDP dialog
+  handler would auto-accept them.
+  Two-account concurrency was measured in the fifth pass (different accounts run in
+  parallel; same-account turns serialise).
   One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
   `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
   measure per-node wall time.

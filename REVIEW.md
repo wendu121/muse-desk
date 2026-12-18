@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev16: p8.5-account-turn-lock) -->
+<!-- reviewed-by: independent-subagent (rev17: p8.6-reject-button-dialog) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -959,3 +959,67 @@ HEAD 仍 `37a5584`（P8.4），工作树 `M VERIFICATION.md`、`M rust/README.md
 5. **（极低，实现细节）** — `account_turn_lock` 的 `HashMap` 条目按 `account_id` 只增不删（删账号/删 bot 后残留一个空 `Arc<Mutex<()>>`，量级与账号数相同，无实际影响）；如在意可在删账号路径 `remove`，否则保持现状即可。另 `WebviewRunner::run` 目前只在 `spawn_blocking` 线程上被调用（bot_cmds.rs:451-462），这是「std `Mutex` 阻塞等待不会卡 async worker」的前提，建议在 `WebviewRunner` 注释里写死这条约束，避免日后把 `Executor` 直接搬到 async worker 上时踩坑。
 
 无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md`；`git status --short` 与复审开始时一致（除 `REVIEW.md` 外仍是 `VERIFICATION.md`、`rust/README.md`、`rust/apps/desktop/src/bot_cmds.rs` 三个未提交文件）。
+
+## § rev17 — P8.6（真壳 `human_gate`「驳回」按钮 / `window.prompt` 对话框，CDP Page 域）复审
+
+**结论：PASS**（无阻断问题；6 条非阻断 nit：控制台输出未留痕、脚本缺 dialog 断言、cdp_client 超时未清 pending、缺口清单只提了一个 `alert`、文档措辞三处、exe 与在跑壳不同构建时间）
+
+### 范围
+
+HEAD 仍 `9a4fb40`（P8.5），`git status --short` 只有 `M VERIFICATION.md`、`M rust/README.md`（`git diff --stat`：+42/-10 —— VERIFICATION +23/-2、README +29/-8）；产品源码 / 测试零改动（`rust/apps/**`、`rust/crates/**`、`rust/scripts/**` 均不在 diff 内）。`VERIFICATION.md` = 新增「### 第六轮（P8.6）…」（:1123-1139）+ 改写缺口里「驳回按钮没点」那条（:1145-1147）；`rust/README.md` = 标题加 `/ P8.6`（:534）、Second pass 的 Not exercised bullet（:575-577）、新增 `Sixth pass (P8.6 …)` 段（:614-624）、`### Next` 覆盖 bullet（:652-659）。仓外 `verify-shell/`：`cdp_client.mjs`（mtime 15:44）+ 新 `run14_reject_button.mjs`（mtime 15:45），其余未动（`mock_muse.py` 仍 15:22）。本轮只读代码 / 盘面 / 仓外脚本，只改 `REVIEW.md`。
+
+独立复跑：`node rust/scripts/ui_smoke.mjs` → **`135 passed, 0 failed, 135 total`**（EXIT=0），与 VERIFICATION:1139 / README:614 一致。未跑 `cargo`（源码零 diff，2 passed 沿用第五轮 / rev16 复跑结果，见 nit 5b）。
+
+### 盘面逐值核对（PASS）
+
+| 项 | 盘上事实 | 与文档 |
+|---|---|---|
+| A `proj-1a2881ccdbc-6` project.json | `status=failed`、`dispatches=1`、`completedAt=null`、`updatedAt=1797579919163`（15:45:19.163）、`maxDispatches=24`、`brief=驳回A：填理由后驳回`、`name=真壳-驳回-1797579918779` | 一致 |
+| A state.json | `in=done(a1)`、`gate=failed(a0, error="驳回：理由从对话框填入")`、`bot=skipped(a0)`、`out=skipped(a0)`；`failed=true`、`completed=false`、`dispatches=1` | 一致（`gate.error` 逐字命中） |
+| A events.jsonl | **8 行**：`project.started` → `node.dispatched in` → `node.completed in` → `node.awaiting_human gate` → `node.human_rejected gate text="驳回：理由从对话框填入"` → `node.skipped bot` → `node.skipped out` → `project.failed` | 一致 |
+| A artifacts | 目录存在、**0 条目**（`[]`） | 一致 |
+| B `proj-1a2881cd1f1-7` | `status=failed`、`dispatches=1`、`gate=failed(a0, error="rejected by human")`、`bot/out=skipped`；events 8 行、第 5 行 `node.human_rejected gate text=null`；artifacts 空 | 一致（与 `graph.rs:801-804` 的 `note.unwrap_or_else(|| "rejected by human")` + `app.js:915/920` 的 `|| ""` → `note || null` 完全吻合） |
+| mock 新发送 | `verify-shell/events.jsonl` 仍 **44 行**，末行 `ts=1797579448994`（15:37:28.994）；全文无 `ts ≥ 1797579918000` 的行 | 一致（「0 新发送」成立，且与 `bot=skipped`、`dispatches=1` 互证；`human_gate` 不计派发见 `graph.rs:485-497`，`dispatches=1` 只来自 `in`） |
+| 真壳环境 | `tasklist` 有 `musedesk-desktop.exe` PID **27904**；`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort` 首行 **64598**（mtime 15:36） | 一致 |
+| 时间线 | A 建 15:45:18.780 → gate awaiting 18.920 → `node.human_rejected` 19.163（Δ243ms）；B 建 19.857 → reject 20.139（Δ231ms） | 与「0.2s 后 failed」自洽（数字本身出自控制台，见 nit 1） |
+
+### 逐项核对
+
+**1. 是真点了按钮，不是 invoke 绕过（PASS，断言见 nit 2）** — `run14_reject_button.mjs:117-122` / `:146-151` 发 `Runtime.evaluate` 执行 `document.querySelector(".node-card .node-gate button:not(.ok)").click()`；选择器与 `app.js:857`（`node-card` 模板串）、`app.js:901-925`（`.node-gate` 内只有 `button.ok`「批准」和无 class 的「驳回」）对得上，点击前有 `if (s.gateBtns.no !== 1) throw`（:114 / :143）钉住「恰好 1 个驳回按钮」。run14 全篇没有 `invoke("project_human_decision")`；反过来 `驳回：理由从对话框填入` 在 `verify-shell/` 里只出现在 `run14_reject_button.mjs:19/104`（`run7_extra.mjs:76` 用的是 `驳回测试`），而它逐字进了 `state.json` 的 `gate.error` 与 `events.jsonl:5` 的 `text` —— 只有 `window.prompt` 真返回了 `promptText` 才可能产生。B 的 `text=null` + `error="rejected by human"` 反向证明 `accept:false → prompt 返回 null → note="" → note||null → null` 的取消链。假阳性风险：无 —— 点不到就 `settle(30_000, …, x.status === "failed")` 超时抛错，`SUMMARY` 不会打印。
+
+**2. `send()` + `Page.handleJavaScriptDialog` 是否真能解开被挂起的 evaluate（PASS）** — 机理正确：`cdp_client.mjs:86-90` 的 `send` 不入 `pending`，被 `window.prompt` 挂住的 `Runtime.evaluate` 永不 await；`Page.javascriptDialogOpening` 在浏览器侧到达（renderer 被挂不影响浏览器进程派事件），handler 里 `call("Page.handleJavaScriptDialog", …)`（run14:25-27）带响应返回；随后 `settle` 的 `ev(snapExpr)` 排在点击 evaluate 之后，dialog 关掉才执行。盘上 `failed` 在 243ms 内落盘，说明链路确实通。`on()` 派发正确（`cdp_client.mjs:36-40`，按 `m.method` 遍历 listener，异常被 catch 不打断 ws 循环）；`id` 由 `evaluate / send / call` 共用同一计数器（:21/:48/:87/:94）→ **不会撞号**；`send` 的响应因 `pending.has(m.id)` 为假而落到 `m.method` 分支被丢弃（:31-40），无副作用。
+
+**3. 诚实性（PASS，缺口清单见 nit 4）** — 没把 invoke 说成按钮：第二轮表（VERIFICATION:1035）仍明写 `project_human_decision {approve:false, note:"驳回测试"}` 是程序化调用，第六轮单列并注明「之前的脚本只能绕过 UI」；`alert` 明确标「只实测过 prompt 类型」。README:654-657 的「已跑 / 未跑」也分开写。唯一不完整处是缺口只提了 `runStep` catch 那一个 `alert`（app.js 实际有 10 处对话框）。
+
+**4. 文档一致性（PASS）** — `grep 驳回 / prompt / 绕过 / Not exercised` 两份文档：除第六轮新节与改写后的缺口句，没有残留「驳回按钮未测」的旧句（VERIFICATION:1035/:1039 是第二轮历史记录，本身正确）。README 标题 :534 已含 `/ P8.6`；:575-577 已把驳回移出「未跑」；`Sixth pass` :614-624 与 VERIFICATION 表 :1136-1137 逐值一致（`{type:"prompt", message:"驳回理由（可选）", defaultPrompt:""}`、`promptText`、`failed`、`bot/out skipped`、`1 dispatch`、`8 events`、`no artifacts`、`0 mock sends`）；`### Next` :652-659 的「仍缺」清单 = 多 sink subgraph / 不可解析评审回复 / 三账号 / 真实站点焦点 / alert。`Total Rust tests: 117`（:532）本轮无新增测试，不需改。
+
+### 非阻断发现
+
+1. **（低，证据留痕）run14 的控制台输出没落盘** — VERIFICATION:1136 的 `Page.javascriptDialogOpening {type:"prompt", message:"驳回理由（可选）", defaultPrompt:""}`、`sub=running · 1/24 次派发`、`0.2s` 三项只能从 run14 的 stdout 复核；`verify-shell/` 里 15:45 只新增 `cdp_client.mjs`（15:44）与 `run14_reject_button.mjs`（15:45），没有 `run14.out`。盘上能独立证明的是「`promptText` 落进 `gate.error` / `event.text`」与最终状态（已逐值核对，成立），对话框载荷本身属「按脚本输出采信」。修法：`node run14_reject_button.mjs 64598 2>&1 | tee verify-shell/run14.out`，或在脚本末尾 `fs.writeFileSync(path.join(import.meta.dirname,"run14.out"), JSON.stringify({A:{pid:pidA,final:finalA,dialogs:dialogsA}, B:{pid:pidB,final:finalB,dialogs:dialogsB}}))`。
+
+2. **（低，脚本断言）`dialogs` 只打印不断言，点击的 evaluate 响应被丢弃** — run14:128-130 / :157-159 仅 `console.log`，没有 `if (dialogsA.length !== 1 || dialogsA[0].type !== "prompt") throw`；`cdp.send` 不登记 `pending`（`cdp_client.mjs:86-90`），所以 `.click()` 若抛异常（选择器空）没有任何输出。当前不会假阳性（点不到 → `settle` 30s 超时抛错），但若日后 UI 改成不弹 prompt 直接提交（`note=""`），脚本照样「通过」，只有人工读 error 文本才发现；另外 handler（run14:20-31）对任何 dialog 类型都用同一 plan 自动 accept，`runStep` catch 的 `alert` 若意外出现会被静默吞掉。修法：settle 后加 `if (dialogsA.length !== 1 || dialogsA[0].type !== "prompt") throw new Error("unexpected dialogs " + JSON.stringify(dialogsA));`，handler 首行 `if (p.type !== "prompt") console.log("[dialog] unexpected type", p.type);`。
+
+3. **（极低，cdp_client nit）超时分支不清 `pending`，`on()` 无退订** — `evaluate` 的定时器（:50-57）与 `call` 的定时器（:96-102）超时时只 `resolve({__timeout:true})`，不 `pending.delete(i)`：entry 永驻 Map，晚到的响应还会再调一次已 resolve 的 `resolve`（无害，泄漏量级 = 超时次数）。修法：`pending.delete(i)` 写进 timeout 回调（或 resolve 回调统一删）。`on()`（:108-111）无 unsubscribe，本脚本只 connect 一次，无实际影响。
+
+4. **（低，缺口清单不完整）app.js 的 JS 对话框不止一个 `alert`** — 全仓 `alert(` 5 处（app.js:155 / 203 / 1052 / 1073 / 1283）、`window.confirm(` 5 处（:101 删账号 / :198 删 Bot / :567 删连线 / :872 删节点 / :1363 删节点）。VERIFICATION:1146-1147 与 README:656-657 只提 `runStep` catch 的 `alert(...)`。本轮真壳只实测了 `prompt` 类型，这 10 处 confirm/alert 都没走过 dialog handler，而 run14 的 handler 会自动 accept 它们（`promptText` 对非 prompt 类型被忽略）。建议两处改成「真壳只实测过 `prompt`（驳回按钮）；`alert` 5 处（含 runStep catch）与 `confirm` 5 处（删账号/Bot/连线/节点）未实测，CDP 脚本目前会自动 accept 它们」。
+
+5. **（极低，文档措辞）** —
+   (a) VERIFICATION:1136「events 8 条（`node.awaiting_human gate` → …）」列的是**后 5 条**，前 3 条是 `project.started` / `node.dispatched in` / `node.completed in`，建议写「8 条，后 5 条为 …」。
+   (b) VERIFICATION:1139 的「`cargo test -p musedesk-desktop` 仍 2 passed」本轮未重跑（`rust/apps/desktop/src/bot_cmds.rs` 内容 == HEAD、无 diff），宜标「沿用第五轮 / rev16 复跑结果」；`ui_smoke` 我已复跑 135。
+   (c) 缺口节（VERIFICATION:1145-1147）这条现在是「已跑通」的陈述，混在「未验证」列表里读着别扭；建议压成只留 alert/confirm 的缺口句，已跑通部分留在第六轮表里说。
+   (d) VERIFICATION:1035 的第二轮驳回行（invoke 路径）可加一句「（按钮 UI 路径见第六轮 :1123）」，方便从旧记录跳过来。
+
+6. **（极低，环境留痕）盘上 exe 与在跑的壳不是同一次构建时间** — `rust/target/debug/musedesk-desktop.exe` mtime **15:42**，而在跑的壳 PID 27904 起于 **15:36:58**（`DevToolsActivePort` mtime 15:36、端口 64598 至今未变）。源码无 diff（`bot_cmds.rs` 内容 == HEAD，仅 mtime 15:41 被碰过），两个二进制同源、不影响任何结论；但 VERIFICATION:1139 写「未重编」时最好点明「壳是 15:36 的构建，15:42 的 exe 是复审期 cargo 复跑重链，源相同」，免得后来人看到 exe 比壳新而怀疑测的是旧二进制。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md` / 仓外脚本；`git status --short` 与复审开始时一致，只多了 `M REVIEW.md`（即 ` M VERIFICATION.md`、` M rust/README.md`、` M REVIEW.md` 三项），未 commit、未 checkout。
+
+### 主线程处理（rev17 之后，commit 前）
+
+- **nit 1（已修）** — `run14_reject_button.mjs` 的 stdout 现在同时写入 `verify-shell/run14.out`（UTF-8，含两处 dialog 载荷）；加落盘后重跑一轮：`proj-1a2882200fa-8`（A，`gate.error="驳回：理由从对话框填入"`）/ `proj-1a28822050c-9`（B，`gate.error="rejected by human"`、`node.human_rejected` text `null`），均 `failed`、dispatches 1、8 events、artifacts `[]`、mock `events.jsonl` 仍 44 行。VERIFICATION 第六轮补了「复现第二轮」一句。
+- **nit 3（已修一部分）** — `cdp_client.mjs` 的 `evaluate` / `call` 超时分支改为 `pending.delete(i)` 后再 `resolve({__timeout:true})`；`on()` 无退订保留（脚本一次性运行，不需）。
+- **nit 4（已修）** — 缺口句改成缺口口吻并覆盖全量：`app.js` 5 处 `alert(`（:155 / :203 / :1052 / :1073 / :1283）与 5 处 `window.confirm(`（:101 / :198 / :567 / :872 / :1363）都没在真壳走过，run14 的 handler 只实测 `prompt`、别的类型按 `plan` 自动接受。README Next 同步。
+- **nit 5（已修）** — (a) 表 A 写「events 8 条（后 5 条：…）」；(b) 第六轮末改「未重编、未重跑 cargo test（上轮 2 passed）；`ui_smoke` 重跑 135 passed」；(c) 把「已跑通」陈述移出缺口、缺口句只留 JS 对话框；(d) 第二轮「闸门驳回」行加「（按钮 UI 路径见第六轮）」。
+- **nit 6（已修）** — 第六轮末补：壳起于 15:36:58，盘上 exe mtime 15:42:09 是提交前同源再次构建。
+- **nit 2（未修，留 nit）** — run14 仍不显式断言 `dialogsA.length === 1 && type === "prompt"`，也不校验点击 `Runtime.evaluate` 的响应。
+
+（此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/` 两脚本。）

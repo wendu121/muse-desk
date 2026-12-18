@@ -1032,7 +1032,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 | `merge_judge`（criteria `[B]`） | `proj-1a287e4a52f-a` | `completed`、dispatches 5、9.7s（池 2 个 webview turn）、`out-1.md` = `[B] echo:…`（B 1 命中 vs A 0；A/B 候选 artifacts 都在） |
 | `merge_concat` | `proj-1a287e65efa-d` | `completed`、dispatches 5、9.7s、`out-1.md` = A 的回声 + `\n\n` + B 的回声 |
 | `branch_if` 未选中 | `proj-1a287e50bad-b` | `completed`、dispatches 2、`out=skipped`、events 含 `node.skipped out`、无 artifacts |
-| 闸门驳回 | `proj-1a287e50c94-c` | `project_human_decision {approve:false, note:"驳回测试"}` → `status=failed`、`gate=failed`（error `驳回测试`）、`out=skipped`、events `node.human_rejected gate "驳回测试"` / `node.skipped out` / `project.failed` |
+| 闸门驳回 | `proj-1a287e50c94-c` | 程序化 `project_human_decision {approve:false, note:"驳回测试"}`（按钮 UI 路径见第六轮） → `status=failed`、`gate=failed`（error `驳回测试`）、`out=skipped`、events `node.human_rejected gate "驳回测试"` / `node.skipped out` / `project.failed` |
 
 本轮未改任何源码（`ui_smoke` 仍 135 passed）；真壳两轮合计覆盖了 14 种节点全部：`input_text` / `input_file` /
 `bot_chat` / `bot_pool` / `merge_concat` / `merge_vote` / `merge_judge`（criteria 路径）/ `branch_if`（两分支）/
@@ -1120,12 +1120,41 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 范围说明：这把锁只盖住 `WebviewRunner` 的项目派发；`theater_inject_message` / `theater_extract_reply` 等 `theater_*`
 原语与 `broadcast_prompt` / `handoff_conversation`（`theater_cmds.rs`）直接驱动同一个账号窗口，**不拿这把锁**。
 
+### 第六轮（P8.6）：`human_gate`「驳回」按钮 —— `window.prompt` 对话框（CDP Page 域）
+
+`app.js` 的「驳回」按钮先 `window.prompt("驳回理由（可选）", "")` 再
+`runStep("project_human_decision", {approve:false, note})`；模态框挂住 renderer 主线程（同 ws 上后续 `Runtime.evaluate` 也排队），
+之前的脚本只能绕过 UI 直接 `invoke("project_human_decision")`。本轮把这一环补上（只改仓外 `verify-shell/`，未改产品源码）：
+
+- `verify-shell/cdp_client.mjs` 增加 `on(method, fn)`（CDP 事件订阅）、`send(method, params)`（不等响应 —— 给挂起的 evaluate 用）、
+  `call(method, params)`（带响应，用于 `Page.enable` / `Page.handleJavaScriptDialog`）。
+- `verify-shell/run14_reject_button.mjs`：`Page.enable` → 监听 `Page.javascriptDialogOpening` →
+  `Page.handleJavaScriptDialog` 应答 → 用 fire-and-forget 的 `Runtime.evaluate` 点 `.node-card .node-gate button:not(.ok)`。
+  stdout 同时写入 `verify-shell/run14.out`（dialog 载荷只在控制台里出现，见 rev17 发现 1）。
+
+| 场景 | 项目 | 结果 |
+|---|---|---|
+| A：填理由 → 确定 | `proj-1a2881ccdbc-6` | 起跑后 `gate=waiting_human`、卡片 `批准×1 / 驳回×1`、`sub=running · 1/24 次派发`；点驳回 → 收到 `Page.javascriptDialogOpening {type:"prompt", message:"驳回理由（可选）", defaultPrompt:""}` → `handleJavaScriptDialog{accept:true, promptText:"驳回：理由从对话框填入"}` → 0.2s 后 `status=failed`、`gate=failed(error="驳回：理由从对话框填入")`、`bot/out=skipped`、`dispatches=1`、events 8 条（后 5 条：`node.awaiting_human gate` → `node.human_rejected gate "驳回：理由从对话框填入"` → `node.skipped bot` → `node.skipped out` → `project.failed`）、artifacts `[]`、mock 新发送 **0**（下游 Bot 没跑） |
+| B：对话框点取消 | `proj-1a2881cd1f1-7` | 点驳回 → 同一 prompt → `handleJavaScriptDialog{accept:false}` → prompt 返回 null → `note=null`；`status=failed`、`gate=failed(error="rejected by human")`、`node.human_rejected gate` 的 `text=null`、`dispatches=1`、artifacts `[]`、mock 新发送 **0** |
+
+复现第二轮（脚本加了 `run14.out` 落盘后重跑）：`proj-1a2882200fa-8`（A）→ `failed`、
+`gate.error="驳回：理由从对话框填入"`、8 events、`artifacts=[]`；`proj-1a28822050c-9`（B）→ `failed`、
+`gate.error="rejected by human"`、`node.human_rejected` text `null`、8 events、`artifacts=[]`；两次 dialog 都是
+`{type:"prompt", message:"驳回理由（可选）", defaultPrompt:""}`，mock `events.jsonl` 仍 44 行（0 新发送）。
+stdout 落在 `verify-shell/run14.out`。
+
+本轮未改产品源码，未重编、未重跑 cargo test（上轮 `cargo test -p musedesk-desktop` 2 passed）；`ui_smoke` 重跑 **135 passed**。
+壳 PID 27904 / CDP 64598 / mock 8765（进程启动于 15:36:58；磁盘上 `target/debug/musedesk-desktop.exe` 的 mtime 15:42:09
+是提交前同一源码的再次构建）。
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
   真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测层面验证过。
-- 真壳下没点「驳回」按钮：它走 `window.prompt`，模态框会把 CDP 自动化卡住；驳回的后端语义已用
-  `invoke("project_human_decision", {approve:false})` 实测（见上表）。
+- 除 `window.prompt`（「驳回」按钮，第六轮）外，`app.js` 里的 JS 对话框都没在真壳走过：5 处 `alert(`（`runStep` 等
+  `catch` 里的 `alert(String(e))`，:155 / :203 / :1052 / :1073 / :1283）与 5 处 `window.confirm(`（删账号 :101 / 删 Bot :198 /
+  删连线 :567 / 删节点 :872 与 :1363）。run14 的 dialog handler 只实测过 `prompt` 类型，遇到别的类型会按当前 `plan`
+  自动接受（`alert`/`confirm` 没单独跑过）。
 - `merge_judge.judgeBotId` 已在第四轮真壳跑通（`?tag=J` 的 mock 页固定回 `2`）。**仍缺**：评审 Bot 回复不可解析
   （`parse_choice` 失败 → retryable）只在 `p7_kinds` 单测里覆盖、没在真壳跑；同理 unknown judge bot 只有单测
   （`judge_bot_picks_a_candidate_by_number` 覆盖回复 `"2"` / `"选 1"` / unknown / 不可解析四种）。
