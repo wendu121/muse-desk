@@ -651,14 +651,34 @@ all ran through the real UI: A `pool{A,B} → judge{K(not-a-number-<x>)} → out
 dispatches, judge attempt 2, `judge-1.md` = `not-a-number-e` → `judge-2.md` = `not-a-number-g`,
 `node.retrying` then `node.failed … did not name a candidate number (1..=2): "not-a-number-g"`,
 16 events; B1 single candidate + `{N(2-<x>)}` → `failed`, 4 dispatches, `(1..=1): "2-a"` →
-`"2-c"`, 14 events; B2 single candidate + `{L(1)}` → `completed`, `choice:1`, 4 dispatches,
-13 events, `out-1.md` = A's reply; C `update_bot J {enabled:false}` → `failed` on **attempt 1**
+`"2-c"`, 14 events; B2 single candidate + `{L(1-<x>)}` → `completed`, `choice:1`, 4 dispatches,
+14 events, `out-1.md` = A's reply; C `update_bot J {enabled:false}` → `failed` on **attempt 1**
 with `merge_judge judge: judge bot … is disabled` (config error, no `node.retrying`), 4
 dispatches, `finally` restores `enabled:true`; D1 11 candidates from a `transform` array +
 `{J(2-<x>)}` → `completed`, `choice:2`, `out:"b"`, 11 `scores` (empty `botId` for plain-string
-candidates), 3 dispatches; D2 same 11 candidates + `{M(11)}` → `choice:11`, `out:"k"`.
-13 new mock sends in total, matching the webview turns of the six scenarios. Driver:
-`verify-shell/run16_judge_abnormal.mjs` → `run16.out`.
+candidates), 3 dispatches; D2 same 11 candidates + `{M(11-<x>)}` → `choice:11`, `out:"k"`.
+13 new mock sends in the pre-assertion six-scenario run, matching the webview turns of the six
+scenarios. Driver: `verify-shell/run16_judge_abnormal.mjs` → `run16.out`.
+
+The driver was then rewritten with per-scenario expectations and an exit code: `#wb-start` must
+exist and be enabled, the 60s wait must end in `wb.busy=false` + a status other than idle/running
+(else throw), and `verify()` asserts status / dispatches / event count / judge
+state-attempt-error-choice-out-scores / out state / `node.retrying` presence / artifact names and
+contents / empty `final.errs` / J restored to enabled. Any failure prints `FAILURES` and exits 1,
+a clean run prints `ASSERTIONS all passed` and exits 0, and every log line is appended to
+`run16.out` as it happens. Three runs on the mock: (1) on the P8.8 shell, A green, B1 failed only
+on literal letters (pages keep their bubbles across runs — `2-e`/`2-g` instead of `2-a`/`2-c`),
+then B2 hit the 60s terminal check because L's fixed `reply=1` equalled the bubble already on its
+page (baseline filter again; `proj-1a28852e3e6-18` left `idle`, 8 events, no judge artifact) →
+the shell (PID 27904) was killed and restarted (PID 37356, CDP 63857); L / M switched to
+`reply=1-{seq}` / `reply=11-{seq}` and expectations became prefix + `^<n>-[a-z]$` + judge-1 ≠
+judge-2; (2) the second run exited 1 on a single `[B2-single-ok] events 14 != 13` — B2's
+`events.jsonl` has 14 lines (the first table and REVIEW rev19 said 13) → fixed expectation and
+docs; (3) the third run (`proj-1a28856385d-6` … `proj-1a288571f35-b`) was green on all six
+scenarios, `EXIT=0`, `ASSERTIONS all passed`; mock `events.jsonl` 65 → 100 (9 + 13 + 13). After
+adding `re: "^2-[a-z]$"` to D1's `judge-1.md` expectation and an `EXIT <0|1>` trailer line, a
+fourth run (`proj-1a2886119bb-c` … `proj-1a28861fd3f-11`) was green again (`SHELL_EXIT=0`,
+`run16.out` 23 lines ending `EXIT 0`); mock 100 → 113.
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the

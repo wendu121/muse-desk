@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev19: p8.8-merge-judge-edges) -->
+<!-- reviewed-by: independent-subagent (rev20: p8.8-run16-assertions) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1163,3 +1163,77 @@ HEAD `9c4856e`（P8.7，2026-12-18 16:09:15 +0800）；`git status --short` 为 
 - **nit 5（未修，留 nit）** — `run16_judge_abnormal.mjs` 仍无期望断言、恒退出 0，等待循环 60s 到点不校验终态，中段异常不写 `run16.out`；本次实跑六场景 `busy:false` + 终态 + 盘面 + `run16.out` 四方吻合，无假阳性。
 
 （此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` 与仓外 `verify-shell/mock_muse.py` docstring。）
+
+## § rev20 — P8.8 断言化复跑（run16 期望断言 + 退出码 + 重启壳）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；4 条非阻断：D1 的 judge-1.md 只断言前缀未带正则、VERIFICATION 把 `error` 子串匹配写成「前缀」、三份 stdout 未落盘 EXIT 行、README「first run」的 13 次与三跑 (1) 的 9 次易混）
+
+### 范围
+
+HEAD `05ecb6d`（P8.8，2026-12-18 16:38:37 +0800）。`git status --short`：` M VERIFICATION.md`、` M rust/README.md`；`git diff --numstat` 36/7、21/4，`git diff --check` 干净；两文件均为整文件 CRLF（VERIFICATION 149227B、CRLF 1272 / LF 1272；README 60609B、CRLF 727 / LF 727），无混用行尾、无整文件行尾改动。产品源码 / 测试零 diff；`rust/target/debug/musedesk-desktop.exe` mtime `2026-12-18 15:42:09`（LastWriteTime 15:42:09.638）→ **未重编**属实。仓外 `verify-shell/`：`run16_judge_abnormal.mjs` 16:48:01、`run16.out` 16:49:06（22 行）、`mock_muse.py` 16:38:20（docstring 已改成 bubble counter 表述，`add()` 对 user/assistant 各 `seq += 1`、回复取 `seq - 1`，每次发送前进 2 个字母 a/c/e…，与文档一致；仓外文件无版本基线，不能 diff，只能核当前实现）；`/tmp/run16_stdout.txt` 16:45:23（13 行）、`/tmp/run16_stdout2.txt` 16:47:37（22 行）、`/tmp/run16_stdout3.txt` 16:49:06（22 行）仍在。
+
+**独立执行**（未重跑 `run16`、未改任何代码/文档/盘面/进程）：
+
+- `git status --short` / `git diff --numstat` / `git diff` / `git diff --check`；Python 统计两文件字节与 CRLF/LF/CR 计数。
+- 通读 `run16_judge_abnormal.mjs` 全文（360 行）与 `run16.out`（22 行），对照六个 `exp*` 与 `verify()` / `scenario()` / 顶层 try-catch-finally；`cmp /tmp/run16_stdout3.txt verify-shell/run16.out` → **字节相同**。
+- 盘面：`%APPDATA%/com.musedesk.rust/workspace/projects/` 下逐目录读 `project.json` / `state.json`（如有）/ `events.jsonl` 逐行 / `artifacts/` 文件内容（13 个目录：`-18`、`-0..-5`、`-6..-b`；另复核旧的 `-10..-15` 与第 1 跑 `-16` / `-17` / `-18`）。
+- `/tmp/run16_stdout.txt` / `stdout2` / `stdout3` 全文（utf-8 无乱码）核对 FATAL / FAILURES / 末行；检索 `EXIT`。
+- `verify-shell/events.jsonl`：`wc -l` = 100，按 tag 计数；逐行看第 66–74 / 75–87 / 88–100 行（三跑增量）。
+- 环境：系统进程/端口查询与 `Get-Item` 文件时间，Python 读 `DevToolsActivePort` 原始字节（`b'63857\n/devtools/browser/3c38d437-...'`）。
+- 源码：读 `rust/apps/desktop/src/bot_cmds.rs:180-230`（`project_artifacts`）与 `:281-395`（`run_prompt_in_webview` baseline、`account_turn_lock`、`WebviewRunner`）。
+
+### 盘面 / 证据逐项核对（PASS）
+
+| 项 | 盘上事实 | 与文档 |
+|---|---|---|
+| 第 1 跑 A `proj-1a288525f74-16` | `failed`、dispatches 5、16 events、judge failed/2、`not-a-number-k`、`judge-1.md`=`not-a-number-i`、`judge-2.md`=`not-a-number-k`；stdout1 无 A 的 FAILURES 项 → A 通过 | 一致 |
+| 第 1 跑 B1 `proj-1a28852aac6-17` | `failed`、dispatches 4、14 events、judge failed/2、error `…(1..=1): "2-g"`、`judge-1.md`=`2-e`、`judge-2.md`=`2-g`；stdout1 FAILURES 4 条全是字面量 `2-e/2-g vs 2-a/2-c`（error/retrying/judge-1/judge-2） | 一致（`2-e`/`2-g` 对 `2-a`/`2-c`） |
+| 第 1 跑 B2 卡住 `proj-1a28852e3e6-18` | `project.json` `status=idle`、`dispatches=0`；**无 `state.json`**；`events.jsonl` 8 行，末行 `node.dispatched`（到 judge 派发为止）；`artifacts/` 只有 `pool-bot-1a287a847d3-0-1.md`（无 `judge-1.md`）；stdout1 末段 `FATAL Error: [B2-single-ok] run did not reach a terminal state in 60s (last={"busy":true,"status":"idle"})` + `FAILURES [...]` | 一致 |
+| 第 1 跑 prep URL | stdout1 prep：`L …?tag=L&reply=1`、`M …?tag=M&reply=11`（固定回复）；K/N/J 已带 `{seq}` | 一致（首跑 L/M 固定） |
+| 第 2 跑 `-0..-5` | `-0` A `failed`/5/16 events/judge a→c；`-1` B1 `failed`/4/14 events/`2-a`→`2-c`；`-2` B2 `completed`/4/**14 events**/judge-1=`1-a`/`scores[0].botId=bot-1a287a847d3-0`/`out-1.md`=`[A] echo:… #5`；`-3` C `failed`/4/13 events/judge failed/1 `is disabled`/无 `node.retrying`/artifacts 仅 2 份 pool；`-4` D1 `completed`/3/10 events/`2-a`/`out-1.md`=`b`/scores 11 项首项 botId=`""`；`-5` D2 `completed`/3/10 events/`11-a`/`out-1.md`=`k`/scores 11 项首项 `""` | 一致（名字 `真壳-judge-<label>-…` 对号） |
+| 第 2 跑 stdout2 | 22 行，无 FATAL，末行唯一 `FAILURES ["[B2-single-ok] events 14 != 13"]`；六场景均跑完（6 个项目都在盘上） | 一致 |
+| 第 3 跑 `-6..-b` | `-6` A `failed`/5/16 events/`not-a-number-e`→`g`；`-7` B1 `failed`/4/14/`2-e`→`2-g`；`-8` B2 `completed`/4/**14**/`1-c`/scores[0].botId`bot-1a287a847d3-0`；`-9` C `failed`/4/13/judge attempt 1 `is disabled`/无 retrying/仅 pool 产物；`-a` D1 `completed`/3/10/`2-c`/out `b`/scores 11 首项 `""`；`-b` D2 `completed`/3/10/`11-c`/out `k`/scores 11 首项 `""` | 一致 |
+| 第 3 跑 stdout3 / `run16.out` | 22 行；第 14 行 `restored J: {"id":"bot-1a28808fb6d-0","enabled":true}`；末行 `ASSERTIONS all passed`；`elapsedMs` 19025 / 14237 / 9664 / 9722 / 5273 / 5242；**与 `run16.out` 字节相同** | 一致（19.0/14.2/9.7/9.7/5.3/5.2s） |
+| B2 events 数 | `-2`、`-8` 的 `events.jsonl` 均 **14 行**（旧项目 `-12` 也是 14 行）；构成 `project.started` 1 + in 2 + pool 4 + judge 3 + out 3 + `project.completed` 1 = 14 | 14 正确；旧 13 为误记 |
+| mock `events.jsonl` | 100 行；tag 计数 A 44 / B 25 / J 4 / K 12 / N 8 / L 4 / M 3 | 一致 |
+| 三跑增量 | 第 66–74 行（9）：A,B,K,K,A,N,N,A,L = A 场景 4 + B1 3 + B2（pool A 1 + L 1）2；第 75–87 行（13）：A,B,K,K,A,N,N,A,L,A,B,J,M = 六场景 13；第 88–100 行（13）同构；相对 65 行增量 A+11/B+5/J+2/K+6/N+6/L+3/M+2 = 35 | 一致（9+13+13=35，65→100） |
+| 环境 | `musedesk-desktop.exe` PID **37356**（StartTime 16:46:18，路径 `rust\target\debug\musedesk-desktop.exe`）；`DevToolsActivePort` 首行 **63857**（监听 63857 → PID 1240 `msedgewebview2`，16:46:19 启动）；8765 监听 PID **6912** `python`（16:25:21 启动）；exe mtime **15:42:09** | 一致 |
+
+### 逐项核对
+
+1. **工作区与 diff 规模（PASS）** — 仅 `VERIFICATION.md`（+36/-7）与 `rust/README.md`（+21/-4）有改动；两文件均为纯 CRLF，无行尾漂移、无整文件重写；diff 内容与要求一致：VERIFICATION 改 L/M 账号行为 `-{seq}`、B2 行 13→14 events、新增「断言化复跑」段（三跑记录）、缺口两条更新（`merge_judge` 已跑面与 baseline 复现 L）；README 改 Eighth pass 的 B2 14 events、L/M `{seq}`、新增断言化复跑段。
+
+2. **脚本 `verify()` 断言覆盖与退出码（PASS；细节见发现 1/2）** — 六个 `exp*` 与 `verify()` 逐项核对：`f.errs` 为空（`Array.isArray && length===0`）；`status` / `dispatches` / `events.length`；`runs.judge[0..3]` 的 state / attempt / error 含 `errIncludes` / choice（A/B1/C 无）/ out（D1/D2 精确 `"b"` / `"k"`，B2 用 `outPrefix:"[A] echo:"`）/ scoresLen / scores[0].botId（B2 用 `"BOT_A"` 解析为 prep 的 `botA`，D1/D2 显式 `""`）；`runs.out[0]` state；`node.retrying` none/has 与文本；`eventTypes`；`artifacts` 必含（前缀匹配 `judge-1.md`/`judge-2.md`/`out-1.md`/`pool-bot-`）与 C 的 `/^judge-/`、`/^out-/` 禁有；`texts` 精确或 `{prefix, re}`；`textsDiffer`（A/B1）。退出路径：`check` 推 `failures`，顶层 catch 把异常推入 `failures` 并打 `FATAL`，`finally` 有失败打 `FAILURES` 并 `process.exitCode = 1`，无失败打 `ASSERTIONS all passed`；日志每行 `process.stdout.write` + `fs.appendFileSync(outPath, s + "\n")`，开头 `writeFileSync(outPath, "")` 清空。无未初始化变量：`let botA…` 在模块顶层第 138 行、早于第 347 行顶层 `await main()` 执行，`botA` 在 `prep` 后（第 235 行）赋值，六个 `scenario()` 都在其后调用，无 TDZ 问题；`verify()` 中 `botA` 仅 B2 分支用到。无吞错：页面内 `tryInv` 捕获的 invoke 错误写入 `final.errs` 并被断言为空；`main()` 内异常统上传顶层 catch；C 的 `finally` 仍执行恢复并 `check(restored.enabled===true)`，恢复本身抛错也会上传。`scenario()` 终态校验不会假阳性/假阴性：`#wb-start` 点击前检查存在且 `!disabled`，返回非 `"ok"` 即 throw；循环条件是 `!snap.busy && snap.status && snap.status !== "idle" && snap.status !== "running"`，点击后初始 `busy:true/idle` 或尚未置 busy 的 `idle` 都不会 break，60s 到点仍未终态则 `throw new Error("… run did not reach a terminal state in 60s (last=…)")`；`status` 为空（invoke 失败）也不会 break。`verify()` 在 `scenario()` 内调用，断言失败只记录不中断后续场景（第 2 跑盘上六个项目都生成可证），异常才中断并由顶层 `FATAL` 退出 1（第 1 跑 stdout1 可证）。
+
+3. **盘面三跑与文档项目 id ↔ 名称 ↔ 结果（PASS）** — 见上表：`-18` / `-0..-5` / `-6..-b` 的 `project.json` 名称分别带 A/B1/B2/C/D1/D2 标签，`status` / `dispatches` / `events.jsonl` 行数 / `state.json` 的 judge state-attempt-error-output / `artifacts` 及内容与 VERIFICATION 第 2/3 跑列表逐项一致；A、B1 的 `judge-1.md` ≠ `judge-2.md`（a/c、e/g、2-a/2-c、2-e/2-g）成立；C 无 `judge-*`/`out-*` 产物且 `attempt=1` 无 `node.retrying`；B2 的 `judge-1.md` 匹配 `^1-[a-z]$`（1-a / 1-c）、`scores[0].botId=bot-1a287a847d3-0`；D1 匹配 `^2-[a-z]$`（2-a / 2-c）、`out-1.md=b`；D2 匹配 `^11-[a-z]$`（11-a / 11-c）、`out-1.md=k`；D1/D2 `scores[0].botId` 为空串。B2 的 events 行数在 `-2`、`-8` 及旧 `-12` 上均为 14。
+
+4. **mock 计数（PASS）** — 见上表：100 行、A44/B25/J4/K12/N8/L4/M3 与文档终值一致；三跑切片 9 + 13 + 13 与场景 turn 数逐项吻合（第 1 跑 B2 卡住前已发 pool A 1 + L 1，合计 9，并非 0）；65→100 增量按 tag 与 65 行基线（A33/B20/J2/K6/N2/L1/M1）相加吻合。
+
+5. **运行环境（PASS）** — 当前壳 PID 37356、CDP 63857、mock 8765/PID 6912、exe mtime 15:42:09 全部与文档一致（详见上表）。旧壳 PID 27904 / CDP 64598 已退出，无法在当前环境直接复核，但第 1 跑 stdout1 的 L/M 固定 URL、60s FATAL 堆栈、`-16/-17/-18` 三个新项目与重启后新壳 16:46:18 启动的时间线互相吻合。三份 stdout 文件内容分别为：stdout1 13 行，结尾 `FATAL Error: [B2-single-ok] run did not reach a terminal state in 60s…` + `FAILURES [...]`（含 B1 4 条字面量断言 + fatal）；stdout2 22 行，结尾唯一 `FAILURES ["[B2-single-ok] events 14 != 13"]`；stdout3 22 行，末行 `ASSERTIONS all passed`，与 `run16.out` 字节相同。**三份文件均不含独立 `EXIT=` 行**（见发现 3）。
+
+6. **源码侧陈述（PASS）** — `bot_cmds.rs:314` `let baseline = last_reply(&win).await.unwrap_or_default();`、`:325` `if current.is_empty() || current == baseline { stable = 0 }`，行号与文本比较逻辑仍成立；`project_artifacts`（`:200-230`）返回 `Result<Vec<ArtifactInfo>, String>`，`ArtifactInfo { name, bytes, modified_ms }`（camelCase 序列化），目录不存在返回 `Ok(Vec::new())`，脚本 `info.map(a => a.name)` 取值方式成立；`account_turn_lock`（`:364-372`）是进程内 `static LOCKS` 的 `std::sync::Mutex`，`WebviewRunner::run` 在阻塞线程持锁到 `run_prompt_in_webview` 返回（`:389-393`），旧壳被 `taskkill` 后进程内锁随进程消失，新壳 PID 37356 重新建立锁表，因此重启后不再卡在 L 的旧 turn 上，与「旧壳 kill 释放 lock」的陈述一致。
+
+7. **文档自洽 / 旧数 / 错别字（PASS，措辞类见发现 2/4）** — VERIFICATION 第八轮首跑表 B2 行已由 13 改为 **14 events**，与盘上 `-12` 的 14 行一致；VERIFICATION 断言化复跑段与第 2 跑 stdout2 的唯一失败 `events 14 != 13`、盘上 14 行一致；README 中 B2 行已是 `14 events`，未再残留旧的 B2 `13 events`（仅保留历史失败信息 ``events 14 != 13`` 字面量）；两文件对三跑项目 id（`-0..-5`、`-6..-b`）、状态、耗时、mock 终值的记述一致。VERIFICATION 第八轮里「本轮（最终这一跑）mock 新发送 13 次」是 P8.8 断言化前那一跑的发送数，与 run16 三跑新增 35 次不冲突（同一节末新段已写明 65→100）。
+
+**REV19 旧误记更正**：`REVIEW.md` §rev19 表中 B2 `proj-1a28846d191-12` 写的 `4 dispatches / **13 events**` 中的 **13 events 属旧误记**；盘上该目录 `events.jsonl` 实为 **14 行**（`project.started` 1 + in 2 + pool 4 + judge 3 + out 3 + `project.completed` 1），与本轮 `-2` / `-8` B2 的 14 行以及 VERIFICATION / README 已修正值一致。此处仅作更正，不回改 §rev19 原文。
+
+### 非阻断发现
+
+1. **（低，测试断言覆盖）`expD1` 的 `judge-1.md` 只断言 `{ prefix: "2-" }`，未带 `^2-[a-z]$` 正则** — 与 `expB1` / `expD2` 的 `{ prefix, re }` 不一致，D1 的 judge 回复若变成 `2-随意后缀` 仍会通过；文档「文本精确或 `{prefix, re}`（`^2-[a-z]$` / `^1-[a-z]$` / `^11-[a-z]$`）」及 README「expectations became prefix + `^<n>-[a-z]$`」因此略超实际。盘上 `-4`/`-a` 的 `2-a`/`2-c` 都满足正则，无实质影响。修：`expD1.texts["judge-1.md"] = { prefix: "2-", re: "^2-[a-z]$" }`（或把文档措辞改成 D1 仅前缀）。
+
+2. **（极低，文档用词）VERIFICATION 断言段写「`error` 含指定前缀」，脚本实际用 `String(j[2] || "").includes(errIncludes)` 做子串匹配** — `errIncludes` 的值（如 `did not name…`）位于完整 error 的中段（前面还有 `merge_judge judge: judge bot <id> `），并非前缀；代码行为正确且更宽松，但措辞与实现不符。修：改为「`error` 含指定子串」。
+
+3. **（低，证据留档）三份 `/tmp/run16_stdout*.txt` 均无 `EXIT=` 行** — 文档写 `EXIT=1`（第 1/2 跑）与 `EXIT=0`（第 3 跑），但文件里只有 `FAILURES` / `ASSERTIONS all passed`，退出码只能由脚本 `failures.length → process.exitCode = 1` / 否则 0 的代码路径推断；推断结果与文档一致（run1 有 `FATAL`+`FAILURES`、run2 有 `FAILURES`、run3 有 `ASSERTIONS all passed`），但缺少直接落盘的退出码证据。修：外层捕获时追加 `echo "EXIT=$?" >> /tmp/run16_stdoutN.txt`（脚本本身也可在 `log` 末尾打印 exitCode），或在文档注明 EXIT 来自外层 `$?`。
+
+4. **（极低，文档措辞）`rust/README.md:660` "13 new mock sends in the first run" 与后文三跑枚举的 "(1)" 易混** — 下文 "(1) on the P8.8 shell" 实际只发 9 次（A 4 + B1 3 + B2 2，B2 卡住），13 次是断言化重写之前的 P8.8 六场景首跑；两处 "first run" 指代不同对象，易被读成 13 vs 9 矛盾。修：改成 "in the pre-assertion six-scenario pass"（或 "in the original P8.8 pass"）。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md` / 仓外脚本 / 盘面，未 commit、未 checkout/stash、未重启进程、未重跑 `run16`；改完后 `git status --short`：` M REVIEW.md`、` M VERIFICATION.md`、` M rust/README.md`。
+
+### 主线程处理（rev20 之后，commit 前）
+
+- **nit 1（已修 + 复跑）** — `expD1.texts["judge-1.md"]` 补 `re: "^2-[a-z]$"`（与 B1 / D2 一致）；为对齐证据把 `EXIT <0|1>` 也打印进日志，然后**第 4 跑**复测：`proj-1a2886119bb-c`(A)、`proj-1a2886164f1-d`(B1)、`proj-1a288619dd5-e`(B2)、`proj-1a28861c3ea-f`(C)、`proj-1a28861e99f-10`(D1)、`proj-1a28861fd3f-11`(D2) → `SHELL_EXIT=0`，stdout 末两行 `ASSERTIONS all passed` / `EXIT 0`，`run16.out` 23 行（末行 `EXIT 0`）；mock 该跑 +13，`events.jsonl` 100 → 113 行（终值 A 48 / B 27 / J 5 / K 14 / N 10 / L 5 / M 4）。VERIFICATION / README 已补第 4 跑。
+- **nit 2（已修）** — VERIFICATION 断言段「`error` 含指定前缀」→「含指定子串（`.includes()`）」。
+- **nit 3（已修一部分）** — 前几跑的退出码仍只能由 shell `$?` 观察（stdout 文件未含 EXIT 行，REVIEW 里如实保留）；从第 4 跑起末尾打 `EXIT <0|1>` 且 `EXIT 0` 已在 `run16.out` 落盘，VERIFICATION 注明「第 4 跑起落进日志」。
+- **nit 4（已修）** — `rust/README.md` 的 "13 new mock sends in the first run" → "in the pre-assertion six-scenario run"（避免与后文三跑里的 "(1)"＝9 次混淆）。
+
+（此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/run16_judge_abnormal.mjs`（D1 re、EXIT 行）。）

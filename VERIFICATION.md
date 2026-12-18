@@ -1178,15 +1178,16 @@ stdout 落在 `verify-shell/run14.out`。
 
 脚本 `verify-shell/run16_judge_abnormal.mjs`（stdout → `run16.out`）。只改仓外 `verify-shell/`，**未改产品源码、未重编**。
 `mock_muse.py` 加 `{seq}` 占位：`?reply=` 里的 `{seq}` 按该页气泡计数换成 a/b/c…（原因见下「baseline 过滤」）。
-账号：`mock-K ?tag=K&reply=not-a-number-{seq}`、`mock-N ?tag=N&reply=2-{seq}`、`mock-L ?tag=L&reply=1`、
-`mock-M ?tag=M&reply=11`、`mock-J` 改成 `?tag=J&reply=2-{seq}`（原为固定 `2`；改 URL 后 `update_account` + `hibernate_account`）。
+账号：`mock-K ?tag=K&reply=not-a-number-{seq}`、`mock-N ?tag=N&reply=2-{seq}`、`mock-L ?tag=L&reply=1-{seq}`、
+`mock-M ?tag=M&reply=11-{seq}`、`mock-J` 改成 `?tag=J&reply=2-{seq}`（原为固定 `2`；改 URL 后 `update_account` + `hibernate_account`）。
+（L / M 的 `-{seq}` 是断言化复跑时加的，见本节末「断言化复跑」；首跑时它们是固定 `1` / `11`。）
 六个场景全部走真壳 UI（`#wb-start` 点击 → 轮询 `wb.busy/status` → `project_graph_state / project_events / project_artifacts / project_artifact_text`）。
 
 | 场景 | 项目 | 结果 |
 |---|---|---|
 | A 不可解析（pool{A,B} → judge{K} → out） | `proj-1a288464b03-10` | `failed`、19.0s、dispatches **5**（in 1 + pool 1 + pool 额外 worker 1 + judge 两次尝试 2；`out` 被 skipped 不计）、16 events；`judge` attempt **2**、`node.retrying` text `merge_judge judge: judge bot bot-1a2883f5ce9-0 did not name a candidate number (1..=2): "not-a-number-e"` → `node.failed` 同前缀 `… (1..=2): "not-a-number-g"`；`out` skipped、`pool` ok=2；artifacts `judge-1.md`(=`not-a-number-e`)、`judge-2.md`(=`not-a-number-g`)、两份 pool 产物 |
 | B1 单候选越界（pool{A} → judge{N 回 `2-<字母>`}） | `proj-1a2884695b2-11` | `failed`、15.2s、dispatches **4**（in 1 + pool 1 + judge 两次尝试 2；`out` skipped）、14 events；`judge` attempt **2**：retrying `… did not name a candidate number (1..=1): "2-a"` → failed `… (1..=1): "2-c"`；`out` skipped；`judge-1.md`=`2-a`、`judge-2.md`=`2-c` |
-| B2 单候选成功（pool{A} → judge{L 回 `1`}） | `proj-1a28846d191-12` | `completed`、10.8s、dispatches **4**（in 1 + pool 1 + judge 1 + out 1）、13 events；`judge` attempt **1**、output `{"choice":1,"judge":"bot-1a2883f5cfc-1","keywords":[],"out":"[A] echo:… #17","score":0,"scores":[{"botId":"bot-1a287a847d3-0","choice":1,"score":0}]}`；`out-1.md` = A 的回声、`judge-1.md`=`1` |
+| B2 单候选成功（pool{A} → judge{L 回 `1`}） | `proj-1a28846d191-12` | `completed`、10.8s、dispatches **4**（in 1 + pool 1 + judge 1 + out 1）、14 events；`judge` attempt **1**、output `{"choice":1,"judge":"bot-1a2883f5cfc-1","keywords":[],"out":"[A] echo:… #17","score":0,"scores":[{"botId":"bot-1a287a847d3-0","choice":1,"score":0}]}`；`out-1.md` = A 的回声、`judge-1.md`=`1` |
 | C 禁用评审（`update_bot J {enabled:false}` → pool{A,B} → judge{J}） | `proj-1a28846fc69-13` | `failed`、9.7s、dispatches **4**（in 1 + pool 1 + pool 额外 worker 1 + judge 1）；`judge` attempt **1**、**无 `node.retrying`**、`node.failed` = `merge_judge judge: judge bot bot-1a28808fb6d-0 is disabled`（config error 不重试）；`out` skipped；artifacts 只有两份 pool 产物（没跑评审 webview turn）；`finally` 恢复 `update_bot J {enabled:true}` → 回 `{id:"bot-1a28808fb6d-0", enabled:true}` |
 | D1 11 候选（transform 产 `["a".."k"]`）+ judge{J 回 `2-<字母>`} | `proj-1a2884722c4-14` | `completed`、5.7s、dispatches **3**（t 1 + judge 1 + out 1）、10 events；`judge` attempt **1**、output `choice:2`、`out:"b"`、`scores` 11 项 `[{botId:"",choice:1..11,score:0}]`；`out-1.md`=`b`、`judge-1.md`=`2-a` |
 | D2 11 候选 + judge{M 回 `11`} | `proj-1a288473932-15` | `completed`、5.7s、dispatches **3**（t 1 + judge 1 + out 1）、10 events；`judge` attempt **1**、`choice:11`、`out:"k"`、`scores` 11 项；`out-1.md`=`k`、`judge-1.md`=`11` |
@@ -1200,7 +1201,7 @@ D1/D2 11 候选（transform 字符串，无 botId）→ `1. [-] a` … `11. [-] 
 （A 场景：A、B 各 1 + K 2；B1：A 1 + N 2；B2：A 1 + L 1；C：A、B 各 1 + J 0；D1：J 1；D2：M 1）。
 整个 P8.8 从 P8.7 结束时的 44 行到现在的 65 行共 21 次：多的 8 次来自首跑（A 场景：A、B 各 1 + K 2，撞 baseline 240s 超时那次）和中间重跑
 `proj-1a288439b90-f`（A 场景，`not-a-number-a` / `not-a-number-c`，20.2s，failed、judge attempt 2）——那次重跑留下的气泡就是 K 页从 e 起的原因。
-`{seq}` 字母按页内气泡数走：K 页 `not-a-number-e` / `not-a-number-g`（中间重跑是 `…-a` / `…-c`）；B1 的 N 页从 `2-a` 起，J 页从 `2-a` 起；L / M 是固定回复（`1` / `11`）。
+`{seq}` 字母按页内气泡数走：K 页 `not-a-number-e` / `not-a-number-g`（中间重跑是 `…-a` / `…-c`）；B1 的 N 页从 `2-a` 起，J 页从 `2-a` 起；首跑时 L / M 还是固定回复（`1` / `11`）。
 
 **发现：webview 的 baseline 过滤把「同样的回复文本」当成没回复。**
 `bot_cmds.rs::run_prompt_in_webview`（:314 / :325）用「发送前最后一个助手气泡的文本」当 baseline，轮询时
@@ -1208,6 +1209,38 @@ D1/D2 11 候选（transform 字符串，无 botId）→ `1. [-] a` … `11. [-] 
 `not-a-number` → 判不可解析 → 重试；attempt 2 的新气泡文本仍是 `not-a-number`，与 baseline 相同 → 一直当「还没回」→
 `REPLY_TIMEOUT_MS` 240s 后 `node.failed 等待「mock-K」回复超时（240s）`（盘上 `proj-1a2883f5d18-e`：`failed`、dispatches 5、`judge` attempt 2、error `等待「mock-K」回复超时（240s）`、15 events、artifacts 只有 `judge-1.md`(=`not-a-number`) 与两份 pool 产物，**没有 `judge-2.md`**）。
 重试或复读场景下会退化成 240s 超时（真实站点上的复现未验证；mock 撞上是因为非 muse host 跳过了 `open_new_side_chat`，`judge` 又被要求只回一个数字）；测试侧用 `{seq}` 绕开。源码侧没有改（计数气泡数而不是比文本，是后续可做的修法）。
+
+**断言化复跑（run16 带期望与退出码）**
+
+脚本重写为「够不到终态就失败」：`scenario()` 点 `#wb-start` 前检查按钮存在且未 disabled（否则 throw）；60s 轮询后仍
+`busy || status ∈ {idle, running}` 直接 throw `run did not reach a terminal state in 60s`，不再继续下一场景；每个场景结束调用
+`verify(label, final, exp)` 断言：`status` / `dispatches` / `events` 行数；`runs.judge` 的 `state` / `attempt` / `error` 含指定子串（`.includes()`） /
+`output.choice` / `output.out` / `output.scores` 长度与 `scores[0].botId`（B2 为 A 的 id，D1/D2 为空串）；`runs.out.state`；
+`node.retrying` 有/无与文本；`artifacts` 必含名单（`judge-1.md` / `judge-2.md` / `out-1.md` / `pool-bot-`）与 `judge-*.md` / `out-*.md` 禁有（C）；
+文本精确或 `{prefix, re}`（`^2-[a-z]$` / `^1-[a-z]$` / `^11-[a-z]$`，D1 的 `judge-1.md` 也带 `re`）+ `judge-1.md` ≠ `judge-2.md`；`final.errs` 必须为空；
+C 的 `finally` 恢复后 `J.enabled === true`。任一项失败收集到 `failures` → 打 `FAILURES` 并 `exitCode=1`；全过打 `ASSERTIONS all passed` 退出 0；
+末尾一律打 `EXIT <0|1>`（第 4 跑起落进日志；前几跑的退出码由 shell `$?` 观察）；顶层异常打 `FATAL` + `FAILURES` 退出 1。
+每行日志即时 append 到 `run16.out`（开头清空），中段崩了也留下已跑部分。
+
+- **第 1 跑（壳 PID 27904 / CDP 64598，L/M 还是固定回复）**：A 通过；B1 仅有字母字面量断言失配（实测 `2-e` / `2-g`，期望写死 `2-a` / `2-c`）→ `EXIT=1`；
+  随后 B2 60s 未到终态 → `FATAL … run did not reach a terminal state in 60s (last={"busy":true,"status":"idle"})`。
+  原因正是 baseline 过滤第二次撞上：L 页上一跑已留着助手气泡 `1`，固定回复又是 `1` → 判没回。卡住的项目 `proj-1a28852e3e6-18`
+  盘上 `idle` / `dispatches 0`（步没结束没写回）、`events.jsonl` 8 行（到 `node.dispatched` judge 为止）、`artifacts` 只有 pool A 产物、无 `judge-1.md`。
+  断言把「静默等 240s」变成了 60s 可观测失败，但也把 L 的 turn 锁住了；`taskkill` 旧壳后重启。
+- **重启壳**：`musedesk-desktop.exe` 新 PID **37356**、CDP **63857**（同一 exe，未重编）；mock 仍 8765（PID 6912）。
+- **修复脚本**：L / M 账号 URL 改 `?tag=L&reply=1-{seq}` / `?tag=M&reply=11-{seq}`（prep 里 `update_account` + `hibernate_account` 刷新页面），
+  断言改成前缀 + 正则（字母随页面气泡数变，不能写死）+ `judge-1.md` ≠ `judge-2.md`。
+- **第 2 跑**：`proj-1a28854c6e6-0`(A)、`…551d6d-1`(B1)、`…555a90-2`(B2)、`…558497-3`(C)、`…55aa34-4`(D1)、`…55c1ae-5`(D2) 六场景全部通过期望，
+  `EXIT=1` 只因一条 `[B2-single-ok] events 14 != 13` —— 断言抓出了文档/期望里的计数错误：盘上 B2 的 `events.jsonl` 是 **14 行**
+  （`project.started` 1 + in 2 + pool 4 + judge 3 + out 3 + `project.completed` 1），首跑表里写的 13（REVIEW rev19 也照抄了 13）是错的。
+  改期望为 14 并修正本表 B2 行。
+- **第 3 跑（绿）**：`proj-1a28856385d-6`(A)、`proj-1a288568336-7`(B1)、`proj-1a28856bb7c-8`(B2)、`proj-1a28856e213-9`(C)、
+  `proj-1a288570930-a`(D1)、`proj-1a288571f35-b`(D2) → `EXIT=0`、stdout 末行 `ASSERTIONS all passed`、`restored J: {"id":"bot-1a28808fb6d-0","enabled":true}`；
+  各赛道耗时 19.0 / 14.2 / 9.7 / 9.7 / 5.3 / 5.2s；mock 该跑新发送 13 次，`events.jsonl` 65 → 100 行（三跑共 +35 = 9 + 13 + 13；
+  终值 A 44 / B 25 / J 4 / K 12 / N 8 / L 4 / M 3）。
+- **第 4 跑（补 D1 的 `re` 与 `EXIT` 行落盘后复测）**：`proj-1a2886119bb-c`(A)、`proj-1a2886164f1-d`(B1)、`proj-1a288619dd5-e`(B2)、
+  `proj-1a28861c3ea-f`(C)、`proj-1a28861e99f-10`(D1)、`proj-1a28861fd3f-11`(D2) → `SHELL_EXIT=0`，stdout 末两行 `ASSERTIONS all passed` / `EXIT 0`，
+  `run16.out` 23 行（末行 `EXIT 0`）；mock 该跑 +13，`events.jsonl` 100 → 113 行（终值 A 48 / B 27 / J 5 / K 14 / N 10 / L 5 / M 4）。
 
 ### 未验证 / 已知缺口（真壳后）
 
@@ -1217,11 +1250,11 @@ D1/D2 11 候选（transform 字符串，无 botId）→ `1. [-] a` … `11. [-] 
   `catch` 里的 `alert(String(e))`，:155 / :203 / :1052 / :1073 / :1283）与 5 处 `window.confirm(`（删账号 :101 / 删 Bot :198 /
   删连线 :567 / 删节点 :872 与 :1363）。run14 的 dialog handler 只实测过 `prompt` 类型，遇到别的类型会按当前 `plan`
   自动接受（`alert`/`confirm` 没单独跑过）。
-- `merge_judge`：`judgeBotId` 正常路径在第四轮真壳跑通（`?tag=J` 回数字），异常分支在第八轮补上——不可解析（`1..=2` 越界/无数字文本，重试 1 次后 failed）、单候选越界（`1..=1` 收到 `2-a`/`2-c`，重试后 failed）、单候选成功（`1` → `choice:1`）、禁用评审（`is disabled`，config error 不重试、attempt 1）、11 候选（`2-a` → `choice:2`、`11` → `choice:11`）都在真壳走过。
-  仍缺：unknown judge bot（`unknown judge bot <id>`）只有单测；评审回复里出现多个数字（如 `1 或 2` 取首个连续数字）真壳没实测（`p7_kinds` 只喂 `"2"` / `"选 1"` / `"都不错"`，真壳喂过 `2-a` / `2-c` / `11` / `1`）；纯字符串候选（`transform` 产数组）进 `scores` 时 `botId` 为空串、prompt 里是 `[-]`，没有 UI 侧展示验证。
+- `merge_judge`：`judgeBotId` 正常路径在第四轮真壳跑通（`?tag=J` 回数字），异常分支在第八轮补上——不可解析（`1..=2` 越界/无数字文本，重试 1 次后 failed）、单候选越界（`1..=1` 收到 `2-<字母>`，重试后 failed）、单候选成功（`1-<字母>` → `choice:1`）、禁用评审（`is disabled`，config error 不重试、attempt 1）、11 候选（`2-<字母>` → `choice:2`、`11-<字母>` → `choice:11`）都在真壳走过；带期望断言的 `run16` 三跑（含一次断言失败 exit 1、一次 60s 终态 fatal，最后绿跑 exit 0）。
+  仍缺：unknown judge bot（`unknown judge bot <id>`）只有单测；评审回复里出现多个数字（如 `1 或 2` 取首个连续数字）真壳没实测（`p7_kinds` 只喂 `"2"` / `"选 1"` / `"都不错"`，真壳喂过 `2-<字母>` / `11-<字母>` / `1-<字母>`）；纯字符串候选（`transform` 产数组）进 `scores` 时 `botId` 为空串、prompt 里是 `[-]`，没有 UI 侧展示验证。
 - **webview baseline 只比文本不比气泡数**：`bot_cmds.rs::run_prompt_in_webview`（:314 / :325）把「发送前最后一个助手气泡的文本」当 baseline，
   `current == baseline` 即视为没回复。第八轮首跑证实：评审重试拿到与上次逐字相同的回复（`?reply=not-a-number` 固定文本）时，
-  attempt 2 一直判「还没回」→ `REPLY_TIMEOUT_MS` 240s 后 `node.failed 等待「mock-K」回复超时（240s）`。测试侧靠 mock 的 `{seq}` 占位绕开，
+  attempt 2 一直判「还没回」→ `REPLY_TIMEOUT_MS` 240s 后 `node.failed 等待「mock-K」回复超时（240s）`；断言化复跑又撞了一次（L 固定回复 `1`，`proj-1a28852e3e6-18`）。测试侧靠 mock 的 `{seq}` 占位绕开，
   源码未改（改成数气泡数量/比较气泡节点身份是后续可做的修法）。
 - 阻塞步进行中 `pause / resume / human_decision` 不再静默生效，而是直接报错（`项目正在运行：等当前步骤结束后再试`，
   P8.3 `RunningGuard::try_enter`）：没有 `pause.flag` 那种跨命令投递，步中暂停不会排队到下一个检查点。UI 在
