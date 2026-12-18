@@ -720,6 +720,14 @@ const TEST_SRC = String.raw`
   $("project-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await sleep(250);
   ok("P8: cancel disabled while the project is idle", $("wb-cancel").disabled);
+  // a blocking step (project_start on a bot_pool: one webview turn per worker) leaves
+  // project.status at its pre-step value while wb.busy is true - 取消 must still be clickable
+  wb.busy = true;
+  renderProject();
+  ok("P8: cancel enabled while a step is in flight on an idle project", !$("wb-cancel").disabled);
+  ok("P8: start disabled while the step is in flight", $("wb-start").disabled);
+  wb.busy = false;
+  renderProject();
   $("wb-start").click();
   await sleep(200);
   ok("P8: cancel enabled while the project is running", !$("wb-cancel").disabled);

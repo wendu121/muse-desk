@@ -859,7 +859,8 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 6m 00s     EXIT=0
   （不建第二个 `Executor` 写 `state.json`），否则 `run_project_step(… exec.cancel(…)`
 - **`apps/desktop/src/main.rs`** — 注册 `bot_cmds::project_cancel`
 - **`apps/desktop/ui/index.html` / `app.js` / `style.css`** — `#wb-cancel`（取消）按钮，`disabled = st !== "running" && st !== "paused"`
-  （**不看** `wb.busy`）；处理器绕过 `runStep`，只在空闲时采纳返回 report；`start.disabled = wb.busy || !notStarted || st === "cancelled"`；
+  （**不看** `wb.busy`；⚠ P8.1：真壳里该表达式在整个阻塞步把按钮禁掉，已改为 `!(wb.busy || st === "running" || st === "paused")`，
+  见下「真壳端到端验证」）；处理器绕过 `runStep`，只在空闲时采纳返回 report；`start.disabled = wb.busy || !notStarted || st === "cancelled"`；
   `.node-card.state-cancelled` badge + 边框样式
 - **测试**：`graph_flow` +3（26 → 29）；`p6_pool` +4（22 → 26，含复审后 `cancel_flag_during_the_last_node_is_dropped_when_the_project_completes`）；
   `p7_kinds` +3（9 → 12，含复审后 `subgraph_ignores_and_preserves_the_childs_cancel_flag`）；`ui_smoke` +9（124 → 133）
@@ -898,7 +899,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 15s     EXIT=0
 
 ## 未验证 / 已知缺口（P8 后）
 
-- **桌面壳的取消只做了编译验证**：`project_cancel` / `running_projects` / `#wb-cancel` 没有在真实 Tauri 窗口里手点
+- **桌面壳的取消只做了编译验证**（P8.1 已补真壳实测，见下「真壳端到端验证」）：`project_cancel` / `running_projects` / `#wb-cancel` 没有在真实 Tauri 窗口里手点
   （`ui_smoke` 是 fake `__TAURI__`，`project_cancel` 由 fake backend 实现；Rust 侧没有针对 `running_projects` /
   `RunningGuard` 的单元测试——它们不是纯函数，且 `run_project_step` 需要 `AppHandle`）。
 - **取消在节点内没有检查点**：`bot_chat` / `run_judge` 的 webview 回复等待（`REPLY_TIMEOUT_MS = 240s`）跑完才停；
@@ -913,3 +914,113 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 15s     EXIT=0
 - 归一化的取舍：`normalize_vote` 会把 `1,000` 与 `1000`、`don't` 与 `dont` 合并；`用Rust写` 与 `用 Rust 写`
   仍不同桶（空格只在两端/折叠后保留）。无词干提取、无相似度聚类。
 - 其余不变：真壳端到端、`state.json` 无锁、`cache.json` / `events.jsonl` 无上限、无重试退避、P2 遗留、release 包未做。
+
+## 真壳端到端验证（Tauri 2 壳 + WebView2，2026-12-18）
+
+真 `musedesk-desktop.exe`（debug 构建，未打包）+ 真实 `WebviewRunner`，驱动两个账号窗口访问本地 mock 聊天页。
+
+### 环境
+
+- shell：`rust/target/debug/musedesk-desktop.exe`（`cargo build -p musedesk-desktop --offline …`，debug profile）
+- mock：`verify-shell/mock_muse.py 8765 --reset` — `/chat?tag=A|B`，DOM 满足 `theater` 脚本
+  （`textarea#ta[aria-label="消息"]` + `button#send[aria-label="发送"]` + assistant 气泡 `class="msg hatch-agent-bubble-bg"`），
+  发送时 `POST /_event` 追加 `verify-shell/events.jsonl`，回复 `[<tag>] echo:<prompt 末 60 字符> #<seq>`，
+  prompt 含 `delay=<ms>` 时延迟按它（默认 200ms）
+- 启动（**必须**用 Bash 工具 `run_in_background`）：
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox" .../musedesk-desktop.exe`
+  → 端口读 `%LOCALAPPDATA%\com.musedesk.rust\EBWebView\DevToolsActivePort` 第一行（本轮 49212 / 63788）
+- 真壳数据目录：`%APPDATA%\com.musedesk.rust\` → `accounts.json`、`accounts\<accountId>`（每账号隔离 WebView2 数据目录）、
+  `workspace\bots.json`、`workspace\projects\<pid>\{project.json,state.json,cache.json,events.jsonl,artifacts\}`；
+  主窗口 UDF 是 `%LOCALAPPDATA%\com.musedesk.rust\EBWebView`
+- 屏幕内点击：`verify-shell/ui.py`（按窗口 rect 偏移，本机 rect `(320,106,1296,829)`：`账号 (79,65)`、`工作台 (204,65)`、
+  `开始 (1040,95)`、`取消 (1252,95)`）；本轮主路径改用 CDP `Runtime.evaluate` 调 `document.getElementById('wb-start'/'wb-cancel').click()`
+  （同一 DOM 处理器，确定性更高）
+
+### 已排除的启动坑（现象 + 结论）
+
+| 做法 | 现象 | 结论 |
+|---|---|---|
+| PowerShell 工具 `Start-Process` 起壳 | 主窗口正常，账号窗口 `builder.build()` **37–48ms** 失败 `0x80080005 服务器运行失败`（`dir_exists=false`）；`bot` 节点 attempt 2、项目 failed | PowerShell 工具的 Job 不允许 WebView2 子浏览器进程；改用 Bash 后台启动后 `build returned in 647.7ms ok=true` |
+| `Build` 前加 `--enable-logging --v=1` | 主窗口 GPU 进程 `exit_code=5` 连崩 9 次 → `FATAL GPU process isn't usable`（`EBWebView\chrome_debug.log`），CDP 挂 | 不加 verbose 日志参数 |
+| `%APPDATA%\com.musedesk.rust\accounts` 做 junction → `%LOCALAPPDATA%\…\accounts-real` | `os error 183 当文件已存在时，无法创建该文件`；删目标目录后成悬空 junction | 放弃，保持普通 Roaming 目录 |
+| 临时诊断 `MUSEDESK_TEST_SHARED_UDF=1`（跳过 per-account `.data_directory()`） | 在 PowerShell 沙箱里 `builder.build()` 卡死不返回（主线程冻结、CDP 断） | 诊断分支无用，已随本轮从 `main.rs` 删除（`theater_cmds.rs` 的 4 行 `eprintln!` 一并还原） |
+
+### 实体（真壳内建出）
+
+- 账号：`mock-A` → `http://127.0.0.1:8765/chat?tag=A`，`mock-B` → `?tag=B`（`acct-1a287a8460d-0` / `acct-1a287a84680-1`）
+- Bot：`mock-bot-A` / `mock-bot-B`（role worker，roleCard `你是 A，只回复 echo。` / `你是 B，只回复 echo。`）
+- 驱动脚本（仓外 `verify-shell/`）：`run1_single.mjs`（`create_project` 默认单 Bot 图 → `selectProject` → 点 `#wb-start` → 轮询 `wb.busy` / `wb.project.status` / `graphState.runs` / `events` / `artifacts`），
+  `run2_pool.mjs`（`in(input_text) → bot_pool[A,B] → merge_vote → out(output_file)`，显式 `graph` 走 `create_project` 真实命令），
+  `run3_subgraph.mjs`（父 `in → subgraph{projectId:child} → out`，子 `in(input_text "world") → transform`；跑前/跑后对子目录做 sha256 快照），
+  `run4_cancel.mjs`（池 + 输入 `取消测试 delay=6000`，运行中点 `#wb-cancel`）
+
+### 逐项结果（修复后构建）
+
+1. **单 Bot `bot_chat`** — `proj-1a287d1a105-1`：`status=completed`、`dispatches=3`、`in/bot/out` 全部 `done`（attempt 1）、
+   artifacts `['out-1.md','bot-1.md']`、`bot` 节点 output.raw = `[A] echo:… #3`（mock 回声进来又被 `output_file` 落盘），
+   events 10 条（`project.started` → `node.dispatched in` → `node.completed in` → `node.dispatched bot` → `node.artifact bot` →
+   `node.completed bot` → `node.dispatched out` → `node.artifact out` → `node.completed out` → `project.completed`）。
+   mock `events.jsonl` 里 `tag=A` 收到完整 `assemble_prompt`（`# 你的角色` / `# 项目背景` / `# 本次任务 标题：<项目名>` / `# 输出契约`）。
+2. **双 Bot 池 + `merge_vote`** — `proj-1a287d1d3b4-2`：`status=completed`、`dispatches=5`（in 1 + pool 1 + 额外 worker 1 + merge 1 + out 1）、
+   `in/pool/merge/out` 全 `done`；两条 `node.pool_worker`（先 `bot-1a287a847d3-0` 后 `bot-1a287a8483a-1`，各 `done (status=unknown, 72 chars)`）；
+   mock 收到两个账号各一次（`tag A` ts 1797575005177 → `tag B` ts 1797575010730，相隔 5.55s = 两个 webview turn 串行）；
+   artifacts `['out-1.md','pool-bot-1a287a847d3-0-1.md','pool-bot-1a287a8483a-1-1.md']`；
+   `merge_vote` 输出 `total=2`、`tally` 两条不同 key（`a echo没有就写 …` / `b echo没有就写 …`，各 count 1）、
+   `winner` = 首见原文 A（`[A] echo:… #…`）；`out-1.md` 为该投票对象的 JSON 序列化。
+3. **运行中取消** — `proj-1a287d14dc4-0`（池 + 输入含 `delay=6000`）：
+   - 修复后：`wb.busy=true` 全程 `#wb-cancel.disabled=false`；1.26s 点取消 → `cancel.flag` 出现（`flagSeen=true`）→
+     10.5s 结束：`status=cancelled`、`dispatches=3`、runs `in done(attempt1)` / `pool cancelled(attempt1)` /
+     `merge cancelled(attempt0)` / `out cancelled(attempt0)`、`state.cancelled=true`、events 7 条
+     （…`node.pool_worker bot-1a287a847d3-0 done` → `project.cancelled "3 node(s) stopped"`）、结束后 `cancel.flag` 已被消费（不存在）、
+     mock 只收到 `tag A` 一次（B 从未派发）。
+   - 修复前（见下「对照实验」）：`#wb-cancel` 在整个 in-flight 步里 `disabled=true`（39 个采样全 true），点击无效
+     （`cancel.flag` 从未出现），项目跑到 `completed`（A、B 各跑一次）。
+4. **`subgraph`** — `proj-1a287d222c3-4`（子 `proj-1a287d222ba-3`）：父 `status=completed`、`dispatches=5`
+   （in 1 + sg 1 + 子项目 2 + out 1）；`sg` 节点 output = `{dispatches:2, out:{msg:"hello world"}, projectId:"proj-1a287d222ba-3"}`；
+   父 events 含 `node.subgraph sg "project proj-1a287d222ba-3: 2 dispatch(es), completed=true failed=false cancelled=false"`；
+   `out-1.md` 内容 `{"msg":"hello world"}`；子项目目录跑前跑后
+   `{"artifacts/":"dir","project.json":"bc91d14e3645d16b:918"}` → `childDirUnchanged: true`，子 `project.json` status 仍 `idle`，
+   无 `state.json` / `events.jsonl`。
+
+### 本轮发现并修复的缺陷：阻塞步期间 `#wb-cancel` 被禁用
+
+- 现象：真壳里 `proj-click-single` 式的首次 `project_start` 期间，`#wb-cancel.disabled === true`（`run2_pool` 首跑 42 个 busy 采样全 true），
+  点它没有任何效果；用户在这一整段时间里无法取消（一个 `bot_pool` 步可能是几分钟）。
+- 根因：`renderProject()` 用 `st = project.status` 决定禁用，而 `project_start` 是**阻塞命令**（`run_project_step` 的 `spawn_blocking`
+  闭包跑完整条 `chain` 才 `emit_report`），期间前端只拿到 `wb.busy=true`，`wb.project.status` 仍是步前值
+  （新项目 = `idle`）；旧表达式 `cancelBtn.disabled = st !== "running" && st !== "paused"` 于是把按钮禁掉。注释写的是
+  「取消 stays clickable while busy」，但表达式根本没看 `wb.busy`。`ui_smoke` 的 fake backend `startProject()` 同步返回
+  `status: "running"`（该项目带 `human_gate`），所以 124→133 条断言都没覆盖这个组合。
+- 修复：`rust/apps/desktop/ui/app.js` → `cancelBtn.disabled = !(wb.busy || st === "running" || st === "paused");`
+  （后端 `project_cancel` 两条分支都已就绪：`is_running` 时只投 `cancel.flag`，否则直接 `exec.cancel`）
+- 回归断言：`rust/scripts/ui_smoke.mjs` +2（`wb.busy=true; renderProject()` 下「取消可点」且「开始不可点」），133 → **135**
+- 对照实验：把该行改回旧表达式 → `FAIL P8: cancel enabled while a step is in flight on an idle project`，
+  `134 passed, 1 failed, 135 total`；恢复后 `135 passed, 0 failed, 135 total`
+
+### 实测输出
+
+```
+$ node rust/scripts/ui_smoke.mjs
+135 passed, 0 failed, 135 total                                  EXIT=0
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
+
+# 真壳（CDP 端口 63788，修复后构建）
+单 Bot      proj-1a287d1a105-1  completed  dispatches=3  artifacts=[out-1.md, bot-1.md]
+双 Bot 池   proj-1a287d1d3b4-2  completed  dispatches=5  tally total=2 (count 1:1)  artifacts=3
+取消        proj-1a287d14dc4-0  cancelled  dispatches=3  events=7  flag consumed  mock 只收到 A
+子图        proj-1a287d222c3-4  completed  dispatches=5  node.subgraph ✓  childDirUnchanged=true
+```
+
+### 未验证 / 已知缺口（真壳后）
+
+- 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
+  真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测层面验证过。
+- 真壳下没测 `project_pause` / `project_resume` / `project_human_decision` 的按钮路径，也没跑
+  `trigger_schedule` / `loop_map` / `input_file` / `merge_judge` / `branch_if` 节点。
+- 多账号仍是逐 worker 串行（先 A 后 B），没有同时驱动两个账号窗口的并发压测（焦点 / 回复 DOM 争用）。
+- 取消仍只在检查点生效（节点内无检查点）：真壳里 worker A 的 6s 回复等完才在 worker B 之前停下，符合设计。
+- 壳的启动环境要求（Bash 后台 + `--no-sandbox`）只在当前沙箱工具环境下验证过；`verify-shell/` 脚本在仓外，未入库。
+- 双击「取消」会并发发两次 `project_cancel`：`atomic_write` 的临时名固定为 `cancel.tmp<pid>`，同进程并发写同一路径
+  理论上可能让一次 `rename` 失败并弹 `alert`（后端取消幂等、`request_cancel` 先落 flag，暂未做按钮防抖）；见 REVIEW rev12 发现 1。

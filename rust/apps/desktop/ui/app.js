@@ -841,8 +841,10 @@ function renderProject() {
   start.disabled = wb.busy || !notStarted || st === "cancelled";
   pause.disabled = wb.busy || st !== "running";
   resume.disabled = wb.busy || st !== "paused";
-  // 取消 stays clickable while a step is in flight (`wb.busy`): that is exactly when it is needed
-  cancelBtn.disabled = st !== "running" && st !== "paused";
+  // 取消 stays clickable while a step is in flight (`wb.busy`): that is exactly when it is needed.
+  // A blocking step (`project_start` on a `bot_pool` / webview turn) reports nothing until it
+  // ends, so `st` is still the pre-step status ("idle" for a fresh run) for its whole duration.
+  cancelBtn.disabled = !(wb.busy || st === "running" || st === "paused");
   $("wb-busy").classList.toggle("hidden", !wb.busy);
 
   // ---- cards first: edges anchor to the live port elements ----

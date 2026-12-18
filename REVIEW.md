@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev11: p8-cancel-subgraph-vote-template) -->
+<!-- reviewed-by: independent-subagent (rev12: p8.1-real-shell-cancel-fix) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -700,3 +700,67 @@ cargo check --locked --offline -p musedesk-desktop                 → EXIT=0  F
 3. **`VERIFICATION.md` P8「未验证 / 已知缺口」**：建议补两条——「取消落在最后一个节点且该节点正常完成时 `cancel.flag` 不会被清（发现 1）」与「嵌套执行器仍会读/删子项目 `cancel.flag`（发现 2）」，或先修代码再写「已修」。
 
 无阻断问题；本轮未改任何源码 / 测试 / 文档（除 `REVIEW.md` 首行与本节），`git status --short` 与复审开始时一致（15 个未提交文件）。
+
+## § rev12 — P8.1（真壳端到端验证 + 阻塞步期间 #wb-cancel 禁用修复）复审
+
+**结论：PASS**（无阻断问题；下面 5 条非阻断发现 + 3 条文档 nit）
+
+### 范围
+
+未提交工作树 4 个文件（`git diff --stat`：+160/-8）：`rust/apps/desktop/ui/app.js`（`renderProject()` 里 `#wb-cancel` 禁用表达式 + 注释，共 2 处行改动）、`rust/scripts/ui_smoke.mjs`（+8 行 = 2 条断言）、`rust/README.md`（P8 bullet 改写 / 新增 `### P8.1` / `### Next` 改写）、`VERIFICATION.md`（末尾追加「真壳端到端验证」节，+108 行）。`git status --short` 确认 `main.rs` / `theater_cmds.rs` 未被修改，grep 无 `MUSEDESK_TEST_SHARED_UDF` / 诊断 `eprintln` 残留。本轮只读源码与真壳产物，只改 `REVIEW.md`。
+
+### 实测（本轮独立复跑）
+
+- 仓库根 `node rust/scripts/ui_smoke.mjs` → **`135 passed, 0 failed, 135 total`**（EXIT=0，与 claims 一致）；新增两条断言实测输出：
+  - `PASS P8: cancel enabled while a step is in flight on an idle project`
+  - `PASS P8: start disabled while the step is in flight`
+  - 其后的既有 P8 断言（running / cancel 调用 / 3 张 cancelled 卡 / 结算卡保持 done / badge 颜色 / 终态四按钮禁用 / status 行）全部仍 PASS，证明新块未污染后续状态。
+- **未复跑**：`cargo build` / 真壳启动（按任务约束不启动 exe、不改其他文件、不做 app.js 回退实验）；改为静态推演旧表达式的鉴别力 + 直接读取真壳落盘产物核对文档。
+- 真壳产物核对（`%APPDATA%/com.musedesk.rust/workspace/projects/` 下 5 个目录，全部实际存在）：
+  - `proj-1a287d1a105-1`（single）：`status=completed`、`dispatches=3`、runs `in/bot/out = done(a1)`、`events.jsonl` **10** 行（顺序与 VERIFICATION 一致）、artifacts `bot-1.md` + `out-1.md`、`state.runs.bot.output.raw` = `[A] echo:… #3`。
+  - `proj-1a287d1d3b4-2`（pool）：`status=completed`、`dispatches=5`、`events.jsonl` **15** 行（含两条 `node.pool_worker`：先 `bot-1a287a847d3-0` 后 `bot-1a287a8483a-1`，均 `done (status=unknown, 72 chars)`）、artifacts 3 个、`out-1.md` 为 `{count:1, tally:[key A, key B], total:2, winner: 首见 A 原文}`（两条 key 不同、各 count 1，winner 取首见原文）。
+  - `proj-1a287d14dc4-0`（cancel）：`status=cancelled`、`dispatches=3`、`state.cancelled=true`、runs `in done(a1) / pool cancelled(a1) / merge cancelled(a0) / out cancelled(a0)`、`events.jsonl` **7** 行（末条 `project.cancelled` text = `3 node(s) stopped`）、artifacts 仅 `pool-bot-1a287a847d3-0-1.md`（无 B）、全 projects 树 `find -name cancel.flag` 为空（flag 已消费）。
+  - `proj-1a287d222c3-4`（父 subgraph）/ `proj-1a287d222ba-3`（子）：父 `completed`、`dispatches=5`、`events.jsonl` **10** 行（含 `node.subgraph sg "project proj-1a287d222ba-3: 2 dispatch(es), completed=true failed=false cancelled=false"`）、`out-1.md` = `{"msg":"hello world"}`、`sg` 节点 output = `{dispatches:2, out:{msg:"hello world"}, projectId:"proj-1a287d222ba-3"}`；子目录仅 `project.json`(918B, sha256 前缀 `bc91d14e3645d16`) + 空 `artifacts/`，无 `state.json` / `events.jsonl`，子 `status=idle` —— 与 VERIFICATION 快照 `{"artifacts/":"dir","project.json":"bc91d14e3645d16b:918"}` 一致。
+  - 仓外 `verify-shell/events.jsonl`（9 行）可分离出本轮 4 次运行：single 仅 `tag=A`（ts 1797574992180）；pool `A 1797575005177 → B 1797575010730`（相隔 5553ms ≈ 5.55s）；cancel 仅 `tag=A`（1797574971975，无 B）；另有一对修复前对照 `A 1797574590448 → B 1797574599688`；prompt 含 `# 你的角色` / `# 项目背景` / `# 本次任务\n标题：…` / `# 输出契约`。
+  - 环境旁证：`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort` 首行 `63788`、`accounts/<id>` 两目录、`bots.json` 两个 mock bot 的 id 均与 VERIFICATION 相符。
+
+### 逐项核对
+
+**1. 新表达式真值表（PASS）**
+- `cancelBtn.disabled = !(wb.busy || st === "running" || st === "paused")`（`app.js:847`），与旧式 `st !== "running" && st !== "paused"` 在 `!wb.busy` 时逐项等价（De Morgan，`idle/completed/cancelled/failed` 均 disabled=true，`running/paused` 均 false），行为不变。
+- `wb.busy=true`：`st=idle` → enabled（本轮修复目标，阻塞 `project_start` 全程可点）；`st=running` → enabled；`st=paused` → enabled（阻塞 `project_resume` 期间可取消）。三者正确。
+- `wb.busy=true` 且 `st∈{completed,cancelled,failed}` → 也 enabled，数学上略宽；但 UI 上 `start` 需 `notStarted && st!=="cancelled"`、`runStep` 只由 start/pause/resume 与 gate 卡触发，这种组合实际不可达（`renderProject` 每次重算时 `!wb.busy` 会立即纠正），且后端 `project_cancel` 对终态幂等并会先清 flag（`Executor::cancel` → `clear_cancel` + reducer 早退）。见非阻断 1。
+- `wb.project == null` 分支（`app.js:808-820`）四个按钮统一 `disabled = true`，busy 不影响该分支；`$("wb-busy")` 的两处 toggle 在互斥分支，无重复副作用。
+
+**2. 其余按钮 / 状态（PASS，另有 3 条既有小问题）**
+- `start/pause/resume`（`:841-843`）都含 `wb.busy ||` 项，busy 期间一律禁用，与新旧 `st` 组合无关，正确；`#wb-pause` / `#wb-resume` 在阻塞步期间同样不可点。
+- 全仓 grep `cancelBtn.disabled` / `wb-cancel`：只有 `app.js:811`（无 project 全禁）与 `app.js:847` + `index.html:133` 初始 `disabled`，无第二处重复计算。
+- `#wb-cancel` handler（`:1269-1285`）：`if (!wb.busy && report && report.project)` —— busy 时跳过采纳是正确的（在途 `runStep` 的 promise 落地会 `loadProjectData + renderProjects + renderProject`），且后端两条分支（`is_running` 只读、否则 `run_project_step`）都返回 `report_of` 的非 null report，不存在 `report.project` 解引用 null。busy 时点击后后端 `emit_report` 还会触发 `project-changed` listener（`:1387-1395`）重拉磁盘并重渲染，此时 `wb.busy` 仍 true → 取消按钮仍可点。
+- 双击取消：① 两次都在途 → 两次 `is_running=true`，只各写一次 flag、只读回报，在途执行器消费一次 flag，无害；② 第二次落到步已结束后 → `is_running=false` 走 `exec.cancel`：先 `clear_cancel` 再 `advance(Cancel)`，对已 `cancelled` 项目幂等、对已 `completed` 项目被 reducer 终态守卫放过，不会误改状态、不留 flag。唯一理论问题是两次并发 `request_cancel` 的 `atomic_write` 共用同一临时文件名（见非阻断 2）。
+- 受 `busy + st` 影响但仍存在的其它项：gate 卡片「批准/驳回」按钮未按 `wb.busy` 禁用（点击被 `runStep` 早退静默吞掉，见非阻断 3）；`renderProjects` 列表 badge 与 `#wb-sub` 在阻塞步期间仍是步前 status（列表一直显示 `idle`，靠 `#wb-busy`「运行中…」提示，见非阻断 4）。
+
+**3. ui_smoke 新增断言（PASS）**
+- 鉴别力（静态推演，未改码）：旧式在 `st="idle"` 下 `("idle" !== "running") && ("idle" !== "paused") === true` → `cancelBtn.disabled === true` → `!$("wb-cancel").disabled` 必为 `false` → **第一条新断言必然 FAIL**，与 VERIFICATION 记的 `134 passed, 1 failed` 一致。第二条（`$("wb-start").disabled`）在旧式下也 true，属护栏断言（防有人从 `start.disabled` 删掉 `wb.busy`），无鉴别力但无害。
+- 无状态污染：块在「项目刚创建并选中」后执行，`wb.busy = true; renderProject(); … wb.busy = false; renderProject();` 成对恢复；`renderProject()` 幂等（只重建卡片/读 localStorage 布局/重算按钮，不调 `invoke`）；恢复后 `start.disabled` 回到 false（`gs=null → notStarted=true`、`st=idle`），随后 `$("wb-start").click()` 仍能进入 `runStep` → fake `startProject` 置 running，后续 P8 断言全 PASS（本轮 135/0 实跑印证）。`wb.busy` 手动置位绕过了 `runStep`，测的是 `renderProject` 公式本身而非 runStep 路径，对 fake 同步后端可接受。
+- `TEST_SRC = String.raw\`…\`` 内插入的 8 行为纯 JS + 单行 `//` 注释，**无反引号、无 `${`、无反斜杠**，不会破坏模板字符串。
+
+**4. 真壳产物与文档数字（PASS）**
+- `VERIFICATION.md` 新节：proj id ×4 + 子 id、single 10 条 / pool 15 条 / cancel 7 条 / subgraph 10 条 events、dispatches 3/5/3/5、节点状态与 attempt 数（cancel 的 `merge/out` 为 `a0`）、`project.cancelled "3 node(s) stopped"`、flag 消费、mock 只收到 A、pool 两 worker 5.55s、`merge_vote total=2 / 1:1 / 首见 A winner`、`node.subgraph` 文案、子目录 sha+字节数、子项目无 state/events，**逐项与磁盘一致**（见上节实测）。
+- 「已排除的启动坑」表与 PowerShell Job / WebView2 / `--enable-logging --v=1` 的具体毫秒、端口、rect 属真壳运行时证据，本轮按约束未启动 exe 复现；但 `DevToolsActivePort=63788`、accounts/bots/projects 落盘均可旁证，且 `main.rs` / `theater_cmds.rs` 已无诊断残留。按记录采信。
+- `rust/README.md`：P8 bullet 的新表达式与括号说明、`### P8.1` 四项结果与 133→135 / `134 passed, 1 failed` 回退描述、`### Next` 中「真壳覆盖仍限于本地 mock」条目替换，均与代码和实测一致；仅 `ui_smoke` 断言总数的两处旧计数未同步（见文档 nit 1）。
+
+### 新发现问题（均非阻断）
+
+1. **（极低）`busy=true` 且终态 status 时取消按钮也会可点**：`!(wb.busy || st === "running" || st === "paused")` 对 `wb.busy && st∈{completed,cancelled,failed}` 也给 `disabled=false`。正常 UI 路径不可达（端态后 start/pause/resume 全禁，gate 卡只在 waiting_human 时存在），且后端取消对终态幂等、先清 flag；仅作记录，若以后加「终态下也可发起阻塞动作」的入口，建议把终态并入禁用条件。
+2. **（低，后端既有）双击取消触发两次并发 `project_cancel` 共用 `cancel.tmp<pid>`**：`Store::request_cancel` 走 `atomic_write`（`store.rs:227-234`），临时文件名固定为 `path.with_extension("cancel.tmp<pid>")`；UI 在 busy 期间不暂态禁用取消按钮，快速双击会在两三个命令线程上并发 `fs::write` + `fs::rename` 同一临时路径，Windows 上可能一次 `rename` 拿到 NotFound/访问冲突 → 前端 `alert(String(e))`。语义上幂等无害（最坏一次弹窗），建议临时名加原子计数/线程后缀，或 UI 点击后到 promise 落地前暂禁 `#wb-cancel`。
+3. **（低，既有 UX）阻塞步期间 `waiting_human` 卡片的「批准/驳回」按钮仍可点**：`renderProject` 里 gate 按钮未按 `wb.busy` 置 `disabled`，点击走 `runStep` 在 `if (wb.busy) return;` 被静默吞掉，无任何反馈。与本次 `#wb-cancel` 修复同属「busy 态按钮」一族，建议 `ok.disabled = rej.disabled = wb.busy` 或 `disabled` 样式。
+4. **（极低，既有显示）阻塞步期间列表 badge / `#wb-sub` 仍是步前 status**：`renderProjects` 的 `p.status` 与 `renderProject` 的 `#wb-sub` 都取 `wb.projects` / `wb.project` 的 `status`，`project_start` 在 `emit_report` 之前不会推新 status；取消时 `is_running` 分支 emit 的 report 也是步前盘面（`listener` 重渲染仍显示 `idle`），只有 `#wb-busy` 的「运行中…」在动。不影响逻辑，README/VERIFICATION 已说明阻塞命令语义，可不动。
+5. **（极低，既有竞态被本次修复放大触达面）前端 `wb.busy=true` → 后端 `RunningGuard::enter` 之间的窗口**：此前 idle 起跑期间按钮是禁用的，现在一点开始即可立刻点取消，正好落进 `project_cancel` 读 `is_running=false` 的窗口时，会走第二个 `Executor` 的 `exec.cancel` 分支（可能把盘面 `idle` 写成 `cancelled` 后再被在途 `start` 加载）。窗口在 `spawn_blocking` 闭包首行之前，仍是毫秒级；rev11 发现 8② 与 VERIFICATION P8 已知缺口已记，非本轮引入，仅需知晓。
+
+### 文档 nit
+
+1. **`rust/README.md` 断言总数两处仍是旧值**：`:40` 目录树注释 `133 assertions`、`:254` `133 assertions (52 new for P5, 21 for P7.1 inspector fields, 9 for P8 cancel …)`。应更新为 **135**（并把 `9 for P8 cancel` 补成 `9 for P8 cancel + 2 for P8.1`）。
+2. **`VERIFICATION.md:861` / `:901` 是 P8 当时交付物记录**：`disabled = st !== "running" && st !== "paused"` 与「桌面壳的取消只做了编译验证」作为历史记录本身可接受（与 P8.1 新节不冲突），但建议各加一句锚点——861 句尾加「（P8.1 修正为 `!(wb.busy || st === "running" || st === "paused")`，见下）」，901 加「（P8.1 已真壳手点验证，见下）」。
+3. **取消点击时刻两处写法**：VERIFICATION 写 `1.26s`、README 写 `1.3s`——同一数取整，可不算矛盾；若求严可统一为 `~1.3s`。
+
+无阻断问题；本轮未改任何源码 / 测试 / 文档（除 `REVIEW.md` 本节的追加），`git status --short` 与复审开始时一致（4 个未提交文件）。

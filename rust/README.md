@@ -37,7 +37,7 @@ rust/
     tests/p6_pool.rs                 # 26 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window, event-write retry, cancel)
     tests/p7_kinds.rs                # 12 tests (input_file, loop_map, trigger_schedule, subgraph isolation, judge bot, transform escapes/one-pass, dotted field)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
-  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 133 assertions)
+  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 135 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
     tauri.conf.json                  # frameless main window (1280x820, decorations:false), frontendDist: ui
     capabilities/default.json        # core:default + window start-dragging
@@ -251,8 +251,8 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - `重排` clears `localStorage["musedesk.layout.<projectId>"]`; `Esc` cancels linking.
 - `scripts/ui_smoke.mjs` — fake backend grows `graph_catalog` + `update_project` (mirrors
   `validate`: ids / ports / direction / types / cycle, and drops `state` on a changed graph);
-  133 assertions (52 new for P5, 21 for P7.1 inspector fields, 9 for P8 cancel — the fake backend
-  also handles `project_cancel`).
+  135 assertions (52 new for P5, 21 for P7.1 inspector fields, 9 for P8 cancel, 2 for P8.1 cancel
+  while a blocking step is in flight — the fake backend also handles `project_cancel`).
 
 ### P6 — multi-bot execution (`bot_pool` fan-out, `merge.*`, `branch_if`, `transform`)
 
@@ -489,10 +489,12 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
     `cancel.flag`; when `is_running(project_id)` it **only** drops the flag and reports the state
     on disk (no second `Executor` writing `state.json` underneath the live one); otherwise it runs
     `run_project_step(… exec.cancel(…)`. Registered in `main.rs`.
-  - UI: `#wb-cancel`（取消）with `disabled = st !== "running" && st !== "paused"` — deliberately
-    *not* gated on `wb.busy`, because a long pool keeps the UI busy and that is exactly when it is
-    needed. Its handler bypasses `runStep` (which returns early while busy) and adopts the returned
-    report only when idle. `style.css` adds `.state-cancelled` (badge + border).
+  - UI: `#wb-cancel`（取消）with `disabled = !(wb.busy || st === "running" || st === "paused")`
+    (P8 shipped it as `st !== "running" && st !== "paused"`; the real shell showed that a blocking
+    step leaves `project.status` at its pre-step value — `idle` for a fresh `project_start` — while
+    `wb.busy` is true, so the button was disabled for the whole run; see P8.1). Its handler bypasses
+    `runStep` (which returns early while busy) and adopts the returned report only when idle.
+    `style.css` adds `.state-cancelled` (badge + border).
 - **`subgraph` no longer writes into the child project** (`Executor.persist`): `new()` sets
   `persist = true`, `nested()` sets `false`. `advance` only calls `save_project` / `save_state` /
   `save_cache` when `persist`; `record_event_bot` returns `Ok(())` without appending to the child's
@@ -525,6 +527,35 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
+### P8.1 — real-shell end-to-end (Tauri 2 window + WebView2)
+
+Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
+mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
+`mock-B` / `?tag=B`) and two bots bound to them:
+
+- **single `bot_chat`**: `completed`, 3 dispatches, `in/bot/out` done, `bot-1.md` + `out-1.md`
+  artifacts, the mock received the full `assemble_prompt` (`# 你的角色` … `# 输出契约`).
+- **`bot_pool` + `merge_vote`**: `completed`, 5 dispatches, two `node.pool_worker` events (bot A then
+  bot B, 5.5s apart — one webview turn each), `pool-bot-<id>-1.md` × 2 + `out-1.md`, `merge_vote`
+  tally `total=2` with two distinct normalised keys (1:1 → first-seen winner).
+- **cancel mid-run**: a pool with `delay=6000` in the input, `#wb-cancel` clicked at 1.3s → `cancel.flag`
+  on disk, run stopped before worker B: `cancelled`, 3 dispatches, `in done / pool cancelled /
+  merge cancelled / out cancelled`, `project.cancelled` event, flag consumed, mock saw only bot A.
+- **`subgraph`**: parent `in → subgraph → out` + child `in → transform`: parent `completed`, 5
+  dispatches, `node.subgraph` event on the parent log, `out-1.md` = `{"msg":"hello world"}`, the child
+  dir byte-identical before/after (only `project.json` + empty `artifacts/`, status still `idle`).
+
+The live run exposed one UI bug and it is fixed here: `#wb-cancel` was disabled for the whole
+blocking step (see the P8 bullet above). `cancelBtn.disabled = !(wb.busy || st === "running" ||
+st === "paused")`; `ui_smoke` gained 2 assertions (133 → **135**: cancel clickable and start disabled
+while `wb.busy` on an idle project). Reverting just that line fails
+`P8: cancel enabled while a step is in flight on an idle project` (134 passed, 1 failed).
+
+Launch note (this sandbox): the shell must be started from a background shell with
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
+per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
+main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳端到端验证»).
+
 ### Next (P7+)
 
 - `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
@@ -541,8 +572,11 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 - `state.json` has no lock (single-writer by convention: one command at a time; `project_cancel`
   avoids writing while a step is in flight), `cache.json` / `events.jsonl` are unbounded, and there
   is no retry backoff.
-- No end-to-end run of a multi-bot graph through the real Tauri shell (`WebviewRunner`) yet —
-  all P6/P7 tests use a scripted `NodeRunner`.
+- Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
+  (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests,
+  `project_pause` / `project_resume` / `project_human_decision` and the `trigger_schedule` /
+  `loop_map` / `input_file` / `merge_judge` / `branch_if` nodes were not run in a real shell window,
+  and the pool is still sequential (no concurrent two-account stress).
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.
