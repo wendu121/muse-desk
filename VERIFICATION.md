@@ -1329,12 +1329,26 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 
 四跑（前两跑 stdout 未留档，只有当时结论记录）：① 第 1 次构建：4 条断言失败，起因三处——S4 断言误写 `+100/+60`（实际 `+84/+51`）、S5 最大化高 7px、S8 隐藏页标题偶发 `Muse`（断言放宽为 title 或 body 含「聊天」）；② 第 2 次构建（client 原点 + 边框补偿）：S5 通过，剩 S6a 隐藏窗过渡帧；③ 第 3 次构建（+ settle）：两跑全绿 `ASSERTIONS all passed` / `EXIT 0`（`run19.run3.out` 与 `run19.out`）；④ 第 4 次构建（rev24 修复：`theater_cmds` 隐藏他窗、`LAYOUT_GEN` 去抖、`view_spec` 注释）：`run19.out` 与 `run19.rerun.out` 两跑全绿（S1–S8 几何与第 3 次构建一致）。`cargo test -p musedesk-runtime --offline` 89 passed（23+13+4+26+13+10）；`cargo build -p musedesk-desktop --offline` ok。
 
-壳内真账号：`muse-A`（`acct-1a28888b5ad-0`，wendy）、`muse-B`（`acct-1a28888b60a-1`，haha），用户手登真实 `muse.ai`；各自独立 `%APPDATA%/com.musedesk.rust/accounts/<id>/EBWebView`，三次重编 + 重启后登录态保持。真实站 `bot_chat` 冒烟尚未跑。
+壳内真账号：`muse-A`（`acct-1a28888b5ad-0`，wendy）、`muse-B`（`acct-1a28888b60a-1`，haha），用户手登真实 `muse.ai`；各自独立 `%APPDATA%/com.musedesk.rust/accounts/<id>/EBWebView`，三次重编 + 重启后登录态保持。真实站 `bot_chat` 冒烟见第十二轮。
+
+### 第十二轮（P8.10）：真实 muse.ai 站点的 `bot_chat` 冒烟（两个手登真号各一次）
+
+驱动 `verify-shell/run20_real_bot_chat.mjs <port> <prompt> <account>`（真壳第 4 次构建，主窗 CDP 55555）：`activate_account(muse-X)` → `create_bot`（`real-bot-A` / `real-bot-B`，`accountId` 为对应真号）→ `create_project`（`input_text` → `bot_chat` → `output_file`，`maxDispatches: 12`）→ `project_start`（不 await，每 500ms 轮询 `window.__r20`，上限 560s > 2×`REPLY_TIMEOUT_MS`）→ 读 `get_project` / `project_graph_state` / `project_events` / `project_artifacts` / `project_artifact_text`。驱动断言：`completed` / `dispatches 3` / `events 10` / `in`·`bot`·`out` 三 run 均 `done` 且 `attempt 1` / artifacts 含 `bot-1.md` 与 `out-1.md` / 两份 `.md` trim 后非空；`elapsed`、回复文本与 `runs.*.output.status`（契约解析结果）只记录不断言。每跑写 `run20.<account>.out`（先清空，每行即时 append，7 行）。
+
+| 跑 | 账号 | bot | 项目 | prompt | `project_start` 墙钟 | 结果 |
+|---|---|---|---|---|---|---|
+| A | muse-A (`acct-1a28888b5ad-0`，wendy) | `real-bot-A` (`bot-1a288fa020f-0`) | `proj-1a289020880-2` | 只回复 PONG-P89 这七个字符，不要有别的文字。 | 16768 ms | completed / dispatches 3 / events 10 / in·bot·out 均 `done` attempt 1 |
+| B | muse-B (`acct-1a28888b60a-1`，haha) | `real-bot-B` (`bot-1a288fa5bcc-1`) | `proj-1a2890264df-3` | 只回复 PONG-B89 这七个字符，不要有别的文字。 | 9126 ms | completed / dispatches 3 / events 10 / in·bot·out 均 `done` attempt 1 |
+
+两跑 `bot-1.md` 与 `out-1.md` 内容一致且逐字相同（各 40 B，无尾换行）：`PONG-P89` / `PONG-B89` + 空行 + `ARTIFACT\nstatus: DONE\nfiles: -`。**契约解析实际是 `unknown`**：模型没按 runtime 要求的 `## ARTIFACT` / `- ` 列表格式写（漏了 `## ` 与 `- `），`state.json` 的 `runs.bot.output.status = "unknown"`；`bot_chat` 节点仍 `done` 并把整段 reply 原样传给 `out-1.md`。两跑均 `ASSERTIONS all passed` / `EXIT 0`。事件序列同 mock：`project.started → node.dispatched(in) → node.completed(in) → node.dispatched(bot) → node.artifact(bot, bot-1.md) → node.completed(bot) → node.dispatched(out) → node.artifact(out, out-1.md) → node.completed(out) → project.completed`（10 条）。另有更早两跑（旧版驱动、运行号 12190 / 18318 ms）留档已删，本表为改后驱动的复跑。
+
+这轮证明的：真站页面（`https://muse.ai/`，中文 UI）上 `wait_for_composer` 通过（页面有 `textarea`）、`dom_set_composer` 写入 + 发送（点击 send，Enter 兜底）、`extract_last_reply` 从真站气泡（`[class*="hatch-agent-bubble-bg"]`，静止时 6 个）取到与 baseline 不同的新回复并连续两次稳定、产物落盘。
+没证明的：`open_new_side_chat` 在真站是否真开出**新的**旁聊面板——静止时页面无 `hatch-chat-compose`、有 `hatch-chat-switcher-trigger`（`probe_real_dom.mjs` 输出 `compose:false, trigger:true, bubbles:6, textareas:1`），脚本会点 trigger（最多 3 次 × 450ms），但返回值未记录、也没断言新面板/新会话出现，只能确认之后 `wait_for_composer` 找到输入框（页面本就有 1 个 `textarea`）、消息发出并取到回复。真实站的 `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消、侧栏滚动与回复选择器未跑；契约块在真实模型上的遵循情况只见到这一种（缺 `## ` / `- ` → `status: unknown`）。
 
 ### 未验证 / 已知缺口（真壳后）
 
-- 真壳的产品流程（`bot_chat` / `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消）只对本地 mock 页（`127.0.0.1:8765`）跑过；真实 muse.ai 站点只在第十一轮用两个手登真号（`muse-A` wendy / `muse-B` haha）验证了舞台嵌入几何与登录态，`bot_chat` 等真实站冒烟尚未跑；`open_new_side_chat` 对非 muse host 跳过，
-  真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测层面验证过。
+- 真壳的产品流程（`bot_chat` / `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消）对本地 mock 页（`127.0.0.1:8765`）跑过全套；真实 muse.ai 站点在第十一轮用两个手登真号（`muse-A` wendy / `muse-B` haha）验证了舞台嵌入几何与登录态，第十二轮两个真号各跑了一次 `bot_chat` 冒烟（`input_text → bot_chat → output_file` completed、真站回复被抽取并写入 `out-1.md`；契约 `output.status` 因模型没写 `## ARTIFACT` / `- ` 而为 `unknown`）；真实站上的 `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消仍未跑，`open_new_side_chat` 是否真开出新旁聊面板未断言（驱动未记录其返回值）；`open_new_side_chat` 对非 muse host 跳过，
+  真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测与第十二轮的 `bot_chat` 回复抽取层面验证过。
 - 除 `window.prompt`（「驳回」按钮，第六轮）外，`app.js` 里的 JS 对话框都没在真壳走过：5 处 `alert(`（`runStep` 等
   `catch` 里的 `alert(String(e))`，:155 / :203 / :1052 / :1073 / :1283）与 5 处 `window.confirm(`（删账号 :101 / 删 Bot :198 /
   删连线 :567 / 删节点 :872 与 :1363）。run14 的 dialog handler 只实测过 `prompt` 类型，遇到别的类型会按当前 `plan`

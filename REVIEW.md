@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev24: p8.9-account-window-embedding) -->
+<!-- reviewed-by: independent-subagent (rev25: p8.10-real-site-bot-chat-smoke) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1552,3 +1552,75 @@ HEAD `b827499`（P8.8e）。`git status --short`：` M VERIFICATION.md`、` M ru
 - **8（极低，错误吞 + 窄竞态）— 保留**：`apply_stage_to_windows` 仍 `let _ = apply_rect(...)`（靠 settle 重试）；旧 settle 读到旧 `stage` 的窄竞态已被 `LAYOUT_GEN` 缓解（代际变则 return），但「读 stage + apply」这一对仍无锁，接受 ≤120ms 瞬时回退，后续可加 `stage_ver`。
 
 验证（rev24 修复后）：`cargo build -p musedesk-desktop --offline` ok（4m12s）；关掉旧壳 → 后台重启（`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox"`，主窗 CDP 55555，muse-B 62030）→ `node run19_embed_layout.mjs 55555` 两跑 `ASSERTIONS all passed` / `EXIT 0`（11 行，`run19.out` / `run19.rerun.out`），S1–S7 几何与第 3 次构建逐字一致。`VERIFICATION.md` / `rust/README.md` 仍 CRLF；本文件仍 LF（CR=0）。
+
+## § rev25 — P8.10 真实 muse.ai 站点 bot_chat 冒烟（run20）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；两跑真站冒烟证据成立：`run20.museA.out` / `run20.museB.out` 各 7 行、`elapsed` 12190 / 18318 ms、bot/project id、10 条事件及其顺序、40 B 的 `bot-1.md` / `out-1.md`、`state.json` 的 `completed` / `dispatches 3` / 三 run 均 `done` attempt 1、`events.jsonl` 10 行均与盘面一致；`probeA.json` 与主窗端口 55555 也一致。但文档有 3 个非阻断发现需修，其中 2 个为中：**模型写的 `ARTIFACT...` 少了 `## ` 与 `- `，契约解析实际得到 `status: unknown`，并非 `status: DONE`**；README 把驱动没有断言的项写成断言；多处旧句仍称真站冒烟未跑 / 回复选择器未跑，与新节自相矛盾。另附 3 条低 / 极低脚本与留档说明项）
+
+### 范围
+
+HEAD `bff1b37`（P8.9，rev24 之后已提交）。`git status --short`：` M VERIFICATION.md`、` M rust/README.md`（本轮仅此两文件，`REVIEW.md` 复审前干净）；`git diff --numstat`：`15/1 VERIFICATION.md`、`21/1 rust/README.md`；`git diff --check` 无输出（exit 0）。`VERIFICATION.md` 169610 B（LF 1380 / CR 1380，维持纯 CRLF）；`rust/README.md` 69898 B（LF 828 / CR 828，维持纯 CRLF）；`REVIEW.md` 改前 311980 B、LF 1554、CR 0。产品源码 / 测试零 diff（`git status` 无源码），符合「未改源码、未重编」。
+
+**独立核对清单**（只读；除 `REVIEW.md` 外未改任何文件、未 commit、未重跑壳 / run20 / probe）：
+
+- `git status --short` / `git log -3` / `git diff --numstat` / `git diff --check` / 两文档 diff 全文与字节 / 行尾计数。
+- 通读 `verify-shell/run20_real_bot_chat.mjs`（121 行）、`run20.museA.out` / `run20.museB.out`（各 7 行逐行）、`probe_real_dom.mjs`（18 行）、`probeA.json`；`stat` 脚本 / 两留档 / `run20.out` 的 mtime 与创建时间。
+- 读 `%APPDATA%/com.musedesk.rust/workspace/projects/proj-1a288fa023c-0/` 与 `proj-1a288fa5bd4-1/` 的 `artifacts/bot-1.md`、`artifacts/out-1.md`（`cat -A` + 字节数）、`events.jsonl`（10 行类型/taskId）、`state.json`（runs 状态 / attempt / output.status / dispatches / completed）。
+- 读 `%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort`、两账号的 `DevToolsActivePort`、`tasklist` 中 `musedesk-desktop.exe`、`rust/target/debug/musedesk-desktop.exe` 与源码 mtime。
+- 读源码核对机制：`musedesk-core/src/contract.rs`、`prompt.rs`；`musedesk-runtime/src/theater.rs`、`theater_scripts.rs`、`executor.rs`；`apps/desktop/src/bot_cmds.rs`、`theater_cmds.rs`；`musedesk-runtime/src/handoff.rs`。
+
+### 已核对（PASS）
+
+| 项 | 事实 | 结论 |
+|---|---|---|
+| 留档与表列数字 | `run20.museA.out` / `museB.out` 各 7 行；`prep` 的 botId/projectId/prompt、`project_start.elapsedMs` 12190 / 18318、`res.ok=true` / `status=completed`、`final.status=completed` / `dispatches=3` / `runs` 三键 `[done,1,""]` / events 10 / artifacts `["out-1.md","bot-1.md"]` / texts 与 `reply` 均与 `VERIFICATION.md:1340-1341` 表和 `:1343` 一致；README `12.19 s` / `18.32 s` 为 12190 / 18318 ms 的四舍五入（elapsed 由 500 ms 轮询量化） | 一致 |
+| 项目产物盘面 | 两项目目录均有 `bot-1.md` 40 B、`out-1.md` 40 B（同跑两份逐字相同：A `PONG-P89\n\nARTIFACT\nstatus: DONE\nfiles: -`，B `PONG-B89\n\nARTIFACT\nstatus: DONE\nfiles: -`，无尾换行）、`events.jsonl` 10 行（`project.started` / in 2 / bot 3 / out 3 / `project.completed`）、`state.json` `completed:true`、`dispatches:3`、`maxDispatches:12`、三 run `state=done` `attempt=1`；`events.jsonl` 类型/taskId 顺序与 `VERIFICATION.md:961-963` 的 mock 事件序列逐项相同 | 一致（契约 status 见发现 1） |
+| probe / 端口 / 构建 | `probeA.json`：`href https://muse.ai/`、`title Muse`、`compose:false`、`trigger:true`、`bubbles:6`、`textareas:1`，与文档引用值一致；主窗 `DevToolsActivePort` 首行 `55555`；壳进程 `musedesk-desktop.exe` PID 35524 存活；exe mtime 18:43 晚于 `main.rs` / `theater_cmds.rs` 18:33，本轮无源码 diff → 「真壳第 4 次构建，主窗 CDP 55555」成立 | 一致 |
+| 驱动逻辑 | `run20_real_bot_chat.mjs:10-13` 读 `<port> <prompt> <account>` 并派生 `botName=real-bot-<X>`；`:27-35` 读 state、校验账号 `https://muse.ai`、`activate_account`；`:38-64` `create_bot`（同名复用）/ `create_project`（`input_text → bot_chat → output_file`，`maxDispatches:12`）；`:67-84` 不 await `project_start`，轮询 `window.__r20`（500 ms 间隔，上限 300 s）；`:87-117` 读 5 个命令并断言。整体与文档描述一致（断言项范围见发现 2，轮询上限见发现 5） | 一致（细节见发现 2/5） |
+| 真站证明边界 | 运行成功本身证明 `wait_for_composer` 返回 true（`bot_cmds.rs:300-303` 否则 `Err`）、`inject_message` 写入并触发发送（失败会 `Err`，`:312-314`）、`extract_last_reply` 取到与 baseline 不同且连续两次一致的新回复（`bot_cmds.rs:315-341`，`REPLY_STABLE_POLLS=2`）、`finalize_reply` 落盘 artifact；`open_new_side_chat` 未断言、其他节点/场景未跑也已在「没证明的」列出（表述问题见发现 3/4） | 证明边界基本成立 |
+| 每号各一次 | 项目目录仅 `proj-1a288fa023c-0` / `proj-1a288fa5bd4-1` 两份对应产物，仓外仅 `run20.museA.out` / `run20.museB.out` 两份留档，无复跑记录；文档「各一次」成立 | 一致 |
+
+### 非阻断发现
+
+1. **（中，文档与盘面相反）契约解析实际是 `status=unknown`，不是 `status: DONE`** — `VERIFICATION.md:1343` 写「runtime 要求模型附的契约块，模型照写，契约解析取到 `status: DONE`，节点 `done`」、`:1345` 写「契约解析与产物落盘正常」；`rust/README.md:765-769` 写「`ARTIFACT\nstatus: DONE\nfiles: -` contract block, parsed as `status: DONE`」并列入 `Proven ... contract parse`。事实：`musedesk-core/src/prompt.rs:14-22` 要求的是 `## ARTIFACT` + `- status: ...` + `- files: ...`；盘上两份 `bot-1.md` / `out-1.md` 实际文本缺 `## ` 与 `- `（`ARTIFACT\nstatus: DONE\nfiles: -`）；`contract.rs:24` `MARKER = "## ARTIFACT"`，`:46-57` 整行精确匹配找不到 marker，`:30-34` 传 `block=""` 给 `parse_status`，得到 `Unknown`（`:59-100` 的字符串兜底也只在 block 内找，block 为空）；两项目 `state.json` 的 `runs.bot.output.status` 均为 `"unknown"`、`out` 为整段原文、`files:[]`，节点仍 `done`（契约状态不决定节点成败）。因此「模型照写」「取到 `status: DONE`」「契约解析正常」均不成立。**建议主线程修**：
+   - `VERIFICATION.md:1343` 原文「（runtime 要求模型附的契约块，模型照写，契约解析取到 `status: DONE`，节点 `done`）」→ 新文「（模型只写了 `ARTIFACT\nstatus: DONE\nfiles: -`，缺 runtime 要求的 `## ` 与 `- `；`parse_output_contract` 找不到 `## ARTIFACT` 标记 → `status=unknown`、`body` 为整段原文，`state.json` 的 `runs.bot.output.status` 即 `unknown`；节点 `done` 不受契约状态影响）」。
+   - `VERIFICATION.md:1345` 原文「契约解析与产物落盘正常」→「产物落盘正常（`bot-1.md` / `out-1.md` 各 40 B）；契约解析未命中（`status=unknown`）」。
+   - `rust/README.md:765-768` 原文「reply text was `PONG-P89` / `PONG-B89` plus the requested `ARTIFACT\nstatus: DONE\nfiles: -` contract block, parsed as `status: DONE`.」→「reply text was `PONG-P89` / `PONG-B89` plus `ARTIFACT\nstatus: DONE\nfiles: -`; the model omitted the requested `## ` and `- ` markers, so `parse_output_contract` found no `## ARTIFACT` marker and recorded `status: unknown` (node still done).」
+   - `rust/README.md:769` 的 `contract parse` 从 Proven 移除或改「contract parse missed (`status: unknown`)」。
+
+2. **（低，把未断言项写成断言）README 断言行超出驱动实际检查** — `rust/README.md:761-763` 写驱动断言「`completed` / 3 dispatches / 10 events / in·bot·out done at attempt 1 / `bot-1.md` + `out-1.md` non-empty」；`verify-shell/run20_real_bot_chat.mjs:110-116` 实际只断言 `status === "completed"`、`dispatches === 3`、`events.length === 10`、三 run 的 `state === "done"`（`f.runs[k][0]`，不校验 `attempt`）、`artifacts` 含 `out-1.md`（不含 `bot-1.md` 校验）、`out-1.md` trim 后非空（不含 `bot-1.md` 非空校验）；同文件头注释 `:3-4` 也写「artifacts 含 bot-1.md 与 out-1.md / out-1.md 非空」与代码不符。盘面（`state.json` / artifacts）确实为 attempt 1 且 `bot-1.md` 非空，故结论本身没错，只是断言描述不实。建议二选一：驱动补 `attempt === 1`、`bot-1.md` 存在与非空三项断言（并改头注释）；或 README 改「assert completed / 3 dispatches / 10 events / in·bot·out state done / `out-1.md` present and non-empty (attempt 1 and `bot-1.md` non-empty observed in state/output, not asserted)」，头注释同步。
+
+3. **（中，旧说法残留 / 自相矛盾）文档仍有「真站未跑」「回复选择器未跑」旧句** — (a) `VERIFICATION.md:1332` 末尾仍写「真实站 `bot_chat` 冒烟尚未跑。」，紧邻 `:1334` 新节即两号已跑；同句「三次重编」也与本节「第 4 次构建」不一致。(b) `rust/README.md:806-807` 仍写「Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.」，与 `:758-774` Twelfth pass 及 run20 矛盾。(c) `VERIFICATION.md:1345` 已写「`extract_last_reply` 从真站气泡 … 取到 … 新回复」，但 `:1346` 又写「侧栏滚动与回复选择器未跑」、`:1351` 又写「真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测层面验证过」；`rust/README.md:768-769` 把真站 reply extraction 列入 Proven，` :773-774` 和 `:785-786` 又把「reply selectors」列入 unrun——「回复选择器」所指范围未界定，两句互斥。**建议主线程修**：
+   - `VERIFICATION.md:1332` 删去「真实站 `bot_chat` 冒烟尚未跑。」或改为「真实站 `bot_chat` 冒烟见第十二轮。」（顺手把「三次重编」改「四次构建」或去掉次数）。
+   - `rust/README.md:806-807` 原文 →「Real-shell coverage for `bot_pool` / `merge_judge` / `subgraph` / concurrency / cancel is still a local mock page (`verify-shell/mock_muse.py`); on the live muse.ai DOM only the `bot_chat` smoke (`run20`, Twelfth pass) has run: composer wait/write/send + reply extraction. Still unrun: whether `open_new_side_chat` opens a new side-chat panel, side-chat scrolling, and the other node kinds/behaviours.」
+   - `VERIFICATION.md:1346` 末尾「侧栏滚动与回复选择器未跑」→「侧栏滚动（以及旁聊切换后的其它回复选择器）未跑」；`:1351` 改为「真实站点的侧栏新建 / 滚动 / 旁聊回复选择器只在 runtime 的脚本单测层面验证过（`extract_last_reply` 本体已在第十二轮真站跑通）」，或按实际所指删去「回复选择器」。
+   - `rust/README.md:773-774` / `:785-786` 同步：若指 `extract_last_reply` 就删去 reply selectors；若指旁聊侧栏选择器就写明「side-chat-specific reply selectors」。
+
+4. **（低，`open_new_side_chat` 表述把未记录的返回值写成观察值）** — `VERIFICATION.md:1346` 写「脚本会点 trigger（返回 `trigger`）」、`rust/README.md:770-772` 写「so the script clicks the trigger and returns `trigger`; the message went into the current conversation」。事实：`theater_cmds.rs:146-158` 的 `open_new_side_chat` 最多循环 3 次，每次 `NEW_SIDE_CHAT_SCRIPT`（`theater.rs:17-36`）返回 `trigger` 时等 `SIDE_CHAT_SETTLE_MS=450 ms`（`handoff.rs:14`）再试，只有出现 `compose` 才返回 true，3 次都是 `trigger` 返回 false；驱动 `run20_real_bot_chat.mjs` 从未记录该返回值；`probeA.json` 只是跑前静止态（`compose:false, trigger:true`）。所以只能确定「首次会走 trigger 分支、最多点/重试 3 次」，不能确定最终返回 `trigger` 或 `false`；「消息进了当前对话」也是由未证明新面板推断。建议改为「静止 DOM 上首次会点 `hatch-chat-switcher-trigger`（`open_new_side_chat` 最多重试 3 次×450 ms，返回值未记录、驱动未断言），因此新旁聊面板是否打开未证明；回复仍从当前页气泡抽取」。若需证据，驱动可额外 `console.log`/记录 `new_side_chat` 返回或断言新面板/会话出现。
+
+5. **（低，驱动的 300 s 轮询上限小于 worst case）** — `verify-shell/run20_real_bot_chat.mjs:77-84` 轮询 `window.__r20` 上限 300 s，而壳侧 `bot_cmds.rs:270` `REPLY_TIMEOUT_MS=240_000`（单次 attempt），runner 的超时错误在 `executor.rs:439-442` 走 `NodeFail::retryable`，节点 `maxAttempts=2`：最坏约 2×240 s 回复等待 + composer 等待（`handoff.rs:12-16`：HANDOFF 15 s + SIDE_CHAT_SETTLE 2×450 ms + SIDE 4 s）> 480 s。超时后循环退出时 `res` 仍为 `null`，`:84` 会把它记成 `[start] project_start failed: null`，与壳侧失败混在一起。建议把上限提到 ≥540 s（或单独判定 `res===null` 并标注「poll timeout 300 s」，不要报成 `project_start failed`）。
+
+6. **（极低，留档被清空未写明 + A 跑是参数化前版本）** — `run20_real_bot_chat.mjs:15` 每次启动 `fs.writeFileSync(outPath,"")` 清空 `run20.out`，`run20.museA.out` / `museB.out` 靠手动 copy 留档，文档只写「输出即时 append 到 `run20.out`（每跑 7 行；A 跑留档 `run20.museA.out`，B 跑 `run20.museB.out`）」，未说会清空/手动 cp；当前 `run20.out` 内容为 B 跑（2158 B，mtime 19:47:36.96）。时间线：A `project_start` 结束 `19:47:07.643`；`run20_real_bot_chat.mjs` mtime `19:47:13.117`（Birth 19:46:53.8）；`run20.museA.out` Birth/Modify `19:47:16.86`；B 项目 `startedAt` `19:47:18.628`、结束 `19:47:36.55`；`run20.out` `19:47:36.96`；`run20.museB.out` `19:47:37.06`。即 A 跑发生在加上 `process.argv[4]` 账号参数化与 `botName` 的编辑之前（参数化后 B 才跑），文档把两跑都写成现行 `<port> <prompt> <account>` 驱动且未注明；因 A 的默认值（55555 / PONG-P89 / muse-A / real-bot-A）与留档一致，内容不冲突。建议补一句「A 跑为参数化前版本（默认参数相同），B 跑为参数化后版本；`run20.out` 每跑清空、两份 muse*.out 为手动 copy」，或重跑一次 A 留档；脚本也可每跑写独立文件或 `appendFileSync` 前记录 run 头。
+
+### 未改 / 状态
+
+`REVIEW.md` 仅第一行 `reviewed-by` 注释改为 rev25 + 本 § 追加（python 二进制写、纯 LF、写后复核 CR = 0）；未改 `VERIFICATION.md` / `rust/README.md` / 任何源码 / 测试 / 仓外脚本 / 盘面，未 commit、未重跑壳 / run20 / probe。`git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M rust/README.md
+```
+
+### 主线程处理（rev25 之后，commit 前）
+
+6 条全部处理，并因改驱动（超时 / 按账号留档 / 补断言）重跑了两遍真号冒烟，文档数字换成复跑值：
+
+- **1（中，契约解析实际 `unknown`）— 已改文档 + 驱动记录**：`VERIFICATION.md` 第十二轮与 `rust/README.md` Twelfth pass 都改为「模型回 `ARTIFACT\nstatus: DONE\nfiles: -`，漏了 `## ` / `- `，`state.json` 的 `runs.bot.output.status = "unknown"`；节点仍 `done`，原文原样进 `out-1.md`」，不再写「解析取到 status: DONE」；驱动 `final` 的 `runs` 元组加了第 4 项 `(v.output && v.output.status) || ""` 并打印 `contract:`，文档注明该项只记录不断言。
+- **2（低，README 把未断言项写成断言）— 已补断言 + 改文档**：驱动现在对 `in/bot/out` 各断言 `state === "done"` 与 `attempt === 1`，对 `bot-1.md` 与 `out-1.md` 各断言存在且非空（删掉原先只查 `out-1.md` 的写法）；两文档按「断言列表 / 只记录项」重写。
+- **3（中，旧句自相矛盾）— 已改文档**：`VERIFICATION.md` 第十一轮末句「真实站 `bot_chat` 冒烟尚未跑」改为「（`bot_chat` 真站冒烟见第十二轮）」；「未验证 / 已知缺口」第一条改成第十一/十二轮结果 + 真站 `bot_pool`/`merge_judge`/`subgraph`/并发/取消与 `open_new_side_chat` 未断言；`rust/README.md` 的 `Next (P7+)` 第一条与 `Real-shell coverage is still a local mock page` 一条按「`bot_chat` 回复抽取已在真站跑过，其余仍只见于脚本单测」重写。
+- **4（低，`open_new_side_chat` 观察值是推断）— 已改文档**：两处都改成「静止时无 `hatch-chat-compose`、有 `hatch-chat-switcher-trigger`；脚本会点 trigger（最多 3 次 × 450ms），但返回值未记录、未断言新面板/新会话出现；只能确认之后 `wait_for_composer` 找到输入框（页面本就有 1 个 `textarea`）、消息发出并取到回复」。
+- **5（低，轮询上限 300s）— 已改驱动**：`while (Date.now() - t0 < 560_000)`（> 2×`REPLY_TIMEOUT_MS` 240s + composer 等待），驱动头注释与两文档同步写 560s。
+- **6（极低，留档靠手动 cp / 参数化时间线）— 已改驱动**：每次跑直接写 `run20.<accountName>.out`（先清空、每行 append、7 行）；旧 `run20.out` / `run20.museA.out` / `run20.museB.out` 已删，表里两行与 `run20.muse-A.out` / `run20.muse-B.out` 对应，文档注明早先两跑（12190 / 18318 ms，旧驱动）被复跑取代、留档已删。
+
+复跑证据（改后驱动，`run20.muse-A.out` / `run20.muse-B.out` 各 7 行）：A `proj-1a289020880-2`、`real-bot-A`(`bot-1a288fa020f-0`)、`elapsedMs` 16768、`completed`/`dispatches 3`/`events 10`/三 run `["done",1,""]`（bot 第 4 项 `unknown`）、`artifacts ["out-1.md","bot-1.md"]`、两 `.md` 40 B `PONG-P89\n\nARTIFACT\nstatus: DONE\nfiles: -`；B `proj-1a2890264df-3`、`real-bot-B`(`bot-1a288fa5bcc-1`)、`elapsedMs` 9126、同样全绿，文本 `PONG-B89…`。两跑 `ASSERTIONS all passed` / `EXIT 0`。未改源码未重编。`VERIFICATION.md` / `rust/README.md` 仍纯 CRLF；本文件纯 LF（CR=0）。

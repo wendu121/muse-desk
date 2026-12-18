@@ -755,6 +755,30 @@ transitional frame); run 3 (settle) green twice; run 4 (rev24 fixes: theater hid
 `view_spec` comment) green twice (`run19.out`, `run19.rerun.out`), geometry identical to run 3.
 `cargo test -p musedesk-runtime --offline` 89 passed; debug exe rebuilt.
 
+Twelfth pass (P8.10 — real-site `bot_chat` smoke on both hand-logged muse.ai accounts; docs only,
+no source change, no rebuild). Driver `verify-shell/run20_real_bot_chat.mjs <port> <prompt> <account>`:
+activate the account, create `real-bot-A` / `real-bot-B` bound to it, create a project
+`input_text → bot_chat → output_file` (`maxDispatches: 12`), fire `project_start` (poll
+`window.__r20` every 500 ms, cap 560 s > 2 × `REPLY_TIMEOUT_MS`), and assert `completed` /
+3 dispatches / 10 events / in·bot·out done at attempt 1 / `bot-1.md` + `out-1.md` present and
+non-empty (elapsed, reply text and the contract `output.status` are logged, not asserted); each
+run writes `run20.<account>.out`. Results: muse-A (`acct-1a28888b5ad-0`, wendy,
+`proj-1a289020880-2`) 16.77 s and muse-B (`acct-1a28888b60a-1`, haha, `proj-1a2890264df-3`)
+9.13 s, both `ASSERTIONS all passed` / `EXIT 0` (7 lines: `run20.muse-A.out`,
+`run20.muse-B.out`). Reply text was `PONG-P89` / `PONG-B89` plus `ARTIFACT\nstatus: DONE\nfiles:
+-` — the model omitted the `## ` heading and `- ` bullet, so the contract parser recorded
+`runs.bot.output.status = "unknown"` (the node still finished `done` and passed the raw reply
+through to `out-1.md`). Proven on the live site: composer wait (page has a `textarea`), composer
+write + send (click send, Enter fallback), reply extraction from `[class*="hatch-agent-bubble-bg"]`
+bubbles (6 at rest) with the two-stable-poll rule, artifact write. Not proven: whether
+`open_new_side_chat` actually opens a *new* side chat on muse.ai (at rest the page has
+`hatch-chat-switcher-trigger` and no `hatch-chat-compose`; the script clicks the trigger up to 3
+times but the driver records neither its return value nor a new panel — the page already has one
+`textarea`, so composer wait / send / reply extraction succeed regardless); side-chat scroll /
+reply selectors and real-site `bot_pool` / `merge_judge` / `subgraph` / concurrency / cancel are
+still unrun. An earlier pair of runs with the pre-patch driver (12.19 s / 18.32 s) was superseded
+by these reruns and its archives removed.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -763,7 +787,11 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site
-  `bot_chat` smoke (open side chat, reply selectors, scroll) is still to be run.
+  `bot_chat` smoke ran on both (Twelfth pass, `run20_real_bot_chat.mjs`; contract status came back
+  `unknown` because the model's reply lacked `## ARTIFACT` / `- `). Still unrun on the live site:
+  whether `open_new_side_chat` opens a new side-chat panel, side-chat scroll / reply selectors,
+  `bot_pool` / `merge_judge` / `subgraph` / concurrency / cancel, and the contract block under a
+  real model beyond this single format miss.
 - `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
   a real parallel mode needs per-account headless webviews (or a worker pool) — and note the shell
   now serialises webview turns **per account** (`account_turn_lock`, P8.5), so parallel workers
@@ -783,8 +811,10 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `cancel.flag`), and `atomic_write` still uses a fixed `<name>.tmp<pid>` temp name, so concurrent
   same-pid writers could in theory collide on `rename`. `cache.json` / `events.jsonl` are
   unbounded, and there is no retry backoff.
-- Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
-  (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
+- Real-shell coverage is mostly a local mock page (`verify-shell/mock_muse.py`); the live muse.ai
+  DOM has only been touched by the Twelfth pass `bot_chat` smoke (composer wait, send, reply
+  extraction from `hatch-agent-bubble-bg`): `open_new_side_chat`'s effect, reply selectors beyond
+  that path and scrolling are still covered only by the runtime script tests.
   Still not run in a real shell window: the focus switch on
   the real site; the `MAX_SUBGRAPH_DEPTH` rejection branch. `merge_judge` edges (unparseable /
   single candidate / disabled judge / unknown `judgeBotId` / 11 candidates, scenario E included)
