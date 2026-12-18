@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev20: p8.8-run16-assertions) -->
+<!-- reviewed-by: independent-subagent (rev21: p8.8c-run16-scenario-e) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1237,3 +1237,77 @@ HEAD `05ecb6d`（P8.8，2026-12-18 16:38:37 +0800）。`git status --short`：` 
 - **nit 4（已修）** — `rust/README.md` 的 "13 new mock sends in the first run" → "in the pre-assertion six-scenario run"（避免与后文三跑里的 "(1)"＝9 次混淆）。
 
 （此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/run16_judge_abnormal.mjs`（D1 re、EXIT 行）。）
+
+## § rev21 — P8.8c 场景 E（unknown judge bot 真壳）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；2 条低 + 1 条极低：`run16.out` 实为 26 行而两处文档写 25；`rust/README.md` 第四轮段仍以现在时说 unknown judge bot / disabled judge / 单候选 / >9 候选「unit-only / not covered anywhere」；`VERIFICATION.md` 第 5 跑括号「ghost 不在成员里、也不在 `judge_bot_id` 之外」措辞不通）
+
+### 范围
+
+HEAD `c6582e5`（P8.8b，2026-12-18 17:01:59 +0800）。`git status --short`：` M VERIFICATION.md`、` M rust/README.md`；`git diff --numstat`：`11/1 VERIFICATION.md`、`10/4 rust/README.md`；`git diff --check` 无输出（exit 0）。两文档均为纯 CRLF、无行尾漂移：`VERIFICATION.md` 151850 B、CRLF 1286 / LF 1286 / CR 1286；`rust/README.md` 61422 B、CRLF 736 / LF 736 / CR 736。diff 仅：VERIFICATION 加 E 表行（`proj-1a28867f6dd-18`）+「第 5 跑」段（9 行）+ 缺口句改 unknown judge bot 已覆盖；README 第八轮 Eighth pass 段加 E 段 + Next 缺口段删 `an unknown judgeBotId (unit-only)` 并把 unknown `judgeBotId` 列入已跑面。产品源码 / 测试零 diff；`rust/target/debug/musedesk-desktop.exe` LastWriteTime **2026-12-18 15:42:09**（Length 15130624）→ **未重编**属实。仓外 `verify-shell/`：`run16_judge_abnormal.mjs` 17:06:07（22175 B）、`run16.out` 17:07:34（18645 B）、`events.jsonl` 17:07:29（104592 B）、`mock_muse.py` 16:38:20（5949 B）。
+
+**独立执行清单**（未重跑 `run16`、未改产品源码 / 测试 / 文档 / 盘面）：
+
+- `git status --short` / `git diff --numstat` / `git diff --check` / `git diff` 两文档全文；Python 统计字节与 CR/LF 计数。
+- 通读 `verify-shell/run16_judge_abnormal.mjs` 全文（头部注释、`ghostJudge` / 六个 `exp*` / `expE`、`verify()`、`scenario()`、C 的 `finally` 恢复、`SUMMARY`、顶层 try-catch-finally 与 `EXIT`）；`run16.out` 逐行编号（26 行）；`events.jsonl` 按 tag 计数。
+- 盘面 7 个项目目录（`project.json` / `state.json` / `events.jsonl` 类型序列与行数 / `artifacts/` 名单与文本内容）。
+- `executor.rs:100-126`（`NodeFail`）、`:855-862`（`judge_bot_id`）、`:894-976`（`run_judge`）对照 error 文案与 attempt/重试语义。
+- `grep` 两文档旧表述与行数（`unit-only` / `25 行` / `25 lines` / `unknown judge` / `9.6s`）。
+- PowerShell：exe `LastWriteTime`、PID 37356 与命令行、监听端口 63857 / 8765 属主与启动时间。
+
+### 盘面 / 证据逐项核对（PASS）
+
+| 项 | 盘上 / 日志事实 | 与文档 |
+|---|---|---|
+| 第 5 跑 A `proj-1a28866fef5-12` | `failed`、dispatches 5、16 events、`elapsedMs` 19223（19.2s）、`judge` failed/attempt 2、**有** `node.retrying`、error `…(1..=2): "not-a-number-o"`、`judge-1.md`=`not-a-number-m`、`judge-2.md`=`not-a-number-o`、`out` skipped | 一致 |
+| B1 `proj-1a288674ae8-13` | `failed`、4、14 events、14310ms（14.3s）、`judge` failed/attempt 2、error `…(1..=1): "2-o"`、`judge-1.md`=`2-m`、`judge-2.md`=`2-o`、`out` skipped | 一致 |
+| B2 `proj-1a288678356-14` | `completed`、4、14 events、9601ms（9.6s）、`judge` done/attempt 1、`choice:1`、`out`=`[A] echo:… #29`、`scores` 1 项 `botId=bot-1a287a847d3-0`、`judge-1.md`=`1-g`、`out-1.md`=`[A]… #29` | 一致 |
+| C `proj-1a28867a9af-15` | `failed`、4、13 events、9589ms（9.6s）、`judge` failed/attempt 1、error `… is disabled`、无 `node.retrying`、`out` skipped、artifacts 仅 2 份 `pool-bot-*`（无 `judge-*` / `out-*`） | 一致 |
+| D1 `proj-1a28867cf9a-16` | `completed`、3、10 events、4902ms（4.9s）、`judge` done/attempt 1、`choice:2`、`out`=`b`、`scores` 11 项 `botId=""`、`judge-1.md`=`2-g`、`out-1.md`=`b` | 一致 |
+| D2 `proj-1a28867e31f-17` | `completed`、3、10 events、4961ms（5.0s）、`judge` done/attempt 1、`choice:11`、`out`=`k`、`scores` 11 项 `botId=""`、`judge-1.md`=`11-g`、`out-1.md`=`k` | 一致 |
+| **E `proj-1a28867f6dd-18`** | `failed`、dispatches **4**、13 events、`elapsedMs` 9589（9.6s）；`state.json` `runs.judge={"state":"failed","attempt":1,"error":"merge_judge judge: unknown judge bot bot-does-not-exist","output":null}`、`runs.out={"state":"skipped","attempt":0,null,null}`、无 `node.retrying`；events 序列 `project.started` / dispatched+completed(in) / pool 6（dispatched+artifact×2+pool_worker×2+completed）/ dispatched(judge)+`node.failed` / `node.skipped` / `project.failed`；artifacts 仅 `pool-bot-1a287a847d3-0-1.md`(#33) 与 `pool-bot-1a287a8483a-1-1.md`(#17)，无 `judge-*.md` / `out-*.md` | E 行 + 第 5 跑段一致（措辞见发现 3） |
+| 脚本 `expE` / `ghostJudge` | `const ghostJudge = "bot-does-not-exist"` 在 `// ---- expectations ----` 段首（`expA` 之前），无 TDZ；`expE` = status failed / dispatches 4 / events 13 / judge failed-attempt1-error 含 `unknown judge bot ${ghostJudge}` / retrying none / outState skipped / eventTypes 3 项 / artifactsHas `pool-bot-` / artifactsNone `/^judge-/` 与 `/^out-/`；scenario E 在 D2 之后，`memberBotIds=[botA,botB]`、graph `in → pool{A,B} → judge{judgeBotId: ghostJudge} → out`；SUMMARY 含 E `{pid,status,dispatches,judge,attempt,err}` | 一致 |
+| `run16.out` | **26 行**（1 prep + 7×3 场景日志 + 第 14 行 `restored J` + 第 24 行 `SUMMARY`（含 E）+ 第 25 行 `ASSERTIONS all passed` + 第 26 行 `EXIT 0`） | 行数两处写 25（发现 1） |
+| mock `events.jsonl` | 128 行；tag 计数 **A 53 / B 30 / J 6 / K 16 / N 12 / L 6 / M 5**；相对第 4 跑 113 行 +15：A+5 / B+3 / K+2 / N+2 / L+1 / M+1 / J+1，与七场景 webview turn 数吻合（A: A,B,K×2；B1: A,N×2；B2: A,L；C: A,B；D1: J；D2: M；E: A,B） | 一致 |
+| 环境 | `musedesk-desktop.exe` LastWriteTime 2026-12-18 15:42:09；PID **37356**（StartTime / CreationDate 2026-12-18 16:46:18，路径 `E:\第二电脑\Muse desk\muse-desk\rust\target\debug\musedesk-desktop.exe`）；TCP 63857 → PID 1240、TCP 8765 → PID 6912（`python`，StartTime 16:25:21） | 一致 |
+
+### 逐项核对
+
+1. **工作区与 diff 范围（PASS；行数见发现 1/2）** — 只有 `VERIFICATION.md`（+11/-1）与 `rust/README.md`（+10/-4）有改动，无源码 / 测试 / 仓外文件入库改动；`git diff --check` 干净；两文件纯 CRLF（CRLF==LF==CR）、字节数无整文件行尾重写；diff 内容与要求逐段一致：VERIFICATION 新增 E 表行、第 5 跑 9 行（含七项目 id、expE 字段、E 盘上值与 mock +15/113→128）、缺口句把 unknown judge bot 从「仍缺」移到第 5 跑已跑面；README 第八轮加 E 段（attempt 1、无 retrying、4 dispatches、13 events、only two `pool-bot-*`、七场景 id 范围、mock 113→128）、Next 段删除 `an unknown judgeBotId (unit-only)` 并把 unknown `judgeBotId` 列入第八轮已跑面。
+
+2. **脚本结构与无 TDZ（PASS）** — `ghostJudge` 声明早于 `expE` 与 `scenario("E-unknown-judge", …)`；`botA…botN` 为顶层 `let`（第 ~138 行）、`main()` 在第 ~347 行顶层 `await`，`botA/botB` 在 prep 后赋值、七场景均在其后调用，无 TDZ；`verify(label, final, exp)` 对 `expE` 的每条字段都有对应断言路径（`errIncludes` 用 `.includes()`；`retrying:"none"` 检查无 `node.retrying`；`artifactsNone` 用正则禁 `^judge-` / `^out-`；`artifactsHas` 用 `startsWith("pool-bot-")`）；`scenario()` 点 `#wb-start` 前检查存在且未 disabled、60s 未终态即 throw，`verify()` 不吞错；C 的 `finally` 仍恢复并断言 `J.enabled === true`（run16.out 第 14 行 `restored J: {"id":"bot-1a28808fb6d-0","enabled":true}`）；日志开头清空 `run16.out`、每行 append、末尾 `EXIT <0|1>` 与 `process.exitCode` 一致（本次末两行 `ASSERTIONS all passed` / `EXIT 0`）；头部注释已加 E 三行。
+
+3. **盘面七项目（PASS）** — 7 个 id 全在盘上且 `project.json.name` 为 `真壳-judge-<label>-<ts>`；`status` / `dispatches` / `events.jsonl` 行数 / `state.json` 的 `runs` / `artifacts` 名单与内容逐项见上表；E 与文档描述完全吻合：`failed` / 4 dispatches（in 1 + pool 1 + 池额外 worker 1 + judge 1；pool `planned=2` → `Fanout extra=1`）/ 13 events / judge attempt 1 无 `node.retrying` / error 文案逐字一致 / `out` skipped / 仅 2 份 `pool-bot-*` 且无 `judge-*`、`out-*`；`state.json` 存在（非首跑卡住的 `idle` 缺文件态）。
+
+4. **mock 计数（PASS）** — `verify-shell/events.jsonl` `wc -l` = 128；按 tag 解析 A 53 / B 30 / J 6 / K 16 / N 12 / L 6 / M 5，与文档终值逐项相等；+15 拆分与七场景调用次数吻合；run16.out `SUMMARY` 的 E 项（pid `proj-1a28867f6dd-18`、failed、dispatches 4、judge failed、attempt 1、err 同串）与盘面一致。
+
+5. **源码语义（PASS）** — `executor.rs:909-917`：`judge_bot_id(node_id)`（读 `config.judgeBotId` / `judge_bot_id`，trim 去空）得 `"bot-does-not-exist"`，在 `self.bots` 找不到 → `NodeFail::config(format!("merge_judge {node_id}: unknown judge bot {bid}"))`；`NodeFail::config`（`:116-121`）`retryable: false` → reducer 直接 `Failed`，`attempt` 保持 1、不发 `node.retrying`、下游 `out` → `Skipped`；与 E 盘上 `runs.judge=["failed",1,"merge_judge judge: unknown judge bot bot-does-not-exist",null]` 和「config error 不重试」一致。C 的 `is disabled`（`:917-920`）同走 `NodeFail::config`，E 与 C 同形、仅文案不同成立。
+
+6. **环境（PASS）** — 见上表：PID 37356 / CDP 63857 / mock 8765 / exe mtime 15:42:09 全部实测一致（PID 37356 存活，命令行即该 exe）。
+
+7. **文档旧表述 / 计数 / 耗时（PASS，3 条发现）** — `VERIFICATION.md:1264` 已把 unknown judge bot 从「仍缺」改为第 5 跑已覆盖，README Next 段已删 `an unknown judgeBotId (unit-only)`；唯 README:599-600 第四轮段仍以现在时写 `Still unit-only … unknown judge bot` / `Not covered anywhere: a disabled judge bot, a single candidate, more than nine candidates`（发现 2）；两文档 `run16.out` 行数 25 实为 26（发现 1）；E 耗时 9.6s（run16.out 第 22 行 `9.6s`、第 23 行 `elapsedMs:9589`）与盘面/文档一致，且与 C（9589，pool 2 turn）、B2（9601，pool1+judge 1=2 turn）同模型（每 webview turn ≈4.7s），A（19223，4 turn）与 B1（14310，3 turn）同模型，无异常。
+
+### 非阻断发现
+
+1. **（低，文档计数）`run16.out` 实为 26 行，两处文档写 25** — `wc -l` = 26；构成 1 prep + 7×3（每场景 busy 首行 / 终态行 / `== final`）+ 1 `restored J` + 1 `SUMMARY` + 1 `ASSERTIONS all passed` + 1 `EXIT 0` = 26。`VERIFICATION.md:1250`「（`run16.out` 25 行）」与 `rust/README.md:686` "`run16.out` 25 lines" 均少 1（第 4 跑 6 场景的 23 行算法正确：1+18+1+1+1+1=23）。修：两处 25 → 26。
+
+2. **（低，历史段旧表述）`rust/README.md:599-600` 仍以现在时说 unknown judge bot / disabled judge / 单候选 / >9 候选只单测** — 原文 `Still unit-only (p7_kinds …): reply "2" / "选 1" / unknown judge bot / unparseable reply (retryable). Not covered anywhere: a disabled judge bot, a single candidate, more than nine candidates.` 位于第四轮（P8.4）历史段，但用现在时且与第八轮（含场景 E）真壳已覆盖矛盾（Next 段已同步，此处漏改）。修：句首加 "As of P8.4" 或改成过去时并注明第八轮已跑。
+
+3. **（极低，措辞）`VERIFICATION.md:1246`「ghost 不在成员里、也不在 `judge_bot_id` 之外」语义不通** — ghost 恰恰只出现在 `judgeBotId` 配置、不在 `memberBotIds` / `bots` 列表；建议改为「ghost 只出现在 `judgeBotId`，不在 `memberBotIds` / `bots` 列表」（与脚本 `memberBotIds=[botA,botB]`、`config.judgeBotId=ghostJudge` 一致）。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未 commit、未重跑 `run16`、未改其他文件（未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md` / 仓外脚本 / 盘面，未 checkout/stash）；改完后 `git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M rust/README.md
+```
+
+### 主线程处理（rev21 之后，commit 前）
+
+- **nit 1（已修）** — `run16.out` 实为 **26 行**（1 prep + 7×3 场景日志 + restored J + SUMMARY + `ASSERTIONS all passed` + `EXIT 0`）；`VERIFICATION.md`（第 5 跑）与 `rust/README.md`（Eighth pass 尾）的「25 行 / 25 lines」→ 26。
+- **nit 2（已修）** — `rust/README.md` 第四轮（P8.4）段 `Still unit-only … / Not covered anywhere: …` 改成过去时并加 "As of P8.4 (fourth pass)"，注明这些边界在第八轮（P8.8）真壳补跑。
+- **nit 3（已修）** — `VERIFICATION.md` 第 5 跑「ghost 不在成员里、也不在 `judge_bot_id` 之外」→「ghost 只出现在 `judgeBotId`，不在 `memberBotIds`、也不在任何已建 bot 列表里」。
+- 三处只改文档措辞/计数，未重跑 `run16`、未改源码与仓外脚本。
+
+（此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md`。）

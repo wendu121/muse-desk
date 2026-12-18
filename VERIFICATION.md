@@ -1191,6 +1191,7 @@ stdout 落在 `verify-shell/run14.out`。
 | C 禁用评审（`update_bot J {enabled:false}` → pool{A,B} → judge{J}） | `proj-1a28846fc69-13` | `failed`、9.7s、dispatches **4**（in 1 + pool 1 + pool 额外 worker 1 + judge 1）；`judge` attempt **1**、**无 `node.retrying`**、`node.failed` = `merge_judge judge: judge bot bot-1a28808fb6d-0 is disabled`（config error 不重试）；`out` skipped；artifacts 只有两份 pool 产物（没跑评审 webview turn）；`finally` 恢复 `update_bot J {enabled:true}` → 回 `{id:"bot-1a28808fb6d-0", enabled:true}` |
 | D1 11 候选（transform 产 `["a".."k"]`）+ judge{J 回 `2-<字母>`} | `proj-1a2884722c4-14` | `completed`、5.7s、dispatches **3**（t 1 + judge 1 + out 1）、10 events；`judge` attempt **1**、output `choice:2`、`out:"b"`、`scores` 11 项 `[{botId:"",choice:1..11,score:0}]`；`out-1.md`=`b`、`judge-1.md`=`2-a` |
 | D2 11 候选 + judge{M 回 `11`} | `proj-1a288473932-15` | `completed`、5.7s、dispatches **3**（t 1 + judge 1 + out 1）、10 events；`judge` attempt **1**、`choice:11`、`out:"k"`、`scores` 11 项；`out-1.md`=`k`、`judge-1.md`=`11` |
+| E 评审 bot 不存在（`judgeBotId:"bot-does-not-exist"` → pool{A,B} → judge{不存在}）〔断言化复跑时加的第 7 场景，见下〕 | `proj-1a28867f6dd-18` | `failed`、9.6s、dispatches **4**（in 1 + pool 1 + pool 额外 worker 1 + judge 1）、13 events；`judge` attempt **1**、**无 `node.retrying`**、`node.failed` = `merge_judge judge: unknown judge bot bot-does-not-exist`（config error 不重试）；`out` skipped；artifacts 只有两份 pool 产物（无 `judge-*.md` / `out-*.md`） |
 
 发给评审的候选块（`events.jsonl` 实录）：B1（N）→ `1. [bot-1a287a847d3-0] [A] echo:… #15`、B2（L）→ `…#17`，都是单候选 + `只回复入选候选的编号（1 到 1 之间的一个整数），不要解释。`；
 D1/D2 11 候选（transform 字符串，无 botId）→ `1. [-] a` … `11. [-] k` + `1 到 11 之间的一个整数`。D2 的 `11` 是两位数编号，`parse_choice` 取到 11 并选中第 11 项
@@ -1241,6 +1242,15 @@ C 的 `finally` 恢复后 `J.enabled === true`。任一项失败收集到 `failu
 - **第 4 跑（补 D1 的 `re` 与 `EXIT` 行落盘后复测）**：`proj-1a2886119bb-c`(A)、`proj-1a2886164f1-d`(B1)、`proj-1a288619dd5-e`(B2)、
   `proj-1a28861c3ea-f`(C)、`proj-1a28861e99f-10`(D1)、`proj-1a28861fd3f-11`(D2) → `SHELL_EXIT=0`，stdout 末两行 `ASSERTIONS all passed` / `EXIT 0`，
   `run16.out` 23 行（末行 `EXIT 0`）；mock 该跑 +13，`events.jsonl` 100 → 113 行（终值 A 48 / B 27 / J 5 / K 14 / N 10 / L 5 / M 4）。
+- **第 5 跑（加场景 E 后）**：场景 E = `in(input_text) → pool(bot_pool{A,B}) → judge(merge_judge{judgeBotId:"bot-does-not-exist"}) → out`，
+  `memberBotIds=[botA,botB]`（ghost 只出现在 `judgeBotId`，不在 `memberBotIds`、也不在任何已建 bot 列表里）；断言 `expE` = `status:"failed"` / `dispatches:4` / `events:13` /
+  `judge.state:"failed"` / `attempt:1` / `error` 含 `unknown judge bot bot-does-not-exist` / 无 `node.retrying` / `out.state:"skipped"` /
+  `eventTypes: node.failed, node.skipped, project.failed` / `artifactsHas: pool-bot-` / `artifactsNone: ^judge-, ^out-`（E 与 C 同形，只是错误文案不同）。
+  七场景一跑：`proj-1a28866fef5-12`(A)、`proj-1a288674ae8-13`(B1)、`proj-1a288678356-14`(B2)、`proj-1a28867a9af-15`(C)、
+  `proj-1a28867cf9a-16`(D1)、`proj-1a28867e31f-17`(D2)、`proj-1a28867f6dd-18`(E) → `SHELL_EXIT=0`、`ASSERTIONS all passed` / `EXIT 0`（`run16.out` 26 行）；
+  E 盘上 `runs.judge=["failed",1,"merge_judge judge: unknown judge bot bot-does-not-exist",null]`、`runs.out=["skipped",0,null,null]`、
+  events 13 行（`project.started` / in 2 / pool 6 / `node.dispatched` / `node.failed` / `node.skipped` / `project.failed`）、artifacts 仅 2 份 `pool-bot-*`；
+  mock 该跑 +15（A 48→53 / B 27→30 / J 5→6 / K 14→16 / L 5→6 / M 4→5 / N 10→12），`events.jsonl` 113 → 128 行。
 
 ### 未验证 / 已知缺口（真壳后）
 
@@ -1251,7 +1261,7 @@ C 的 `finally` 恢复后 `J.enabled === true`。任一项失败收集到 `failu
   删连线 :567 / 删节点 :872 与 :1363）。run14 的 dialog handler 只实测过 `prompt` 类型，遇到别的类型会按当前 `plan`
   自动接受（`alert`/`confirm` 没单独跑过）。
 - `merge_judge`：`judgeBotId` 正常路径在第四轮真壳跑通（`?tag=J` 回数字），异常分支在第八轮补上——不可解析（`1..=2` 越界/无数字文本，重试 1 次后 failed）、单候选越界（`1..=1` 收到 `2-<字母>`，重试后 failed）、单候选成功（`1-<字母>` → `choice:1`）、禁用评审（`is disabled`，config error 不重试、attempt 1）、11 候选（`2-<字母>` → `choice:2`、`11-<字母>` → `choice:11`）都在真壳走过；带期望断言的 `run16` 三跑（含一次断言失败 exit 1、一次 60s 终态 fatal，最后绿跑 exit 0）。
-  仍缺：unknown judge bot（`unknown judge bot <id>`）只有单测；评审回复里出现多个数字（如 `1 或 2` 取首个连续数字）真壳没实测（`p7_kinds` 只喂 `"2"` / `"选 1"` / `"都不错"`，真壳喂过 `2-<字母>` / `11-<字母>` / `1-<字母>`）；纯字符串候选（`transform` 产数组）进 `scores` 时 `botId` 为空串、prompt 里是 `[-]`，没有 UI 侧展示验证。
+  仍缺：评审回复里出现多个数字（如 `1 或 2` 取首个连续数字）真壳没实测（`p7_kinds` 只喂 `"2"` / `"选 1"` / `"都不错"`，真壳喂过 `2-<字母>` / `11-<字母>` / `1-<字母>`）；纯字符串候选（`transform` 产数组）进 `scores` 时 `botId` 为空串、prompt 里是 `[-]`，没有 UI 侧展示验证。unknown judge bot（`unknown judge bot <id>`）在断言化复跑第 5 跑补了场景 E：真壳 `failed` / attempt 1 / 无重试 / 无 `judge-*.md` / `out` skipped。
 - **webview baseline 只比文本不比气泡数**：`bot_cmds.rs::run_prompt_in_webview`（:314 / :325）把「发送前最后一个助手气泡的文本」当 baseline，
   `current == baseline` 即视为没回复。第八轮首跑证实：评审重试拿到与上次逐字相同的回复（`?reply=not-a-number` 固定文本）时，
   attempt 2 一直判「还没回」→ `REPLY_TIMEOUT_MS` 240s 后 `node.failed 等待「mock-K」回复超时（240s）`；断言化复跑又撞了一次（L 固定回复 `1`，`proj-1a28852e3e6-18`）。测试侧靠 mock 的 `{seq}` 占位绕开，

@@ -596,9 +596,10 @@ third account `mock-J` / bot `mock-bot-J` (role `judge`) runs it in the shell:
 `in → pool{A,B} → merge_judge{judgeBotId:J, criteria:""} → out` → `completed`, 5 dispatches
 (in + 2 pool + judge + out), 3 serial mock sends A → B → J, the judge prompt carries the numbered
 candidates, `judge-1.md` = `2`, `runs.judge.output` = `{choice:2, judge:<botJ>, score:0, scores:[…]}`,
-`out-1.md` = B's reply (candidate 2). Still unit-only (p7_kinds `judge_bot_picks_a_candidate_by_number`):
-reply `"2"` / `"选 1"` / unknown judge bot / unparseable reply (retryable). Not covered anywhere: a
-disabled judge bot, a single candidate, more than nine candidates.
+`out-1.md` = B's reply (candidate 2). As of P8.4 (fourth pass) these were unit-only (p7_kinds
+`judge_bot_picks_a_candidate_by_number`): reply `"2"` / `"选 1"` / unknown judge bot / unparseable
+reply (retryable); a disabled judge bot, a single candidate and more than nine candidates were not
+covered anywhere. All of those edges were later run in the real shell in the eighth pass (P8.8).
 
 Fifth pass (P8.5 — concurrency stress + per-account turn lock; `cargo test -p musedesk-desktop`
 2 passed, `ui_smoke` 135). Two projects started in the same JS tick: with **different** accounts
@@ -678,7 +679,12 @@ docs; (3) the third run (`proj-1a28856385d-6` … `proj-1a288571f35-b`) was gree
 scenarios, `EXIT=0`, `ASSERTIONS all passed`; mock `events.jsonl` 65 → 100 (9 + 13 + 13). After
 adding `re: "^2-[a-z]$"` to D1's `judge-1.md` expectation and an `EXIT <0|1>` trailer line, a
 fourth run (`proj-1a2886119bb-c` … `proj-1a28861fd3f-11`) was green again (`SHELL_EXIT=0`,
-`run16.out` 23 lines ending `EXIT 0`); mock 100 → 113.
+`run16.out` 23 lines ending `EXIT 0`); mock 100 → 113. A seventh scenario **E** was then added
+(`in → pool{A,B} → judge{judgeBotId:"bot-does-not-exist"} → out`, ghost not in `memberBotIds`):
+config error on **attempt 1**, no `node.retrying`, `node.failed … unknown judge bot
+bot-does-not-exist`, 4 dispatches, 13 events, `out` skipped, only the two `pool-bot-*` artifacts
+(no `judge-*.md` / `out-*.md`). The seven-scenario run (`proj-1a28866fef5-12` … `proj-1a28867f6dd-18`)
+was green: `ASSERTIONS all passed` / `EXIT 0` (`run16.out` 26 lines); mock 113 → 128 (+15).
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
@@ -710,9 +716,10 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
   Still not run in a real shell window: a multi-sink `subgraph` child where one sink is a `Skipped`
   branch (the aggregate map would carry `null`); a two-level nesting (parent → child → grandchild);
-  an unknown `judgeBotId` (unit-only); three accounts at once; the focus switch on
-  the real site. `merge_judge` edges (unparseable / single candidate / disabled judge / 11
-  candidates) were run in the eighth pass, the multi-sink `subgraph` in the seventh, the 驳回 button in
+  three accounts at once; the focus switch on
+  the real site. `merge_judge` edges (unparseable / single candidate / disabled judge / unknown
+  `judgeBotId` / 11 candidates, scenario E included) were run in the eighth pass, the multi-sink
+  `subgraph` in the seventh, the 驳回 button in
   the sixth (CDP Page domain, `window.prompt` filled and dismissed); the other JS dialogs in `app.js`
   (5 `alert(`, 5 `window.confirm(`) were not driven in the shell — the CDP dialog handler would
   auto-accept them.
