@@ -1087,6 +1087,39 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 
 （`criteria:""` → `keywords:[]`、`score:0`；`scores` 仍列两项，`choice` 是评审选的编号。不走 `judgeBotId` 的关键词路径是 `run_pure`，输出里没有 `choice` / `judge` 字段。18.18s 取自 `run12_judge_bot.mjs` 的 `Date.now()` 差：盘上时间戳冻结在步开始时刻，见下。）
 
+### 第五轮（P8.5）：两账号并发压测 + 同账号并发串行化（`account_turn_lock`）
+
+脚本 `verify-shell/run13_concurrency.mjs`：每个项目 `in → bot(bot_chat) → out`，两个项目在同一 JS tick 里
+`invoke("project_start")`（都 `delay=3000`）。三个阶段：①异号（P1=bot A，P2=bot B）；②同号（P3、P4 都是 bot A）；
+③同号之后单跑回归（A 项目 + B 项目）。
+
+**修复前（壳 PID 464 / CDP 54049，未改源码）**
+
+| 阶段 | 项目 | 结果 |
+|---|---|---|
+| ① 异号并行 | `proj-1a288131155-10`(A) / `proj-1a288131165-11`(B) | 6.52s 双双 `completed`（3 dispatches）；mock `A ts=1797579280813` / `B ts=1797579280818`（**5ms 内同时发出**）；P1 out = `[A] echo:… #9`，P2 out = `[B] echo:… #5` —— 两套 webview 互不串 |
+| ② 同号并行 | `proj-1a288132b1b-12`(P3) / `proj-1a288132b26-13`(P4) | 6.51s 双双 `completed`，但 mock 只收到 **1 次**发送（`A ts=1797579287379`，prompt 是 `同号P3 樱桃派`；P4 的 `同号P4 柠檬派` **从未发出**）；两个项目的 `out-1.md` 都是同一条回复 `[A] echo:… #11` —— 丢 prompt + 两个项目共用一条回复，静默出错 |
+| ③ 回归 | `proj-1a2881344c4-14`(A) / `proj-1a2881344d2-15`(B) | 5.00s 双双 `completed`，A `#13` / B `#7`，账号没被弄坏 |
+
+**修复（`rust/apps/desktop/src/bot_cmds.rs`）**
+
+- `account_turn_lock(account_id) -> Arc<Mutex<()>>`：`OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>>`，每个账号一把锁。
+- `WebviewRunner::run`：在 `block_on(run_prompt_in_webview(…))` 外持有该账号的锁（整个 webview turn，阻塞线程上无
+  `.await`，std `Mutex` 即可）—— 同账号的第二个派发在此等待，不再把第一条 prompt 覆盖掉；不同账号互不阻塞。
+- 新单测 `bot_cmds::tests::account_turn_lock_serialises_one_account_and_keeps_others_parallel`：同账号第二把锁在
+  150ms 内拿不到、释放后拿到；另一账号的锁不受影响。`cargo test -p musedesk-desktop` **2 passed**，`ui_smoke` 135。
+
+**修复后（重编 15:36，壳 PID 27904 / CDP 64598）**
+
+| 阶段 | 项目 | 结果 |
+|---|---|---|
+| ① 异号并行 | `proj-1a288155066-0`(A) / `proj-1a288155076-1`(B) | 8.10s（含冷启动建两个账号窗口）双双 `completed`；mock `B ts=1797579429357` / `A ts=1797579429691`（334ms 内，并行）；out 各自 `#1`；prompt 归属正确（A=苹果派，B=香蕉派） |
+| ② 同号并行 | `proj-1a28815704a-2`(P3) / `proj-1a288157059-3`(P4) | 12.76s 双双 `completed`；mock **2 次**发送：`A …436150` = `同号P4 柠檬派` → `A …442367` = `同号P3 樱桃派`（**6.2s 间隔，串行**）；P4 out `#3`（第一轮回复）、P3 out `#5`（第二轮回复）—— 各自拿到自己 prompt 的回复 |
+| ③ 回归 | `proj-1a28815a262-4`(A) / `proj-1a28815a26f-5`(B) | 4.99s 双双 `completed`；mock `A …448985` / `B …448994`（9ms）；A `#7` / B `#3` |
+
+范围说明：这把锁只盖住 `WebviewRunner` 的项目派发；`theater_inject_message` / `theater_extract_reply` 等 `theater_*`
+原语与 `broadcast_prompt` / `handoff_conversation`（`theater_cmds.rs`）直接驱动同一个账号窗口，**不拿这把锁**。
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
@@ -1106,7 +1139,9 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
   `self.now`，所以同一步里 `events.ts` / `startedAt` / `finishedAt` / `completedAt` 都等于步开始时刻
   （实测：gate 项目 `completedAt=1797576216405`，而 mock 收到 A 的请求在 `…216464`；`merge_judge` 项目
   `completedAt=…238549` 而 B 的请求在 `…243308`）。事件日志不能用来算节点耗时；`trigger_schedule` 的 `now` 也是步开始时刻。
-- 多账号仍是逐 worker 串行（先 A 后 B），没有同时驱动两个账号窗口的并发压测（焦点 / 回复 DOM 争用）。
+- 并发压测做了两个账号（第五轮）：异号真的并行（5–334ms 内同时发送、各自回声不串），同号并发由
+  `account_turn_lock` 串行化（修前会丢 prompt + 两项目共用一条回复）。仍缺：三账号同时跑；`broadcast_prompt` /
+  `handoff_conversation` 不拿这把锁；窗口焦点切换在真实站点下的影响只对 mock 页看过。
 - 取消仍只在检查点生效（节点内无检查点）：真壳里 worker A 的 6s 回复等完才在 worker B 之前停下，符合设计。
 - 壳的启动环境要求（Bash 后台 + `--no-sandbox`）只在当前沙箱工具环境下验证过；`verify-shell/` 脚本在仓外，未入库。
 - 双击「取消」会并发发两次 `project_cancel`；同一进程同 pid 并发写 `state.json / project.json / cache.json / cancel.flag`

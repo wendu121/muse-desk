@@ -531,7 +531,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
-### P8.1 / P8.2 / P8.3 / P8.4 — real-shell end-to-end (Tauri 2 window + WebView2)
+### P8.1 / P8.2 / P8.3 / P8.4 / P8.5 — real-shell end-to-end (Tauri 2 window + WebView2)
 
 Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
 mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
@@ -599,6 +599,18 @@ candidates, `judge-1.md` = `2`, `runs.judge.output` = `{choice:2, judge:<botJ>, 
 reply `"2"` / `"选 1"` / unknown judge bot / unparseable reply (retryable). Not covered anywhere: a
 disabled judge bot, a single candidate, more than nine candidates.
 
+Fifth pass (P8.5 — concurrency stress + per-account turn lock; `cargo test -p musedesk-desktop`
+2 passed, `ui_smoke` 135). Two projects started in the same JS tick: with **different** accounts
+(bot A / bot B) both complete in parallel (mock sends 5–334 ms apart, each project gets its own
+echo — the two webviews are independent); with the **same** account (both bot A) the pre-fix
+build lost one prompt entirely (mock saw only `同号P3 樱桃派`, never `同号P4 柠檬派`) and both
+projects finished with the *same* reply bubble (`#11`) in 6.5 s. Fix: `account_turn_lock(account_id)`
+(`Arc<Mutex<()>>` per account) held in `WebviewRunner::run` around the whole webview turn — the
+second dispatch on the same account waits instead of typing over the first prompt (12.76 s, two
+sends 6.2 s apart, `#3` / `#5`), other accounts are unaffected. Not covered by that lock:
+`broadcast_prompt` / `handoff_conversation` and the raw `theater_*` commands drive the same
+account window directly.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -607,7 +619,9 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
 ### Next (P7+)
 
 - `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
-  a real parallel mode needs per-account headless webviews or a worker pool.
+  a real parallel mode needs per-account headless webviews (or a worker pool) — and note the shell
+  now serialises webview turns **per account** (`account_turn_lock`, P8.5), so parallel workers
+  would have to sit on distinct accounts.
 - `subgraph` port passthrough (`in` of the parent node → child input node) and shared budget;
   `loop_map` iteration over a sub-graph per item; a real cron scheduler for `trigger_schedule`.
 - `merge_vote` groups by normalised text only (case / width / whitespace / punctuation); no
@@ -627,7 +641,9 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
   The 驳回 button and a multi-sink `subgraph` child were not run in a real shell window
   (`merge_judge.judgeBotId` was, fourth pass — the unparseable-judge-reply error path is still
-  unit-only); concurrent two-account stress is not covered either (the pool is still sequential).
+  unit-only). Two-account concurrency was measured in the fifth pass (different accounts run in
+  parallel; same-account turns serialise). Still unmeasured: three accounts at once, and the
+  focus switch on the real site.
   One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
   `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
   measure per-node wall time.

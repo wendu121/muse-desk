@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev15: p8.4-judge-bot) -->
+<!-- reviewed-by: independent-subagent (rev16: p8.5-account-turn-lock) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -914,3 +914,48 @@ cargo check --locked --offline -p musedesk-desktop                 → EXIT=0  F
 3. **`VERIFICATION.md:1082` 的 `judge-1.md`（内容 `"2"`）**：文件实际是裸 `2`（1 字节、无引号无换行）；用 `"2"` 表示字符串可接受，怕误读可写「内容为文本 `2`」。
 
 无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md`；`git status --short` 除新增的 `M REVIEW.md` 外与复审开始时一致（`M VERIFICATION.md`、`M rust/README.md`）。
+
+## § rev16 — P8.5（同账号 webview turn 串行化 `account_turn_lock`）复审
+
+**结论：PASS**（无阻断问题；5 条非阻断 nit：锁外路径文档/注释精度、单测健壮性、文档时间线与遗留调试项目、Rust 测试总数、锁表只增不删）
+
+### 范围
+
+HEAD 仍 `37a5584`（P8.4），工作树 `M VERIFICATION.md`、`M rust/README.md`、`M rust/apps/desktop/src/bot_cmds.rs`（`git diff --stat`：+108/-6）；无 runtime / core / 其他源码改动。本轮只读代码与盘面，只改 `REVIEW.md`。
+
+独立复跑：
+- `cargo test -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → `running 2 tests`（`running_guard_refuses_a_second_step_for_the_same_project`、`account_turn_lock_serialises_one_account_and_keeps_others_parallel`）`ok`，**`2 passed; 0 failed`**（0.17s，EXIT=0），与文档一致。
+- `node rust/scripts/ui_smoke.mjs` → **`135 passed, 0 failed, 135 total`**（EXIT=0），与文档一致。
+
+### 逐项核对
+
+**1. 锁实现与作用域（PASS）** — `account_turn_lock`（bot_cmds.rs:364-371）：`OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>>`；map 锁只在 `entry(...).or_insert_with(...).clone()` 期间持有（:367-370）就释放，等待 turn 锁时不占 map 锁。`WebviewRunner::run`（:388-392）：`let turn = account_turn_lock(&account_id);` 在前、`let _turn = turn.lock()…` 在后，`_turn` 借用 `turn` 且先于 `turn` drop，生命周期/借用合法（编译通过）；`_turn` 是具名绑定而非 `_`，仍持有到函数末尾。锁覆盖**整个 webview turn**：`block_on(run_prompt_in_webview(…))` 全程（`activate_window` + `wait_for_composer` + `inject_message` + 轮询到回复/超时）都在 guard 作用域内，期间阻塞线程上无 `.await`（`block_on` 自己驱动 future），用 std `Mutex` 恰当。`run_prompt_in_webview` 返回 `Err`/提前返回或 panic 展开，guard 随作用域 drop 释放；panic 导致的 poison 由 `unwrap_or_else(|poisoned| poisoned.into_inner())` 恢复（:367、:390），不会把该账号永久锁死（map 锁同理）。
+
+**2. 死锁 / 重入检查（PASS）** — `WebviewRunner` 只在 `run_project_step` 的 `spawn_blocking` 闭包内构造一次（bot_cmds.rs:462）；`NodeRunner::run` 的三个调用点（executor.rs:438 单节点、:946 `run_judge`、:1203 `run_pool` 循环）都在同一阻塞线程上同步调用，**一次 `run` 返回后才会进下一次**（`bot_pool` 逐 worker 顺序、`merge_judge` 在候选完成后才调 `run_judge`）。`run_subgraph`（executor.rs:981-1019）在同一线程同步跑 child `Executor`，不产生「持 turn 锁时重入同账号 `run`」。多个 `project_start` 各自在独立 `spawn_blocking` 线程：同账号在 `turn.lock()` 上排队（阻塞的是 blocking-pool 线程，不占 async worker），异号各拿各的锁并行。锁序无环：`RunningGuard`（`running_projects` 的锁）在 `step` 之前获取、之后不再碰；turn 锁内只走 webview 与 `state.inner`，不获取 `running_projects`；`project_cancel` 不拿 turn 锁。
+
+**3. 未拿锁的路径（PASS，1 条 nit）** — `broadcast_prompt`（theater_cmds.rs:238-292）、`handoff_conversation`（theater_cmds.rs:299+）以及原始 `theater_*` 命令（`theater_extract_reply` / `theater_wait_composer` / `theater_inject_message` / `theater_new_side_chat` / `theater_extract_conversation`，theater_cmds.rs:165-235）都不拿这把锁；VERIFICATION.md:1120-1121 与 rust/README.md:610-611 如实写了 `broadcast_prompt` / `handoff_conversation` 不拿锁，但未提 `theater_*` 原始命令，且 doc comment（bot_cmds.rs:359-360）的「a project plus a manual broadcast」例子读起来像锁已覆盖 broadcast 一侧。见 nit 1。
+
+**4. 单测有效性（PASS，2 条 nit）** — id 用 `acct-turn-lock-a/b`，与既有 `proj-guard-test-a/b` 不冲突，本 crate 只有这两个 `#[test]`，无全局 static 互污。流程：主线程拿住 `first` 的 guard → 子线程拿同账号 `same` 锁并 `send` → 主线程断言 `recv_timeout(150ms)` 超时（证明同号排队）→ drop guard → 断言 2s 内收到（证明释放后可继续）→ join。主路径无假阳性（若锁退化为不互斥，子线程快速 send，`is_err` 断言会失败）；但 150ms 负断言没有同步屏障，线程启动慢时可能掩盖退化；最后一段异号断言见 nit 2。
+
+**5. 盘面数据逐值核对（PASS）** — 12 个项目 `project.json` 全部 `status=completed / dispatches=3`，`state.json` 的 `runs={in,bot,out}` 全 `done(attempt=1)`；`project.json` 的 `graph` 经 `bots.json`（`bot-1a287a847d3-0`=mock-bot-A、`bot-1a287a8483a-1`=mock-bot-B）核对，P1/P3/P4/P5 绑 A，P2/P6 绑 B，`input_text` 文案与表一致：
+
+| 阶段 | 项目 | 盘上事实 | 与文档 |
+|---|---|---|---|
+| 修复前 ① | `proj-1a288131155-10`(A) / `…1165-11`(B) | out-1.md `#9` / `#5`；mock `A ts=1797579280813` / `B ts=1797579280818`（Δ5ms） | 一致 |
+| 修复前 ② | `proj-1a288132b1b-12`(P3) / `…32b26-13`(P4) | 两份 out-1.md **都是** `[A] echo:… #11`；该阶段窗口 mock 仅 1 行 `A ts=1797579287379`（`同号P3 樱桃派`），全日志 `同号P4` 只出现在 `ts=1797579436150`（15:37 修复后） | 一致（「丢 prompt + 共用回复」成立） |
+| 修复前 ③ | `proj-1a2881344c4-14`(A) / `…44d2-15`(B) | out `#13` / `#7`；mock `ts=1797579293948` / `…293949`（Δ1ms） | 一致 |
+| 修复后 ① | `proj-1a288155066-0`(A) / `…55076-1`(B) | out 各自 `#1`；mock `B ts=1797579429357`（`异号P2 香蕉派`）/ `A ts=1797579429691`（`异号P1 苹果派`），Δ334ms | 一致 |
+| 修复后 ② | `proj-1a28815704a-2`(P3) / `…57059-3`(P4) | P3 out `#5`、P4 out `#3`；mock `A ts=1797579436150`（`同号P4 柠檬派`）→ `A ts=1797579442367`（`同号P3 樱桃派`），**Δ6217ms ≈ 6.2s**，两行都是 A；与 mock 页 `seq` 语义（P4 第一轮回 `#3`、P3 第二轮回 `#5`）自洽 | 一致 |
+| 修复后 ③ | `proj-1a28815a262-4`(A) / `…5a26f-5`(B) | out `#7` / `#3`；mock `A ts=1797579448985` / `B ts=1797579448994`（Δ9ms） | 一致 |
+
+耗时（6.52s / 8.10s / 12.76s / 4.99s / 6.51s / 5.00s）不落盘（`events.jsonl` 的 ts 冻结在步开始时刻，前几轮已注明），但与 mock ts 跨度自洽：每 turn ≈ delay 3s + 1.5s×2 稳定轮询 ≈ 6.1s，串行两 turn ≈ 12.4s；修复后 ① 的 8.10s 与冷启建窗一致（`…55066-0` createdAt 1797579427942 → 首次发送 1797579429357，约 1.4s 启动开销）。真壳环境：`musedesk-desktop.exe` mtime **15:36:43**、`DevToolsActivePort`=**64598**（mtime 15:36:58）、进程 `musedesk-desktop.exe` PID **27904** 在跑，与「壳 PID 27904 / CDP 64598」一致。文档没把没测的说成测过：三账号、真实站点焦点、`broadcast_prompt`/`handoff_conversation` 仍列在缺口（VERIFICATION.md:1142-1145、README.md:642-646）。
+
+### 非阻断发现
+
+1. **（低，文档/注释精度）锁外路径漏列 `theater_*` 原始命令，且 doc comment 例子有歧义** — `bot_cmds.rs:359-360` 写「two projects that share a bot, or a project plus a manual broadcast」；`VERIFICATION.md:1120-1121` / `rust/README.md:610-611` 只列了 `broadcast_prompt` / `handoff_conversation`。实际上 `theater_inject_message` / `theater_new_side_chat` / `theater_wait_composer` / `theater_extract_reply` / `theater_extract_conversation`（theater_cmds.rs:165-235）也不拿锁、直接读写同一账号窗口，手动广播与在途项目的冲突也不被这把锁阻止（只保证项目派发之间互斥）。修法：doc comment 改成「the lock serialises project dispatches (`WebviewRunner::run`) only; `broadcast_prompt` / `handoff_conversation` / raw `theater_*` commands still drive the same window without it」，两处文档的范围说明同步补上 `theater_*`。
+2. **（低，测试健壮性）异号断言会挂起、150ms 负断言可被线程启动延迟掩盖** — `bot_cmds.rs:604-606`：`let _held = first.lock(); let _other = other.lock();` 若回归把 `account_turn_lock` 变成一把全局锁（或同一 `Arc`），同线程二次加同一 std `Mutex` 会**死锁挂起**而不是 clean fail；:593 的 `recv_timeout(150ms).is_err()` 无屏障，spawn 慢时会连退化实现也通过；:599 的 2s 正等待在重载机上有理论 flake 风险。修法：异号断言改为 `assert!(!Arc::ptr_eq(&first, &other));` 后再各拿一次；可选用 `std::sync::Barrier` 让子线程进入 `lock()` 后再开始 150ms 计时；正等待可放到 5s。
+3. **（低，文档时间线与遗留调试态）** — `VERIFICATION.md:1112` 的「重编 15:35」与盘上 `musedesk-desktop.exe` mtime **15:36:43**（`DevToolsActivePort` 15:36:58）差约 1.5 分钟，建议写「15:35 开始构建，15:36:43 完成」或直接 15:36。另 `verify-shell/events.jsonl` 在修复前 ① 之前还有 3 条诊断发送（`诊断 单发` ts=1797579254221、`诊断 双发A/B` ts=1797579259000/…59009）和 15:33:49 的 `异号P1 苹果派`（`proj-1a288120523-1`，盘上 completed / 3 dispatches，15:34:19 完成），workspace 里也留有 8 个 `idle / dispatches=0` 的脚本调试项目（`proj-1a28812ebf9-a` … `-f`，对应「botId 当 projectId → os error 3」那次）。这些不影响表内任何结论，但建议第五轮节末加一句「另有脚本调试/探针项目与 3 条诊断发送未计入上表」，便于复现者对行号；表里「mock 只收到 1 次发送」宜写明「该阶段窗口内」（events.jsonl 全文不止 1 行）。
+4. **（低，文档计数）** — `rust/README.md:532` 的 `Total Rust tests: 117` 是 P8.4 末的计数；P8.5 新增 1 个单测后 workspace 合计 118，而 Fifth pass 段（README.md:602-611）只写了 `cargo test -p musedesk-desktop` 2 passed。建议在 Fifth pass 段补「Total Rust tests: 118（+1）」。
+5. **（极低，实现细节）** — `account_turn_lock` 的 `HashMap` 条目按 `account_id` 只增不删（删账号/删 bot 后残留一个空 `Arc<Mutex<()>>`，量级与账号数相同，无实际影响）；如在意可在删账号路径 `remove`，否则保持现状即可。另 `WebviewRunner::run` 目前只在 `spawn_blocking` 线程上被调用（bot_cmds.rs:451-462），这是「std `Mutex` 阻塞等待不会卡 async worker」的前提，建议在 `WebviewRunner` 注释里写死这条约束，避免日后把 `Executor` 直接搬到 async worker 上时踩坑。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md`；`git status --short` 与复审开始时一致（除 `REVIEW.md` 外仍是 `VERIFICATION.md`、`rust/README.md`、`rust/apps/desktop/src/bot_cmds.rs` 三个未提交文件）。

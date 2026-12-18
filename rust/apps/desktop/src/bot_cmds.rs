@@ -30,8 +30,8 @@ use musedesk_runtime::site::is_muse_host;
 use musedesk_runtime::theater::extract_last_reply_script;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -353,6 +353,24 @@ pub struct WebviewRunner {
     pub app: AppHandle,
 }
 
+/// One webview turn at a time per account.
+///
+/// An account has exactly one webview window with one composer and one reply DOM. Two
+/// dispatches on the same account at the same time (two projects that share a bot, or a project
+/// plus a manual broadcast) overwrite each other's prompt and both settle on the same reply
+/// bubble: the real shell run showed only one of the two prompts ever being sent, and both
+/// projects finishing with the identical reply. Different accounts keep running in parallel —
+/// each has its own webview (verified: bot A and bot B started 5 ms apart, both completed).
+fn account_turn_lock(account_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // entries are never removed: one `Arc` per account id, bounded by the account book's size
+    map.entry(account_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 impl NodeRunner for WebviewRunner {
     fn run(&self, req: &NodeRequest) -> Result<NodeOutput, String> {
         let prompt = req.prompt.clone().ok_or_else(|| {
@@ -365,6 +383,13 @@ impl NodeRunner for WebviewRunner {
             format!("node {}: BotChat node is not bound to an account", req.node_id)
         })?;
         let app = self.app.clone();
+        // held on the blocking thread for the whole turn: no await in between, so a plain
+        // std Mutex is enough. A second dispatch on the same account waits here instead of
+        // typing over the first prompt.
+        let turn = account_turn_lock(&account_id);
+        let _turn = turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         tauri::async_runtime::block_on(run_prompt_in_webview(app, account_id, prompt))
     }
 }
@@ -551,6 +576,37 @@ mod tests {
         assert!(
             RunningGuard::try_enter(id).is_some(),
             "the guard must be released on drop"
+        );
+    }
+
+    #[test]
+    fn account_turn_lock_serialises_one_account_and_keeps_others_parallel() {
+        use std::sync::mpsc;
+        let first = account_turn_lock("acct-turn-lock-a");
+        let held = first.lock().unwrap_or_else(|p| p.into_inner());
+        // the same account must wait for the held turn
+        let same = account_turn_lock("acct-turn-lock-a");
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _g = same.lock().unwrap_or_else(|p| p.into_inner());
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "a second turn on the same account must block while the first is held"
+        );
+        drop(held);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the waiting turn must proceed once the first releases"
+        );
+        t.join().unwrap();
+        // a different account is a different lock (ptr_eq: taking the other lock on this thread
+        // would just deadlock if it were the same mutex)
+        let other = account_turn_lock("acct-turn-lock-b");
+        assert!(
+            !Arc::ptr_eq(&first, &other),
+            "different accounts must not share the turn lock"
         );
     }
 }
