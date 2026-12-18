@@ -271,10 +271,73 @@ const REPLY_TIMEOUT_MS: u64 = 240_000;
 /// The DOM extractor clips the reply at this many chars before it reaches the contract parser.
 const REPLY_MAX_CHARS: usize = 32_000;
 
+/// Every assistant-bubble text currently in the page (visible or not), as whitespace-free keys
+/// of both `innerText` and `textContent`.
+///
+/// A reply candidate that matches one of these was already on the page *before* the prompt was
+/// injected. On the live muse.ai site `open_new_side_chat` toggles the chat-switcher panel, which
+/// can make the extractor read an empty baseline; when the panel closes the old bubble would then
+/// count as a fresh reply while the real answer is still streaming (seen twice on muse-A:
+/// `proj-1a2894b9521-0`, `proj-1a2895336c2-0`).
+///
+/// Each bubble text is trimmed and clipped exactly like `extract_last_reply_script` does
+/// (`slice(0, MAX_LEN) + '…'`), so an over-long old bubble still yields the same key as the
+/// clipped reply the extractor would return. The whitespace class is Unicode `White_Space`,
+/// matching Rust's `char::is_whitespace` in `reply_key` (JS `\s` differs on U+0085 / U+FEFF).
+const ASSISTANT_BUBBLES_TEMPLATE: &str = r##"(() => {
+  const MAX_LEN = __MAX_LEN__;
+  const WS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/g;
+  const key = (s) => {
+    const t = (s || '').trim();
+    const clipped = t.length > MAX_LEN ? t.slice(0, MAX_LEN) + '…' : t;
+    return clipped.replace(WS, '');
+  };
+  const out = [];
+  for (const el of document.querySelectorAll('[class*="hatch-agent-bubble-bg"]')) {
+    if (!el || el.tagName === 'BUTTON') continue;
+    if (el.querySelector('textarea, input')) continue;
+    const a = key(el.innerText);
+    const b = key(el.textContent);
+    if (a) out.push(a);
+    if (b && b !== a) out.push(b);
+  }
+  return out;
+})()"##;
+
+fn assistant_bubbles_script(max_chars: usize) -> String {
+    ASSISTANT_BUBBLES_TEMPLATE.replace("__MAX_LEN__", &max_chars.to_string())
+}
+
+fn reply_key(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// True when `current` cannot be this turn's answer yet: nothing there, unchanged from the
+/// pre-send baseline, or the text of a bubble that already existed before the prompt was
+/// injected (matched whitespace-free, because the extractor's `innerText` and the bubble keys
+/// differ in line breaks).
+fn reply_is_stale(current: &str, baseline: &str, before_bubbles: &[String]) -> bool {
+    if current.is_empty() || current == baseline {
+        return true;
+    }
+    let key = reply_key(current);
+    !key.is_empty() && before_bubbles.iter().any(|b| *b == key)
+}
+
 async fn last_reply(win: &tauri::WebviewWindow) -> Option<String> {
     match eval_value(win, &extract_last_reply_script(REPLY_MAX_CHARS), 4_000).await {
         Ok(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         _ => None,
+    }
+}
+
+async fn assistant_bubble_keys(win: &tauri::WebviewWindow) -> Vec<String> {
+    match eval_value(win, &assistant_bubbles_script(REPLY_MAX_CHARS), 4_000).await {
+        Ok(Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -310,8 +373,11 @@ async fn run_prompt_in_webview(
     }
 
     // Baseline = whatever the last assistant bubble says before we send; a reply that never
-    // changes from it is treated as "no answer yet".
+    // changes from it is treated as "no answer yet". `before_bubbles` additionally pins every
+    // bubble that already existed (even ones the extractor cannot see right now), so an old
+    // bubble that becomes visible again can never be accepted as the answer.
     let baseline = last_reply(&win).await.unwrap_or_default();
+    let before_bubbles = assistant_bubble_keys(&win).await;
     if !inject_message(&win, &prompt, true).await {
         return Err(format!("「{}」写入输入框失败", account.name));
     }
@@ -322,7 +388,7 @@ async fn run_prompt_in_webview(
     loop {
         tokio::time::sleep(Duration::from_millis(REPLY_POLL_MS)).await;
         let current = last_reply(&win).await.unwrap_or_default();
-        if current.is_empty() || current == baseline {
+        if reply_is_stale(&current, &baseline, &before_bubbles) {
             stable = 0;
         } else if current == candidate {
             stable += 1;
@@ -608,5 +674,47 @@ mod tests {
             !Arc::ptr_eq(&first, &other),
             "different accounts must not share the turn lock"
         );
+    }
+
+    #[test]
+    fn stale_reply_guard_rejects_an_old_bubble_when_the_baseline_was_blinded() {
+        // live muse.ai: the side-chat panel toggled by `open_new_side_chat` hides the bubbles
+        // while the baseline is read, so baseline == "" and the old bubble is all the extractor
+        // sees once the panel closes (proj-1a2894b9521-0, proj-1a2895336c2-0)
+        let old = "好，记下了：zmin20133";
+        let before = vec![reply_key(old)];
+        assert!(reply_is_stale(old, "", &before));
+        assert!(reply_is_stale("", "", &before));
+        assert!(!reply_is_stale("PONG-P89", "", &before));
+    }
+
+    #[test]
+    fn stale_reply_guard_matches_bubbles_ignoring_whitespace_and_keeps_the_baseline_check() {
+        let before = vec![reply_key("ARTIFACT\nstatus: DONE\nfiles: -")];
+        // innerText / textContent line breaks differ from the bubble key
+        assert!(reply_is_stale("ARTIFACT  status: DONE files:-", "", &before));
+        // a render that is still the baseline can never be a fresh answer
+        assert!(reply_is_stale("same", "same", &[]));
+        // a genuinely new bubble not in before_bubbles is accepted
+        assert!(!reply_is_stale(
+            "PONG-B89\n\nARTIFACT\nstatus: DONE\nfiles: -",
+            "",
+            &before
+        ));
+        assert!(!reply_is_stale("PONG-P89", "old baseline", &before));
+    }
+
+    #[test]
+    fn stale_reply_guard_mirrors_the_extractor_clip_and_whitespace_class() {
+        // an over-long old bubble is clipped like the extractor does, so the returned reply
+        // ("<first REPLY_MAX_CHARS chars>…") still matches its snapshot key
+        let clipped = format!("{}…", "A".repeat(REPLY_MAX_CHARS));
+        let before = vec![reply_key(&clipped)];
+        assert!(reply_is_stale(&clipped, "", &before));
+        let script = assistant_bubbles_script(REPLY_MAX_CHARS);
+        assert!(script.contains(&format!("const MAX_LEN = {REPLY_MAX_CHARS};")));
+        assert!(script.contains("t.slice(0, MAX_LEN) + '…'"));
+        // Unicode White_Space (U+0085 included) — same set as Rust's char::is_whitespace
+        assert!(script.contains("\\u0085"));
     }
 }

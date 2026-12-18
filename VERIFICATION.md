@@ -1333,7 +1333,7 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 
 ### 第十二轮（P8.10）：真实 muse.ai 站点的 `bot_chat` 冒烟（两个手登真号各一次）
 
-驱动 `verify-shell/run20_real_bot_chat.mjs <port> <prompt> <account>`（当时为真壳第 4 次构建、主窗 CDP 55555；注意现在的 `run20.*.out` 留档已被第十三轮复跑覆盖）：`activate_account(muse-X)` → `create_bot`（`real-bot-A` / `real-bot-B`，`accountId` 为对应真号）→ `create_project`（`input_text` → `bot_chat` → `output_file`，`maxDispatches: 12`）→ `project_start`（不 await，每 500ms 轮询 `window.__r20`，上限 560s > 2×`REPLY_TIMEOUT_MS`）→ 读 `get_project` / `project_graph_state` / `project_events` / `project_artifacts` / `project_artifact_text`。驱动断言：`completed` / `dispatches 3` / `events 10` / `in`·`bot`·`out` 三 run 均 `done` 且 `attempt 1` / artifacts 含 `bot-1.md` 与 `out-1.md` / 两份 `.md` trim 后非空；`elapsed`、回复文本与 `runs.*.output.status`（契约解析结果）只记录不断言。每跑写 `run20.<account>.out`（先清空，每行即时 append；第十二轮为 7 行，第十三轮驱动加 `contract:` 行后 8 行，当前留档是第十三轮复跑）。
+驱动 `verify-shell/run20_real_bot_chat.mjs <port> <prompt> <account>`（当时为真壳第 4 次构建、主窗 CDP 55555；`run20.*.out` 每次复跑覆盖，当前留档为第十四轮第 9 次构建的绿跑）：`activate_account(muse-X)` → `create_bot`（`real-bot-A` / `real-bot-B`，`accountId` 为对应真号）→ `create_project`（`input_text` → `bot_chat` → `output_file`，`maxDispatches: 12`）→ `project_start`（不 await，每 500ms 轮询 `window.__r20`，上限 560s > 2×`REPLY_TIMEOUT_MS`）→ 读 `get_project` / `project_graph_state` / `project_events` / `project_artifacts` / `project_artifact_text`。驱动断言：`completed` / `dispatches 3` / `events 10` / `in`·`bot`·`out` 三 run 均 `done` 且 `attempt 1` / artifacts 含 `bot-1.md` 与 `out-1.md` / 两份 `.md` trim 后非空；`elapsed`、回复文本与 `runs.*.output.status`（契约解析结果）只记录不断言。每跑写 `run20.<account>.out`（先清空，每行即时 append；第十二轮为 7 行，第十三轮驱动加 `contract:` 行后 8 行，当前留档是第十四轮第 9 次构建复跑）。
 
 | 跑 | 账号 | bot | 项目 | prompt | `project_start` 墙钟 | 结果 |
 |---|---|---|---|---|---|---|
@@ -1356,7 +1356,7 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 
 测试（`crates/musedesk-core/tests/graph_flow.rs`，+6）：`parses_rendered_contract_without_markdown_markers`、`bare_artifact_inside_a_sentence_is_not_a_marker`、`real_marker_wins_over_a_bare_artifact_line_in_the_body`、`bare_artifact_heading_without_contract_fields_is_not_a_marker`、`last_bare_artifact_with_fields_wins`、`crlf_rendered_contract_parses`。只有第一条在旧实现上会失败（回归）；后五条是边界/优先级守卫。`cargo test -p musedesk-core --offline` 35 passed（原 29 + 6）；`cargo test -p musedesk-runtime --offline` 89 passed。
 
-真壳复验（两次构建；`run20_real_bot_chat.mjs` 留档 `run20.muse-A.out` / `run20.muse-B.out`，各 8 行含 `contract:` 行，**现在留档的是第 6 次构建的绿跑**）：
+真壳复验（两次构建；`run20_real_bot_chat.mjs` 留档 `run20.muse-A.out` / `run20.muse-B.out`，各 8 行含 `contract:` 行，**留档随后被第十四轮复跑覆盖（当前为第 9 次构建）**）：
 
 | 构建 | 账号 | 项目 | elapsed | `contract:`（bot 第 4 项 = `output.status`） | 备注 |
 |---|---|---|---|---|---|
@@ -1369,9 +1369,37 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 
 **同轮两次 muse-A 假回复（未修）**：第 5 次构建 `proj-1a2894b9521-0`（7627 ms）、第 6 次构建 `proj-1a2895336c2-0`（8117 ms），两次都返回页面旧气泡「好，记下了：zmin20133 也是你的号，以后它的安全提醒我就不问了。」且 `contract` 的 status 是 `unknown`（旧气泡没有契约块）。第二次假回复后立刻探页（`verify-shell/probeA_after_flake.json`）：页面 5 个气泡，最后一个正是 `PONG-P89 ARTIFACT status: DONE files: -`（`hasPong:true`）——**prompt 确实发出并得到了回复**，但回复抽取在真回复到达前把旧气泡当成回复返回（两次 elapsed 約 8s 也说明 polling 约 3s 就「稳定」返回了）；第一次假回复后探页 `hasPong:false`（当时回复还没出现）。两次详情与来源（elapsed 来自驱动 stdout、hasPong/bcount 来自当时探页）存 `verify-shell/run20.muse-A.flake.json`。当前推断（未证实）：`open_new_side_chat` 连点 `hatch-chat-switcher-trigger` 最多 3 次，把聊天切换面板打开时气泡不可见 → `baseline = ""`；面板关闭后旧气泡重新可见（非空、与空 baseline 不同、连续两次稳定）→ 被 `run_prompt_in_webview` 当成新回复。下一步修法方向：baseline 非空 / 发后确认页面出现本次 prompt 或气泡数 +1 再接受回复。
 
+### 第十四轮（P8.12）：真站假回复守卫（发送前气泡快照 + 陈旧回复拒收）
+
+第十三轮同轮两次 muse-A 假回复（第 5 次构建 `proj-1a2894b9521-0` 7627 ms、第 6 次构建 `proj-1a2895336c2-0` 8117 ms）返回页面旧气泡「好，记下了：zmin20133…」，第二次之后立刻探页证实 prompt 已发出、真回复 `PONG-P89 …` 已在页面（`run20.muse-A.flake.json` / `probeA_after_flake.json`）。推断（未证实）：`open_new_side_chat` 连点 `hatch-chat-switcher-trigger`，面板打开时气泡不可见 → `baseline = ""`；面板关闭后旧气泡重新可见，与空 baseline 不同、连续两次稳定 → 被当新回复。
+
+修（`rust/apps/desktop/src/bot_cmds.rs`）：
+- `ASSISTANT_BUBBLES_TEMPLATE` + `assistant_bubbles_script(REPLY_MAX_CHARS)`：遍历页面全部 `[class*="hatch-agent-bubble-bg"]`（跳过 `BUTTON` 与含 `textarea/input` 的 composer 容器），对 `innerText` 与 `textContent` 各自 trim 后按 `REPLY_MAX_CHARS` 截断并补 `…`（与 `extract_last_reply_script` 的 `formatOut` 一致，超长旧气泡仍与 extractor 返回的截断文本同 key），再用 Unicode `White_Space` 字符类去空白收集——气泡当前是否可见都进快照；该字符类与 Rust `char::is_whitespace` 同集合（JS `\s` 在 U+0085 / U+FEFF 上不同，已避开）。
+- `assistant_bubble_keys(win)`：在 `inject_message` **之前**取一次快照 `before_bubbles`（4s 超时；失败退化为空表，不阻塞发送）。
+- `reply_key` / `reply_is_stale(current, baseline, before_bubbles)`：`current` 为空、等于 `baseline`、或去空白后命中 `before_bubbles` 任一条，都算「还没回」→ `stable = 0`（不再累计两次稳定）。
+- 判定抽成纯函数便于单测；轮询循环只是 `if reply_is_stale(&current, &baseline, &before_bubbles) { stable = 0 } else if current == candidate { ... }`。
+
+测试（`cargo test -p musedesk-desktop --offline`，5 passed = 2 旧 + 3 新）：`stale_reply_guard_rejects_an_old_bubble_when_the_baseline_was_blinded`（`baseline = ""` 时旧气泡被拒、`PONG-P89` 不被拒、空当前值算没回）、`stale_reply_guard_matches_bubbles_ignoring_whitespace_and_keeps_the_baseline_check`（换行/空格差异仍命中、等于 baseline 仍拒绝、以旧气泡为后半段的新回复不被误拒）、`stale_reply_guard_mirrors_the_extractor_clip_and_whitespace_class`（超长气泡截断后同 key、脚本含 `MAX_LEN = 32000` / `slice(0, MAX_LEN) + '…'` / `\u0085`）。
+
+真壳复验（第 9 次构建，主窗 CDP 62938；第 7/8 次构建各跑过一轮同样全绿，第 8 次后按 rev27 复审把裁剪/空白类对齐 extractor 重编为第 9 次）：
+- mock 回归 `node run21_mock_smoke.mjs 62938`（`verify-shell/run21_mock_smoke.mjs`：mock-A / mock-bot-A 单跑，断言 `completed` / `dispatches 3` / `events 10` / in·bot·out `done` attempt 1 / `bot-1.md`+`out-1.md` / out 含 `[A] echo:`）→ `proj-1a289f9cd75-0` 4976 ms，`ASSERTIONS all passed` / `EXIT 0`（`run21.out` 5 行）。
+- 真站 `node run20_real_bot_chat.mjs 62938 <prompt> <account>`：
+
+| 跑 | 账号 | 项目 | `project_start` 墙钟 | `contract:` | 回复 |
+|---|---|---|---|---|---|
+| A1 | muse-A | `proj-1a289fa3155-1` | 9107 ms | `["done",1,"","done"]` | `PONG-P89` |
+| A2 | muse-A | `proj-1a289fa5c35-2` | 7599 ms | `["done",1,"","done"]` | `PONG-P89` |
+| A3 | muse-A | `proj-1a289fa80be-3` | 7589 ms | `["done",1,"","done"]` | `PONG-P89` |
+| B1 | muse-B | `proj-1a289fabe4d-4` | 10695 ms | `["done",1,"","done"]` | `PONG-B89` |
+| B2 | muse-B | `proj-1a289faeef5-5` | 7607 ms | `["done",1,"","done"]` | `PONG-B89` |
+
+五跑均 `ASSERTIONS all passed` / `EXIT 0`，`bot-1.md` 是 `<PONG>\n\nARTIFACT\nstatus: DONE\nfiles: -`、`out-1.md` 只含 `<PONG>`；留档 `run20.muse-A.out`（A3）/ `run20.muse-B.out`（B2）各 8 行；A1/A2/B1 及第 7/8 次构建那轮只有当次 stdout（未留档），项目 id 与 elapsed 以盘面/当次输出为据。重启后首跑（A1）未再出现假回复；A1 之前只探过一次静止页（`verify-shell/probeB_preA1.json`：激活后 2.5s 是 `https://muse.ai/` 落地页、`bubbles:0`、`textareas:0`），发送前快照时刻的 DOM 未探针留档——因此不能断言「重启后仍带上一轮旧气泡」（静止探针相反），A1 在 9.1s 内拿到 `PONG-P89` 只说明其 `before_bubbles` 不含与本次回复同文本的条目（若含，按文本相等会被拒到 240s 超时）。构建：第 7 次 1m06s；第 8 次 `cargo build` 30.07s + `cargo test -p musedesk-desktop` 1m07s；第 9 次 `cargo test` 46.53s（5 passed）+ `cargo build` 25.31s。
+
+已知未修：①`parse_diff` 仍只认 ```diff 围栏，真站渲染丢围栏 → `output.diff` 真站为 `None`；②守卫按文本比：新回复若与**某个旧气泡**去空白后逐字相同，会被误判陈旧直到 `REPLY_TIMEOUT_MS`（240s）超时——真站未跑这种重复回复场景（mock 固定回复场景第八轮已暴露同类 baseline 文本比较问题，靠 `{seq}` 绕开）。
+
 ### 未验证 / 已知缺口（真壳后）
 
-- 真壳的产品流程（`bot_chat` / `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消）对本地 mock 页（`127.0.0.1:8765`）跑过全套；真实 muse.ai 站点在第十一轮用两个手登真号（`muse-A` wendy / `muse-B` haha）验证了舞台嵌入几何与登录态，第十二轮两个真号各跑了一次 `bot_chat` 冒烟，第十三轮修真站契约解析（渲染后裸 `ARTIFACT` 行）后在两个构建、两个号上得到 `output.status = done`、`out-1.md` 只含正文；**真站两处未修**：①假回复——`baseline` 为空时旧气泡在新回复到达前被当新回复（muse-A 两次：`proj-1a2894b9521-0`、`proj-1a2895336c2-0`；见第十三轮）；②`parse_diff` 认 ```diff 围栏但真站渲染丢围栏，`output.diff` 在真站会是 `None`；真实站上的 `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消仍未跑，`open_new_side_chat` 是否真开出新旁聊面板未断言；`open_new_side_chat` 对非 muse host 跳过，
+- 真壳的产品流程（`bot_chat` / `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消）对本地 mock 页（`127.0.0.1:8765`）跑过全套；真实 muse.ai 站点在第十一轮用两个手登真号（`muse-A` wendy / `muse-B` haha）验证了舞台嵌入几何与登录态，第十二轮两个真号各跑了一次 `bot_chat` 冒烟，第十三轮修真站契约解析（渲染后裸 `ARTIFACT` 行）后在两个构建、两个号上得到 `output.status = done`、`out-1.md` 只含正文；第十四轮加发送前气泡快照守卫（`before_bubbles` + `reply_is_stale`，裁剪与空白类对齐 extractor）后第 9 次构建在 muse-A 三跑、muse-B 两跑全绿、未再假回复（见第十四轮）；**真站仍有一处未修**：`parse_diff` 认 ```diff 围栏但真站渲染丢围栏，`output.diff` 在真站会是 `None`；且气泡守卫按文本比，新回复与旧气泡逐字相同会被判陈旧直到 240s 超时；真实站上的 `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消仍未跑，`open_new_side_chat` 是否真开出新旁聊面板未断言；`open_new_side_chat` 对非 muse host 跳过，
   真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测与第十二轮的 `bot_chat` 回复抽取层面验证过。
 - 除 `window.prompt`（「驳回」按钮，第六轮）外，`app.js` 里的 JS 对话框都没在真壳走过：5 处 `alert(`（`runStep` 等
   `catch` 里的 `alert(String(e))`，:155 / :203 / :1052 / :1073 / :1283）与 5 处 `window.confirm(`（删账号 :101 / 删 Bot :198 /

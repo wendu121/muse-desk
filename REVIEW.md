@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev26: p8.11-real-site-contract-parse) -->
+<!-- reviewed-by: independent-subagent (rev27: p8.12-real-site-stale-reply-guard) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1691,3 +1691,82 @@ HEAD `a51b927`（P8.10，rev25 之后已提交）。`git status --short`：` M R
 - **5（极低，第十二轮小节头仍写第 4 次构建 / 55555）— 已注**：第十二轮开头注明「当时为第 4 次构建、主窗 CDP 55555；现在 `run20.*.out` 留档已被第十三轮复跑覆盖」。
 
 **重跑时的新证据（已写入两文档）**：第 6 次构建（`cargo build -p musedesk-desktop --offline` 1m06s；主窗 CDP 49389）muse-A 第一次又假回复（`proj-1a2895336c2-0`，8117 ms，返回旧气泡 `zmin20133…`、`status=unknown`），随后探页 `probeA_after_flake.json` 显示页面 5 个气泡、最后一个是 `PONG-P89 ARTIFACT status: DONE files: -`（`hasPong:true`）——**prompt 已发出且已被回复**，是回复抽取在真回复到达前拿旧气泡当了回复（此前第 5 次构建 `proj-1a2894b9521-0` 7627 ms 那次的探页 `hasPong:false` 只是当时回复尚未出现）。推断（未证实，文档如此写）：`open_new_side_chat` 连点 `hatch-chat-switcher-trigger` 最多 3 次把切换面板打开 → 气泡不可见 → `baseline = ""` → 面板关闭后旧气泡重新可见被当新回复。重试 muse-A 绿：`proj-1a28953d565-2` 10670 ms，contract `["done",1,"","done"]`，out `PONG-P89`；muse-B 绿：`proj-1a289535d67-1` 7621 ms，contract done，out `PONG-B89`；留档 `run20.muse-A.out` / `run20.muse-B.out`（各 8 行）现为这两跑。`VERIFICATION.md` / `rust/README.md` 仍 CRLF；本文件纯 LF（CR=0）。未 commit。
+
+
+## § rev27 — P8.12 真站假回复守卫（before_bubbles）复审
+
+**结论：PASS with non-blocking findings**（0 阻断：`before_bubbles` 确在 `inject_message` 前取、`reply_is_stale` 只把空值 / 等于 baseline / 命中发送前气泡 key 的候选判陈旧并 `stable = 0`，`candidate` / 超时 / 部分回复语义未变；失败退化空表不阻塞发送；`cargo test -p musedesk-desktop --offline` 复核 4 passed（2 旧 + 2 新）；第 8 次构建 exe mtime 晚于源码、主窗 CDP 57202 / PID 39624 存活、`run21.out`（5 行）/`run20.muse-A.out`/`run20.muse-B.out`（各 8 行）/`run20.muse-A.flake.json`/`probeA_after_flake.json` 与盘面 6 个项目对得上；`VERIFICATION.md` / `rust/README.md` 仍纯 CRLF、`REVIEW.md` 纯 LF。6 条非阻断：A1「页面仍带上一轮旧气泡」是未留档推断且与守卫已知文本限制 + A1 6.58 s 结果相抵（中）、`before_bubbles` 不截断导致 >32k 旧气泡在 baseline 致盲时仍漏拒（低）、`reply_key` 与 JS `\s` 空白集合微差（极低）、第十二轮段同一行留档轮次自相矛盾（极低）、测试描述「含旧气泡前缀」不实（极低）、第 8 次构建时长表述算术矛盾且第 7 次构建 / A1·A2·B1 无留档（极低））
+
+### 范围
+
+HEAD `57bde1a`（P8.11，commit 时间 2026-12-18T21:26:20+08:00）。复审前 `git status --short`：
+
+```
+ M VERIFICATION.md
+ M rust/README.md
+ M rust/apps/desktop/src/bot_cmds.rs
+```
+
+`git diff --numstat`：`31/3 VERIFICATION.md`、`35/11 rust/README.md`、`81/2 rust/apps/desktop/src/bot_cmds.rs`。`git diff --check` 无输出（exit 0；仅 git 对 `bot_cmds.rs` 提示「LF will be replaced by CRLF」，属 `core.autocrlf=true` 的正常提示，工作区保持原样 LF）。
+
+行尾 / 字节（python 二进制计数，改动前）：
+- `VERIFICATION.md` 180037 B，LF 1432 / CR 1432 / CRLF 1432（纯 CRLF）；
+- `rust/README.md` 76431 B，LF 901 / CR 901 / CRLF 901（纯 CRLF）；
+- `rust/apps/desktop/src/bot_cmds.rs` 26311 B，LF 691 / CR 0（工作区纯 LF，未改动）；
+- `REVIEW.md` 346690 B，LF 1693 / CR 0（纯 LF）。
+
+只读重跑 `cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline`：`running 4 tests`，4 passed / 0 failed / finished in 0.16s（`stale_reply_guard_rejects_an_old_bubble_when_the_baseline_was_blinded`、`stale_reply_guard_matches_bubbles_ignoring_whitespace_and_keeps_the_baseline_check`、`running_guard_refuses_a_second_step_for_the_same_project`、`account_turn_lock_serialises_one_account_and_keeps_others_parallel`）。
+
+### 已核对（PASS）
+
+| 项 | 事实 | 结论 |
+|---|---|---|
+| 快照时机 | `bot_cmds.rs:364-366`：`baseline = last_reply(&win)` → `before_bubbles = assistant_bubble_keys(&win)` → 再 `inject_message(&win, &prompt, true)`；两次 eval 都在 `open_new_side_chat` + `wait_for_composer` 之后、发送之前 | 与文档「在 `inject_message` 之前取快照」一致 |
+| 陈旧判定 / 轮询语义 | `reply_is_stale`（`:304-310`）：`current.is_empty() || current == baseline` 直接 true；否则 `reply_key(current)` 非空且命中 `before_bubbles` 任一条 → true。循环（`:373-390`）只在 stale 时 `stable = 0`（不动 `candidate`）；非 stale 保持原 `current == candidate` 计数 / 新候选重置；超时仍返回非空 `candidate`、空则 `Err(等待回复超时)` —— 比旧实现只多「发送前气泡命中即拒」 | 不改超时 / 候选保留语义 |
+| `before_bubbles` 覆盖 | `ASSISTANT_BUBBLES_SCRIPT`（`:282-294`）遍历全部 `[class*="hatch-agent-bubble-bg"]`（不筛可见性 / 尺寸 / 过滤词），跳过 `BUTTON` 与含 `textarea, input` 的容器，同时收 `innerText` 与 `textContent` 的去空白 key（非空且二者不同才重复 push）；其超集覆盖 `extract_last_reply_script`（`theater_scripts.rs:273-296`）可见性 + Tier1 同选择器路径取到的气泡 | 可见 / 隐藏旧气泡都能进快照 |
+| 失败退化 / Token 处理 | `assistant_bubble_keys`（`:319-327`）只在 `Ok(Value::Array)` 时 `filter_map(as_str)`，其余（JS 抛错走 `eval_value` 的 `ok:false` → `Err`、超时、非数组）一律 `Vec::new()`，不阻塞发送；脚本内 `(s || '').replace(/\s+/g, '')` 对 `innerText`/`textContent` 缺失（如 SVG 元素）安全 | 与文档「失败退化为空表，不阻塞发送」一致 |
+| JS 脚本语法 / 求值包装 | `ASSISTANT_BUBBLES_SCRIPT` 是 `r##"..."##` 原文，无 `"#` 冲突；`eval_value`（`theater_cmds.rs:35-78`）包成 `JSON.stringify({ok:true, value:(script)})`，IIFE 返回 `string[]` 可序列化；脚本里 `for (const el of ...)` / 箭头函数 / `const` 在 WebView2（Chromium 154）可用 | 无异常 / 序列化风险 |
+| 单测 | 2 条新测试（`:664-690`）与文档描述一致：第 1 条断言 baseline 空时旧气泡 `reply_is_stale(old,"",&[key(old)])` 为 true、空 current 为 true、`PONG-P89` 为 false；第 2 条断言换行/空格差异命中、`current == baseline` 仍拒、含旧气泡的新文本（`PONG-B89\n\nARTIFACT…`）不被拒、普通新回复不被拒。实测 4 passed | 测试通过（措辞小问题见发现 5） |
+| 留档 / 盘面 | `verify-shell/run21.out` 5 行、500 B：`prep`=mock-A `acct-1a287a8460d-0` / mock-bot-A、`proj-1a289efe497-0` 5013 ms、`final` 3 dispatches / 10 events / in·bot·out `done` attempt 1 / `["out-1.md","bot-1.md"]`、`ASSERTIONS all passed` / `EXIT 0`；盘面同项目 `state.json` completed / status unknown（mock echo）/ artifacts 各 124 B 与 `run21.out` 一致。`run20.muse-A.out` / `run20.muse-B.out` 各 8 行、2160 B：A3 `proj-1a289f06981-3` 7612 ms、B2 `proj-1a289f0c9ce-5` 7627 ms，`contract: {"bot":["done",1,"","done"],"out":["done",1,"",""]}`、`bot-1.md`=`PONG-*\\n\\nARTIFACT\\nstatus: DONE\\nfiles: -`、`out-1.md`=`PONG-*`，与盘面 40 B / 8 B 产物及 `state.json`（`output.status="done"`、`diff=null`、`files=[]`）逐字一致 | 一致 |
+| 五跑真站项目 | `proj-1a289f0183d-1`（6.58 s 档，dir mtime 00:15:49）、`proj-1a289f038db-2`（00:16:01）、`proj-1a289f06981-3`（00:16:11）、`proj-1a289f09f39-4`（00:16:26）、`proj-1a289f0c9ce-5`（00:16:35）均在盘：completed / dispatches 3 / maxDispatches 12 / in·bot·out done attempt 1 / 10 条事件同序 / bot `output.status="done"` / 40 B + 8 B 产物；`project.json` 的 `createdAt` 间隔（A1→A2 8.35 s、A2→A3 12.45 s、A3→B1、B1→B2 10.90 s）与表列 elapsed（6581 / 10690 / 7612 / 9137 / 7627 ms）+ 轮询开销相容 | 一致（仅 A3/B2 有 stdout 留档，见发现 6） |
+| 上一轮留档 | `verify-shell/run20.muse-A.flake.json`（1035 B，35 行）两跑：`proj-1a2894b9521-0` 7627 ms、`proj-1a2895336c2-0` 8117 ms，bot `status unknown`、out = 旧气泡「好，记下了：zmin20133…」，与盘面两项目 `state.json`/`cache.json` 一致；`probeA_after_flake.json`（987 B，17 行）`bcount:5`、`hasPong:true`、texts[4]=`PONG-P89 ARTIFACT status: DONE files: -`、`switcher:true`、`compose:false`、`chatsInPanel:3`，与文档引用一致 | 一致 |
+| 运行态 / 构建顺序 | `rust/apps/desktop/src/bot_cmds.rs` mtime 00:13:21，`rust/target/debug/musedesk-desktop.exe` mtime 00:15:06（晚于源码），`DevToolsActivePort` 首行 `57202`、`/json/version` 返回 `Edg/154.0.4258.62`，`tasklist` 有 `musedesk-desktop.exe` PID 39624；run21 项目 00:15:34 → A1 00:15:43 → A2 00:15:50 → A3 00:16:03 → B1 00:16:17 → B2 00:16:28 顺序与留档 mtime（run21.out 00:15、run20.*.out 00:16）一致 | 与「第 8 次构建 / 主窗 57202」一致 |
+| 文档口径 | 第十三轮 / 第十四轮 / 缺口第一条与 `rust/README.md` Twelfth–Fourteenth / `Next` 已按「`parse_diff` 真站丢围栏 → `output.diff=None`」与「守卫按文本比、重复旧文本会等到 240s 超时」写明未修（`VERIFICATION.md:1398`、`:1402`；`rust/README.md:833-835`、`:848-852`、`:855-858`）；根因仍写「推断（未证实）」/「Inferred (not proven)」，未升级为「已证实」 | 缺口口径一致（局部矛盾见发现 1/4/5/6） |
+
+### 非阻断发现
+
+1. **（中，「重启后页面仍带上一轮旧气泡」是未留档推断，且与守卫文本限制及 A1 6.58 s 结果相抵）** — `VERIFICATION.md:1396` 写「重启后首跑（A1）也没再出现旧气泡假回复（重启后页面仍带上一轮旧气泡，正是上次的触发条件）」；`rust/README.md:829-830` 写「the first run after restart (A1) had no stale reply even though the page still carried the previous session's bubbles」。盘面没有任何 A1 发送前的 DOM 探针留档（`verify-shell/` 最新探针输出仍是 21:24 的 `probeA_after_flake.json`；`probe_trigger.mjs` 00:05 / `probe_prompttext.mjs` 00:06 没有对应输出文件），A1 只有终端回显与 `proj-1a289f0183d-1` 盘面（completed / `output.status=done` / 40 B 产物）。更关键的是逻辑张力：上一轮 muse-A 页面最后的旧气泡正是 `PONG-P89 ARTIFACT status: DONE files: -`（`probeA_after_flake.json` texts[4]），与 A1 的回复 `bot-1.md`（40 B，`PONG-P89\\n\\nARTIFACT\\nstatus: DONE\\nfiles: -`）去空白后**逐字相同**；若该旧气泡真在 A1 的 `before_bubbles` 里，`reply_is_stale`（`bot_cmds.rs:304-310`）会按文档自己写的已知限制 ② 把它拒到 `REPLY_TIMEOUT_MS`（240 s）超时，而 A1 实际 6.58 s 就 `done`（与项目 `createdAt` 时间线相容）。因此 A1 成功只能证明「本次没有返回旧气泡 / 判陈旧」，不能证明「页面上确实带着上一轮同名旧气泡时仍判对了」；括号里那句要么是推断，要么当时旧气泡并不在快照里（也说明守卫在真实重放场景下是否真被触发未证实）。**建议**：把该句改成推断措辞（「A1 首跑未出现假回复；重启后当时是否仍带着上一轮同名旧气泡未留档探针，未证实」），或补一次重启后发送前的 `before_bubbles` 探针留档；同时不要把 A1 当作「重启触发条件已覆盖」的证明。
+
+2. **（低，`before_bubbles` 不按 `REPLY_MAX_CHARS` 截断 → 超长旧气泡在 baseline 被致盲时仍漏拒）** — `extract_last_reply_script(REPLY_MAX_CHARS)`（`bot_cmds.rs:272`、`:313`）在 `theater_scripts.rs:270-271` 把超长回复截成前 32,000 字符 + `…`；而 `ASSISTANT_BUBBLES_SCRIPT`（`:282-294`）收集完整 `innerText`/`textContent` key、无截断，`reply_is_stale`（`:308-309`）又是整串相等比较。若某个旧气泡去空白后超过 32,000 字符且 `baseline` 为空（正是守卫要防的旁聊面板致盲路径），extractor 返回的 current 是截断串 + `…`，永远不等于 `before_bubbles` 里的完整 key → 旧长气泡仍会被连续两次稳定后当新回复接受。同时每次轮询/快照都会把超长气泡整段经 JSON 传回 Rust。**建议**：快照侧同样截到 `REPLY_MAX_CHARS`（或 `reply_is_stale` 以 `before_bubbles` key 的前缀 + 截断规则比较，例如对 `key.ends_with('…') && key[..]` 做前缀匹配，或对 current 与 before key 都按 `take(REPLY_MAX_CHARS)` 截断后比较），并补一条超长气泡单测。
+
+3. **（极低，`reply_key` 与 JS `\\s` 的空白集合不完全一致）** — JS 快照用 `replace(/\\s+/g, '')`（`bot_cmds.rs:283`），Rust `reply_key` 用 `char::is_whitespace()`（`:296-298`）。两者差两个码位：Rust 视 U+0085（NEL）为空白、JS `\\s` 不剥；JS `\\s` 剥 U+FEFF（BOM）、Rust `is_whitespace` 不剥。两侧定义不完全对齐（文档说「`reply_key` 把 `innerText` 的换行与快照 key 对齐」——对常规换行/NBSP/全角空格成立，对这两个码位会令旧气泡 key 与 current key 不等 → 漏拒）。实际回复几乎不会出现这两个字符，故极低。**建议**：只用 ASCII 空白集合（如 `c.is_ascii_whitespace()` 与 `/[\\t\\n\\r ]+/g`）或两边都按同一 Unicode 集合剥除。
+
+4. **（极低，第十二轮段同一行留档轮次自相矛盾）** — `VERIFICATION.md:1336` 行首括注已改成「`run20.*.out` 每次复跑覆盖，当前留档为第十四轮第 8 次构建的绿跑」，同段句末仍写「（先清空，每行即时 append；第十二轮为 7 行，第十三轮驱动加 `contract:` 行后 8 行，当前留档是第十三轮复跑）」。同句两说，读者无法判断现留档轮次。**建议**：句末改为「…当前留档为第十四轮复跑（第 8 次构建，见第十四轮）」。
+
+5. **（极低，测试描述「含旧气泡前缀」不实）** — `VERIFICATION.md:1382` 写第二条单测「含旧气泡前缀的新回复不被误拒」；实际 `bot_cmds.rs:678-688` 的 before key 是 `ARTIFACTstatus:DONEfiles:-`，新回复 `PONG-B89\\n\\nARTIFACT\\nstatus: DONE\\nfiles: -` 是把旧气泡放在**后缀**，且判定是 `reply_key(current)` 整串与旧 key 相等、不是前缀/startsWith 规则；测试并未验证「旧气泡为前缀 / 包含旧气泡」的语义，只验证了整串相等不误伤含旧文本的新文本。**建议**：改成「包含旧气泡文本的新回复（整串不等）不被误拒」。
+
+6. **（极低，构建时长表述算术矛盾 + 第 7 次构建 / A1·A2·B1 无留档）** — `VERIFICATION.md:1396` 写「构建：第 7 次 1m06s、第 8 次 30.07s（含 `cargo test -p musedesk-desktop` 的 test 编译 1m07s）」：30.07 s 不可能包含 1m07s；盘面 `bot_cmds.rs` mtime 00:13:21 → `musedesk-desktop.exe` mtime 00:15:06（约 105 s）与「`cargo test` test 编译 ~1m07s + `cargo build` 30.07s」两次命令相符，故 30.07 s 只是 build 本身。另「第 7 次构建先跑过一轮同样全绿」（`VERIFICATION.md:1384`、`rust/README.md:822-823`）与 A1/A2/B1 的 `elapsedMs`/stdout 均无留档（`run21.out`/`run20.*.out` 已被第 8 次构建覆盖；A1/A2/B1 仅盘面项目可佐证完成，elapsed 数字只见于文档/终端回显）。**建议**：改「第 8 次 `cargo build` 30.07s；另 `cargo test` test 编译 1m07s」，并对第 7 次构建 + 未留档三跑的 elapsed 注明来源（终端回显 / 盘面时间线，未留档）。
+
+### 未改 / 状态
+
+`REVIEW.md` 仅第一行 `reviewed-by` 注释改为 rev27 + 本 § 追加（python 二进制读写、纯 LF、写后复核 CR = 0）；未改 `VERIFICATION.md` / `rust/README.md` / `bot_cmds.rs` / 测试 / 仓外脚本 / 盘面，未 commit、未 stash、未 kill 或重启壳（PID 39624）、未跑任何 driver / 探针；仅只读跑了 `cargo test -p musedesk-desktop --offline`。写后 `git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M rust/README.md
+ M rust/apps/desktop/src/bot_cmds.rs
+```
+
+### 主线程处理（rev27 之后，commit 前）
+
+6 条（1 中 / 1 低 / 4 极低）逐条处理；第 2、3 条改了实现并重编第 9 次构建、在 mock 与真站重跑，其余为文档修正：
+
+- **1（中，A1「页面仍带上一轮旧气泡」无留档且与文本守卫 + 6.58s 相抵）— 已改文档 + 补探针留档**：两文档删掉该推断；`VERIFICATION.md` 第十四轮与 `rust/README.md` Fourteenth pass 改写为：重启后首跑 A1 未再假回复；A1 之前探过一次静止页并留档 `verify-shell/probeB_preA1.json`（激活 muse-A 后 2.5s：`https://muse.ai/` 落地页、`bubbles:0`、`textareas:0`），发送前快照时刻的 DOM 无探针；A1 在 9.1s 内拿到 `PONG-P89` 只说明其 `before_bubbles` 不含与本次回复同文本的条目（若含则按文本相等拒到 240s）。不再把 A1 当「重启仍带旧气泡」的证明。
+- **2（低，`before_bubbles` 未截断 → >32k 旧气泡在 baseline 致盲时漏拒）— 已改代码 + 测试**：`bot_cmds.rs` 把常量改成 `ASSISTANT_BUBBLES_TEMPLATE` + `assistant_bubbles_script(REPLY_MAX_CHARS)`，脚本对每个 `innerText` / `textContent` 先 `trim()`，再与 extractor 一样 `t.slice(0, MAX_LEN) + '…'` 后才去空白——超长旧气泡快照 key 与 extractor 返回的截断文本一致。新增 `stale_reply_guard_mirrors_the_extractor_clip_and_whitespace_class`（`"A"×32000 + "…"` 同 key；脚本含 `MAX_LEN = 32000`、`t.slice(0, MAX_LEN) + '…'`）。
+- **3（极低，Rust `is_whitespace` 与 JS `\s` 集合不一致）— 已改代码 + 测试**：JS 侧改用显式 Unicode `White_Space` 字符类 `[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`（含 U+0085、不含 U+FEFF），与 Rust `char::is_whitespace` 同集合；测试断言脚本含 `\u0085`。
+- **4（极低，第十二轮行内留档轮次矛盾）— 已改文档**：`VERIFICATION.md:1336` 行首与句末统一为第十四轮第 9 次构建。
+- **5（极低，「含旧气泡前缀」不实）— 已改文档**：第十四轮测试描述改为「以旧气泡为后半段的新回复不被误拒」。
+- **6（极低，构建时长算术 + 第 7 次构建 / A1·A2·B1 无留档）— 已改文档**：构建时长拆为独立命令（第 7 次 1m06s；第 8 次 `cargo build` 30.07s + `cargo test` 1m07s；第 9 次 `cargo test` 46.53s + `cargo build` 25.31s）；注明 A1/A2/B1 与第 7/8 次构建那轮只有当次 stdout 未留档、以盘面与当次输出为据；留档 `run20.muse-A.out` / `run20.muse-B.out` 现为第 9 次构建的 A3 / B2。
+
+**rev27 修复后的复验（第 9 次构建）**：`cargo test -p musedesk-desktop --offline` 5 passed（2 旧 + 3 新，46.53s）；`cargo build -p musedesk-desktop --offline` 25.31s；kill 旧壳后重启（主窗 CDP 62938，PID 39092）；`run21_mock_smoke.mjs 62938` → `proj-1a289f9cd75-0` 4976 ms 绿（`run21.out` 5 行）；真站 `run20_real_bot_chat.mjs 62938` 五跑：muse-A `proj-1a289fa3155-1` 9107 ms / `proj-1a289fa5c35-2` 7599 ms / `proj-1a289fa80be-3` 7589 ms，muse-B `proj-1a289fabe4d-4` 10695 ms / `proj-1a289faeef5-5` 7607 ms，全部 `ASSERTIONS all passed` / `EXIT 0`、`contract ["done",1,"","done"]`、`bot-1.md` = `PONG-*` + `ARTIFACT\nstatus: DONE\nfiles: -`、`out-1.md` = `PONG-*`；留档 `run20.muse-A.out`（A3）/ `run20.muse-B.out`（B2）各 8 行。两文档仍纯 CRLF（`VERIFICATION.md` 181173 B LF/CR/CRLF 1432；`rust/README.md` 77360 B 911）；本文件纯 LF（CR=0）。未 commit。

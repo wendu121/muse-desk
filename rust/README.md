@@ -765,7 +765,7 @@ non-empty (elapsed, reply text and the contract `output.status` are logged, not 
 run writes `run20.<account>.out`. Results: muse-A (`acct-1a28888b5ad-0`, wendy,
 `proj-1a289020880-2`) 16.77 s and muse-B (`acct-1a28888b60a-1`, haha, `proj-1a2890264df-3`)
 9.13 s, both `ASSERTIONS all passed` / `EXIT 0` (7 lines then: `run20.muse-A.out`,
-`run20.muse-B.out`; the archives now hold the Thirteenth-pass reruns, 8 lines with a `contract:` line). Reply text was `PONG-P89` / `PONG-B89` plus `ARTIFACT\nstatus: DONE\nfiles:
+`run20.muse-B.out`; the archives now hold the Fourteenth-pass reruns, 8 lines with a `contract:` line). Reply text was `PONG-P89` / `PONG-B89` plus `ARTIFACT\nstatus: DONE\nfiles:
 -` — the model omitted the `## ` heading and `- ` bullet, so the contract parser recorded
 `runs.bot.output.status = "unknown"` (the node still finished `done` and passed the raw reply
 through to `out-1.md`). Proven on the live site: composer wait (page has a `textarea`), composer
@@ -797,7 +797,7 @@ muse-B `proj-1a289535d67-1` 7.62 s — `bot-1.md` keeps the raw 40 B reply, `out
 only the body (`PONG-P89` / `PONG-B89`). Not fixed: `parse_diff` looks for ```diff fences that
 the rendered reply no longer has, so `output.diff` is `None` on the live site.
 
-Reproduced on the live site — **stale-bubble false reply (not fixed)**: on muse-A, the first run
+Reproduced on the live site — **stale-bubble false reply (fixed in the Fourteenth pass, below)**: on muse-A, the first run
 of build 5 (`proj-1a2894b9521-0`, 7.63 s) and of build 6 (`proj-1a2895336c2-0`, 8.12 s) both
 returned the old bubble `好，记下了：zmin20133 …` with `status=unknown`. A probe right after the
 second one (`verify-shell/probeA_after_flake.json`) shows 5 bubbles and the last is
@@ -806,8 +806,41 @@ the reply was taken before the real answer arrived. Inferred (not proven): click
 `hatch-chat-switcher-trigger` up to 3 times in `open_new_side_chat` hides the bubbles, `baseline`
 reads `""`, and once the panel closes the old bubble counts as a new reply (two stable polls).
 Evidence for both runs: `verify-shell/run20.muse-A.flake.json` (elapsed from driver stdout,
-hasPong/bcount from the live probe). Next fix direction: require a non-empty baseline and/or
-confirm the prompt / a new bubble appeared before accepting a reply.
+hasPong/bcount from the live probe). The fix direction taken in the Fourteenth pass is to pin
+every bubble that already exists before sending and reject any reply candidate matching one.
+
+Fourteenth pass (P8.12 — real-site false-reply guard). `bot_cmds.rs::run_prompt_in_webview` now
+snapshots every `[class*="hatch-agent-bubble-bg"]` bubble (skipping `BUTTON` and composer
+containers; both `innerText` and `textContent`) **before** `inject_message`, via
+`assistant_bubbles_script(REPLY_MAX_CHARS)` / `assistant_bubble_keys` (4 s timeout, empty on
+failure). Each text is trimmed, clipped like the extractor (`slice(0, MAX_LEN) + '…'`) and
+stripped of Unicode `White_Space` characters — the same set as Rust's `char::is_whitespace`
+(JS `\s` differs on U+0085 / U+FEFF, avoided here). A poll counts as "not answered yet" when
+the reply is empty, equals the old `baseline`, or matches a pre-send bubble via `reply_is_stale`
++ `reply_key`, resetting `stable`. This does not depend on a non-empty baseline, so the
+side-chat panel hiding the bubbles can no longer make an old bubble count as a new reply.
++3 desktop unit tests (`cargo test -p musedesk-desktop --offline` → 5 passed): blinded-baseline
+old bubble rejected / new reply accepted / empty rejected; whitespace-folded matching and
+baseline equality (a new reply containing an old bubble as its suffix is not rejected); clip
+mirroring plus the script's `MAX_LEN = 32000`, `slice(0, MAX_LEN) + '…'` and `\u0085`.
+Verification on debug build 9 (main CDP 62938; builds 7 and 8 ran the same green rounds, build 9
+rebuilt after the rev27 review aligned clipping and the whitespace class): mock regression
+`verify-shell/run21_mock_smoke.mjs` (mock-A / mock-bot-A, asserts completed / 3 dispatches /
+10 events / in·bot·out done attempt 1 / two artifacts / `[A] echo:`) → `proj-1a289f9cd75-0`
+4.98 s, green (`run21.out`, 5 lines); live muse.ai `bot_chat` on build 9 → muse-A
+`proj-1a289fa3155-1` 9.11 s, `proj-1a289fa5c35-2` 7.60 s, `proj-1a289fa80be-3` 7.59 s and
+muse-B `proj-1a289fabe4d-4` 10.70 s, `proj-1a289faeef5-5` 7.61 s, all `contract
+["done",1,"","done"]`, `bot-1.md` = `PONG-*` + `ARTIFACT / status: DONE / files: -`, `out-1.md`
+= `PONG-*`. Archives `run20.muse-A.out` / `run20.muse-B.out` (8 lines each, last runs A3 / B2);
+A1/A2/B1 and the build 7/8 rounds were not archived. The first run after restart (A1) had no
+stale reply; the only probe before it (`verify-shell/probeB_preA1.json`, 2.5 s after activate)
+shows the `https://muse.ai/` landing page with `bubbles:0`, so whether bubbles were present at
+snapshot time is unverified — A1's 9.11 s success only shows its `before_bubbles` held no entry
+with the same text as the reply (otherwise it would have been rejected until timeout). Build
+times: build 7 1m06s; build 8 `cargo build` 30.07 s + `cargo test` 1m07s; build 9 `cargo test`
+46.53 s + `cargo build` 25.31 s. Not fixed: `parse_diff` still loses the ```diff fence on the
+rendered reply; and the guard compares text, so a genuinely new reply identical to an old bubble
+would be rejected until `REPLY_TIMEOUT_MS` (240 s).
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
@@ -818,15 +851,16 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site
   `bot_chat` smoke runs on both (Twelfth/Thirteenth passes, `run20_real_bot_chat.mjs`) and the
-  contract now parses as `done` on the rendered reply. Still unrun on the live site: whether
+  contract now parses as `done` on the rendered reply and the Fourteenth-pass guard pins
+  pre-send bubbles (muse-A 3 runs + muse-B 2 runs green on build 9). Still unrun on the live site: whether
   `open_new_side_chat` opens a new side-chat panel, side-chat scroll / reply selectors,
   `bot_pool` / `merge_judge` / `subgraph` / concurrency / cancel.
-- **Real-site false reply when the baseline is empty** (muse-A `proj-1a2894b9521-0`,
-  `proj-1a2895336c2-0`): the prompt is sent and answered, but the reply is read before the real
-  answer arrives — inferred: the chat-switcher panel opened by `open_new_side_chat` hides the
-  bubbles, `baseline = ""`, and the old bubble returning counts as a new reply (two stable
-  polls). Needs a non-empty baseline / "prompt or new bubble visible" guard in
-  `run_prompt_in_webview`.
+- **Reply guard compares bubble text only** (Fourteenth pass): the pre-send bubble snapshot
+  stops old bubbles from being accepted even when `baseline` is blinded, but a genuinely new
+  reply that repeats an old bubble verbatim (whitespace ignored, clipping mirrored) is
+  rejected as stale until `REPLY_TIMEOUT_MS` (240 s). A bubble-count / element-identity guard
+  (or comparing against the prompt echo) would remove that trade-off; not run on the live site.
+  `open_new_side_chat` still has no asserted effect on muse.ai.
 - **Rendered reply loses the ```diff fence**: `parse_output_contract` only finds a diff between
   ```diff fences, which `innerText` drops, so `output.diff` is `None` on the live site; the
   extractor would need to rebuild fences from the DOM (`<pre><code class="language-diff">`) or the
