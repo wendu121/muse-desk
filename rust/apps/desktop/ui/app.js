@@ -352,6 +352,8 @@ function memberBotIdsOf(graph) {
     if (n.type === "bot_pool" && Array.isArray(cfg.botIds)) {
       for (const b of cfg.botIds) if (b && !ids.includes(b)) ids.push(b);
     }
+    // P7.1: a merge_judge with a judge bot also names a member bot
+    if (n.type === "merge_judge" && cfg.judgeBotId && !ids.includes(cfg.judgeBotId)) ids.push(cfg.judgeBotId);
   }
   return ids;
 }
@@ -649,6 +651,16 @@ function writeConfigArea(cfg) {
   $("ins-config").value = JSON.stringify(cfg, null, 2);
 }
 
+/* P7.1: write one typed field into the config JSON; an empty value removes the key so the
+   executor's default applies (`path` / `cron` / `template` / `judgeBotId` / `projectId` /
+   `maxItems`). */
+function setCfgField(key, value) {
+  const cfg = readConfigArea();
+  if (value === "" || value === null || value === undefined) delete cfg[key];
+  else cfg[key] = value;
+  writeConfigArea(cfg);
+}
+
 function syncPoolBots() {
   const cfg = readConfigArea();
   cfg.botIds = [...document.querySelectorAll("#ins-bots input:checked")].map((c) => c.value);
@@ -677,6 +689,11 @@ function renderInspector() {
 
   $("ins-bot-row").classList.toggle("hidden", node.type !== "bot_chat");
   $("ins-bots-row").classList.toggle("hidden", node.type !== "bot_pool");
+  $("ins-path-row").classList.toggle("hidden", node.type !== "input_file");
+  $("ins-judge-row").classList.toggle("hidden", node.type !== "merge_judge");
+  $("ins-loop-row").classList.toggle("hidden", node.type !== "loop_map");
+  $("ins-sub-row").classList.toggle("hidden", node.type !== "subgraph");
+  $("ins-cron-row").classList.toggle("hidden", node.type !== "trigger_schedule");
 
   if (node.type === "bot_chat") {
     const sel = $("ins-bot");
@@ -715,6 +732,65 @@ function renderInspector() {
       lab.appendChild(el("span", "", `${b.name}（${b.role}）`));
       wrap.appendChild(lab);
     }
+  }
+
+  /* ---- P7.1: per-kind typed fields (input_file / merge_judge / loop_map / subgraph /
+     trigger_schedule); everything else stays in the raw config textarea ---- */
+
+  if (node.type === "input_file") {
+    $("ins-path").value = (node.config && node.config.path) || "";
+  }
+
+  if (node.type === "merge_judge") {
+    const sel = $("ins-judge");
+    sel.textContent = "";
+    const none = el("option", "", "（不选：关键词评分）");
+    none.value = "";
+    sel.appendChild(none);
+    for (const b of wb.bots) {
+      const o = el("option", "", `${b.name}（${b.role}）${b.enabled ? "" : " · 已停用"}`);
+      o.value = b.id;
+      sel.appendChild(o);
+    }
+    const cur = (node.config && node.config.judgeBotId) || "";
+    if (cur && !wb.bots.some((b) => b.id === cur)) {
+      const o = el("option", "", `（未知 Bot：${cur}）`);
+      o.value = cur;
+      sel.appendChild(o);
+    }
+    sel.value = cur;
+  }
+
+  if (node.type === "loop_map") {
+    const cfg = node.config || {};
+    $("ins-template").value = typeof cfg.template === "string" ? cfg.template : "";
+    $("ins-max-items").value =
+      cfg.maxItems === undefined || cfg.maxItems === null ? "" : String(cfg.maxItems);
+  }
+
+  if (node.type === "subgraph") {
+    const sel = $("ins-sub-project");
+    sel.textContent = "";
+    const none = el("option", "", "（选择项目）");
+    none.value = "";
+    sel.appendChild(none);
+    for (const p of wb.projects || []) {
+      if (p.id === wb.projectId) continue; // a subgraph cannot reference its own project
+      const o = el("option", "", p.name || p.id);
+      o.value = p.id;
+      sel.appendChild(o);
+    }
+    const cur = (node.config && node.config.projectId) || "";
+    if (cur && !(wb.projects || []).some((p) => p.id === cur)) {
+      const o = el("option", "", `（未知项目：${cur}）`);
+      o.value = cur;
+      sel.appendChild(o);
+    }
+    sel.value = cur;
+  }
+
+  if (node.type === "trigger_schedule") {
+    $("ins-cron").value = (node.config && node.config.cron) || "";
   }
 }
 
@@ -1208,6 +1284,20 @@ $("ins-bot").addEventListener("change", () => {
   cfg.botId = $("ins-bot").value;
   writeConfigArea(cfg);
 });
+
+/* ---- P7.1: typed inspector fields → config JSON ---- */
+
+$("ins-path").addEventListener("input", () => setCfgField("path", $("ins-path").value.trim()));
+$("ins-judge").addEventListener("change", () => setCfgField("judgeBotId", $("ins-judge").value));
+$("ins-template").addEventListener("input", () => setCfgField("template", $("ins-template").value));
+$("ins-max-items").addEventListener("input", () => {
+  const raw = $("ins-max-items").value.trim();
+  if (raw === "") return setCfgField("maxItems", "");
+  const n = parseInt(raw, 10);
+  setCfgField("maxItems", Number.isFinite(n) ? Math.max(1, n) : "");
+});
+$("ins-sub-project").addEventListener("change", () => setCfgField("projectId", $("ins-sub-project").value));
+$("ins-cron").addEventListener("input", () => setCfgField("cron", $("ins-cron").value.trim()));
 
 $("ins-save").addEventListener("click", async () => {
   const nodeId = wb.selectedNodeId;

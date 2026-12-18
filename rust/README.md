@@ -14,7 +14,7 @@ rust/
     src/prompt.rs                    # assemble_prompt + layered truncation
     src/store.rs                     # bots.json + projects/<id>/ JSON store, atomic writes
     src/catalog.rs                   # P5: node palette catalog (labels, ports, default config, executability)
-    tests/graph_flow.rs              # 25 tests
+    tests/graph_flow.rs              # 26 tests
   crates/musedesk-runtime/           # P1: account model + isolation + hibernation policy (no Tauri dep)
     src/account.rs                   # Account / AccountDraft / AccountPatch, UA & proxy resolution
     src/accounts_store.rs            # accounts.json atomic store, create/update/delete
@@ -37,7 +37,7 @@ rust/
     tests/p6_pool.rs                 # 22 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window, event-write retry)
     tests/p7_kinds.rs                # 9 tests (input_file, loop_map, trigger_schedule, subgraph, judge bot, transform escapes, dotted field)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
-  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 103 assertions)
+  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 124 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
     tauri.conf.json                  # frameless main window (1280x820, decorations:false), frontendDist: ui
     capabilities/default.json        # core:default + window start-dragging
@@ -242,13 +242,16 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - **node card** gets a `✕` delete button (removes the node + its incident edges).
   - **inspector** (`#wb-inspector`, right side): appears when a card is selected — title, Bot
     select for `bot_chat`, multi-select checkboxes for `bot_pool`, raw `config` JSON textarea
-    (invalid JSON rejected client-side), 保存 / 删除节点.
+    (invalid JSON rejected client-side), 保存 / 删除节点. P7.1 adds typed fields per kind:
+    `input_file.path`, `merge_judge.judgeBotId` (select, empty = keyword scoring),
+    `loop_map.template` + `maxItems`, `subgraph.projectId` (select of the other projects),
+    `trigger_schedule.cron` — each writes into the config JSON (blank deletes the key).
   - every mutation is written back with `update_project { id, patch: { graph, memberBotIds } }`;
-    `memberBotIds` is re-derived from `bot_chat.botId` + `bot_pool.botIds`.
+    `memberBotIds` is re-derived from `bot_chat.botId` + `bot_pool.botIds` + `merge_judge.judgeBotId`.
   - `重排` clears `localStorage["musedesk.layout.<projectId>"]`; `Esc` cancels linking.
 - `scripts/ui_smoke.mjs` — fake backend grows `graph_catalog` + `update_project` (mirrors
   `validate`: ids / ports / direction / types / cycle, and drops `state` on a changed graph);
-  103 assertions (52 new for P5).
+  124 assertions (52 new for P5, 21 for P7.1 inspector fields).
 
 ### P6 — multi-bot execution (`bot_pool` fan-out, `merge.*`, `branch_if`, `transform`)
 
@@ -420,6 +423,27 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 - Tests: new `tests/p7_kinds.rs` (9) + `p6_pool` 17 → 22 + `graph_flow` catalog/16-hex assertions
   (25). Total Rust tests: **106** (was 92). `scripts/ui_smoke.mjs` catalog fixture marks all 14
   kinds `executable: true` and asserts 0 reducer-only palette entries (103 assertions).
+
+### P7.1 — `input_file.out` is `text` + typed inspector fields for the new kinds
+
+- **port type fix** (`domain.rs`): `input_file` emitted the only `File` port in the palette, and
+  `validate` only lets `Any` inputs accept a mismatched type — so a file node could only reach
+  `output_file.content` / `human_gate.in` / `subgraph.in`, never `bot_chat.task`, `transform.in`,
+  `branch_if.in` or `merge_judge.criteria`. `out` is now `Text` (what the executor actually
+  emits: `{ out: <text>, path, bytes }`) and the `File` variant is gone (`PortType` = Text / Json /
+  Any; no catalog port is `"file"` any more). `text → json` still mismatches: `input_file →
+  merge.candidates` / `loop_map.list` needs a `transform` in between.
+- **inspector** (`ui/index.html` + `ui/app.js`): rows `#ins-path-row`, `#ins-judge-row`,
+  `#ins-loop-row` (`#ins-template` + `#ins-max-items`), `#ins-sub-row` (`#ins-sub-project`) and
+  `#ins-cron-row` are toggled per node kind and fill from `node.config`; a new `setCfgField(key,
+  value)` writes into the config JSON textarea (empty value deletes the key so the executor
+  default applies). `subgraph`'s select hides the current project (no self-reference) and shows
+  `（未知项目：<id>）` for a stale id. `memberBotIdsOf` now also collects `merge_judge.judgeBotId`.
+- Tests: `graph_flow` +1 (`input_file_out_is_text_and_feeds_bot_chat_and_transform` → 26, and
+  `validation_rejects_cycles_and_bad_ports` now uses `input_file → merge_concat.candidates` as its
+  mismatch case); `ui_smoke` 103 → 124 (path row / judge select / template+maxItems / subgraph
+  select excluding self / cron, each asserted through to the saved graph config).
+  **Total Rust tests: 107** (was 106).
 
 ### Next (P7+)
 

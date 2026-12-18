@@ -490,10 +490,11 @@ fn validation_rejects_cycles_and_bad_ports() {
     };
     assert_eq!(validate(&cyclic), Err(GraphError::Cycle));
 
-    // file port into text port
+    // text port into a json port (`input_file.out` is `text` since P7.1; a file cannot feed
+    // `merge.candidates` directly — go through `transform`)
     let mismatched = Graph {
-        nodes: vec![node("a", NodeKind::InputFile), node("b", NodeKind::BotChat)],
-        edges: vec![edge(("a", "out"), ("b", "task"))],
+        nodes: vec![node("a", NodeKind::InputFile), node("b", NodeKind::MergeConcat)],
+        edges: vec![edge(("a", "out"), ("b", "candidates"))],
     };
     assert!(matches!(validate(&mismatched), Err(GraphError::PortTypeMismatch { .. })));
 
@@ -893,4 +894,56 @@ fn node_failed_retryable_defaults_to_true_for_old_payloads() {
     assert!(json.contains(r#""retryable":false"#), "{json}");
     let back: GraphInput = serde_json::from_str(&json).unwrap();
     assert_eq!(back, explicit, "an explicit retryable:false survives a round-trip");
+}
+
+/// P7.1: `input_file.out` is a `text` port. It used to be the only `File` port, and `validate`
+/// only lets `Any` inputs accept a mismatched type — so a file node could reach
+/// `output_file.content` / `human_gate.in` / `subgraph.in` but never `bot_chat.task` or
+/// `transform.in`. `Text` is what the executor actually emits (`{ out: <text>, path, bytes }`).
+#[test]
+fn input_file_out_is_text_and_feeds_bot_chat_and_transform() {
+    let g = Graph {
+        nodes: vec![
+            node("src", NodeKind::InputFile),
+            node("bot", NodeKind::BotChat),
+            node("x", NodeKind::Transform),
+            node("out", NodeKind::OutputFile),
+        ],
+        edges: vec![
+            edge(("src", "out"), ("bot", "task")),
+            edge(("src", "out"), ("x", "in")),
+            edge(("bot", "out"), ("out", "content")),
+        ],
+    };
+    validate(&g).unwrap();
+    assert_eq!(
+        port_type(
+            &g,
+            &PortRef {
+                node: "src".into(),
+                port: "out".into()
+            }
+        ),
+        Some(PortType::Text)
+    );
+
+    // `json` inputs still reject a text source: a file cannot be wired into `merge.candidates`
+    // or `loop_map.list` directly (go through `transform`).
+    let bad = Graph {
+        nodes: vec![node("src", NodeKind::InputFile), node("m", NodeKind::MergeConcat)],
+        edges: vec![edge(("src", "out"), ("m", "candidates"))],
+    };
+    assert!(
+        matches!(validate(&bad), Err(GraphError::PortTypeMismatch { .. })),
+        "{:?}",
+        validate(&bad)
+    );
+
+    // no `file` port type is left anywhere in the palette
+    let tys: Vec<String> = node_catalog()
+        .iter()
+        .flat_map(|c| c.inputs.iter().chain(c.outputs.iter()))
+        .map(|p| p.ty.clone())
+        .collect();
+    assert!(!tys.iter().any(|t| t == "file"), "{tys:?}");
 }

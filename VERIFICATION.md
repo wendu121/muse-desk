@@ -752,3 +752,67 @@ $ node rust/scripts/ui_smoke.mjs
 - `release.yml` 的 Tauri 产物是**裸 exe**（`bundle.active: false`），没有 NSIS/MSI 安装器、没有签名、没有自动更新；Electron 的安装器 job 仍在，两套产物并存。
 - `desktop-build` job 只跑 `windows-latest`：Linux Tauri 构建需要的系统依赖（`libwebkit2gtk-4.1-dev` 等）未写进 CI。
 - 其余 P7 缺口（真壳端到端、`input_file` 端口类型、UI 缺新 kind 控件、无取消、`subgraph` 覆盖子项目 state、`merge_vote` 严格相等、cache/events 无上限、无退避、`state.json` 无锁、P2 遗留）不变。
+
+# VERIFICATION — P7.1：`input_file` 出端口改 text + 新 kind 的 inspector 控件
+
+## 交付物
+
+- **`musedesk-core/src/domain.rs`**
+  - `InputFile => (&[], &[("out", Text)])`（原为唯一的 `File` 端口；`validate` 只让 `Any` 接受异型端口，所以文件节点原来只能接 `output_file.content` / `human_gate.in` / `subgraph.in`，接不了 `bot_chat.task` / `transform.in` / `branch_if.in` / `merge_judge.criteria`）。执行器本就产出 `{ out: <text>, path, bytes }`，类型对齐
+  - `PortType` 删掉 `File` 变体（`Text` / `Json` / `Any`；`as_str` 同步去掉 `"file"`）——14 种节点里再无 `file` 端口
+  - `text → json` 仍不兼容：`input_file → merge.candidates` / `loop_map.list` 需中间过 `transform`
+- **`apps/desktop/ui/index.html`** — inspector 新增 5 个按 kind 显示的字段块：`#ins-path-row`（`#ins-path`）、`#ins-judge-row`（`#ins-judge`）、`#ins-loop-row`（`#ins-template` + `#ins-max-items`）、`#ins-sub-row`（`#ins-sub-project`）、`#ins-cron-row`（`#ins-cron`）
+- **`apps/desktop/ui/app.js`**
+  - `setCfgField(key, value)`：写入 `#ins-config` 的 JSON；空串 / null 删键（让执行器默认值生效）
+  - `renderInspector`：5 个行块按 `node.type` 切换显隐；`input_file.path`、`merge_judge.judgeBotId`（选项：`（不选：关键词评分）` + 全部 Bot + 未知 id 占位）、`loop_map.template`/`maxItems`、`subgraph.projectId`（只列**其它**项目，排除当前项目；未知 id 占位）、`trigger_schedule.cron`
+  - 6 个监听：`ins-path` / `ins-template` / `ins-max-items`（空串删键，否则 `max(1, parseInt)`）/ `ins-cron` 用 `input`，`ins-judge` / `ins-sub-project` 用 `change`
+  - `memberBotIdsOf` 追加 `merge_judge.judgeBotId`（评审 Bot 也是成员）
+- **`musedesk-core/tests/graph_flow.rs`**
+  - 新增 `input_file_out_is_text_and_feeds_bot_chat_and_transform`：`input_file → bot_chat.task`、`→ transform.in`、`bot_chat → output_file` 通过 `validate`；`port_type` 为 `Text`；`input_file → merge_concat.candidates` 仍 `PortTypeMismatch`；全 catalog 无 `"file"` 端口
+  - `validation_rejects_cycles_and_bad_ports` 的异型用例从 `input_file → bot_chat.task` 改为 `input_file → merge_concat.candidates`（前者现在合法）
+- **`scripts/ui_smoke.mjs`** — fixture `input_file.outputs` 的 `ty` 改 `"text"`；新增 21 条 P7.1 断言（每 kind：行块显隐、控件默认值、控件 → config JSON、保存后落到 graph；`input_file` 出端口 `data-ty === "text"`；`subgraph` 选项只有 `["", "proj-1"]`；`maxItems` 清空删键）
+- **`rust/README.md`** — 目录计数（graph_flow 26 / ui_smoke 124）、P5 inspector 段补 P7.1 字段、新增 `### P7.1` 节
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+graph_flow 26 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 22 / p7_kinds 9 / runtime_flow 10
+EXIT=0   （合计 107，106 → 107）
+
+$ node rust/scripts/ui_smoke.mjs
+124 passed, 0 failed, 124 total        EXIT=0   （103 → 124，+21）
+
+$ cargo build -p musedesk-desktop --offline --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 6m 00s     EXIT=0
+（exe 12:06；domain.rs 与 ui/ 都编进壳，故重编）
+```
+
+## 对照实验
+
+| 断言 | 回退的改动 | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| CF-A `input_file.out` 必须是 `text`（能接 `bot_chat`/`transform`） | `domain.rs` `InputFile => (&[], &[("out", Text)])` → `("out", Json)` | `input_file_out_is_text_and_feeds_bot_chat_and_transform ... FAILED` / `panicked at graph_flow.rs:918` / `validate(&g).unwrap()`（`PortTypeMismatch`），并连带 `validation_rejects_cycles_and_bad_ports` FAILED at `graph_flow.rs:499`（24 passed / 2 failed） | 新测试钉住 `Text`（已还原，sha256 `d7522138…` identical） |
+| CF-B judge 下拉必须写进 config | 删 `$("ins-judge").addEventListener("change", () => setCfgField("judgeBotId", …))` | `FAIL P7.1: judge select syncs config.judgeBotId` / `FAIL P7.1: merge_judge save persists config.judgeBotId` `[{"criteria":""}]` / `FAIL P7.1: memberBotIds picks up the judge bot` `[["bot-2"]]` / `121 passed, 3 failed` | 监听由断言管住（已还原 identical） |
+| CF-C `memberBotIds` 要收 judgeBotId | 删 `memberBotIdsOf` 的 `merge_judge` 那行 | `FAIL P7.1: memberBotIds picks up the judge bot` `[["bot-2"]]` / `123 passed, 1 failed` | 由断言管住（已还原 identical） |
+| CF-D subgraph 下拉不得含当前项目 | 删 `if (p.id === wb.projectId) continue;` | `FAIL P7.1: subgraph select lists other projects only (no self)` `[["","proj-1","proj-2"]]` / `123 passed, 1 failed` | 由断言管住（已还原 identical） |
+
+还原后 sha256：`domain.rs` `d7522138…`、`app.js` `a79b1690…`；全量复跑 107 tests 绿、`124 passed, 0 failed`、desktop build EXIT=0。
+
+## 未验证 / 已知缺口（P7.1 后）
+
+- `File` 类型删除后，任何仍假设 catalog 有 `"file"` 端口的外部消费者（如旧 UI 构建、外部脚本）会拿到 `text`——没有做兼容层（端口类型不进 `project.json`，无需数据迁移）。
+- `input_file` 仍不能直接接 `json` 输入（`loop_map.list` / `merge.candidates`）：需要 `transform` 中转，UI 没有提示。
+- inspector 的 `maxItems` 只做 `max(1, parseInt)` 下限，没有上限校验；`path` 只做 `trim`，不校验是否在项目目录内（非法路径仍由执行器报 config 错）。
+- `subgraph` 下拉只列 `wb.projects`（当前已加载列表）；未知/已删除项目以 `（未知项目：<id>）` 占位保留，不会自动清掉。
+- `merge_judge` 的 `judgeBotId` 走 `setCfgField` 只写 `judgeBotId`，不写 `judge_bot_id`（执行器两者都认，`judgeBotId` 优先）。
+- 未在真 Tauri 壳里手点验证（`ui_smoke` 是 fake `__TAURI__`；desktop 只做了编译）。
+- 前轮缺口不变：真壳端到端、无取消、`subgraph` 覆盖子项目 state、`merge_vote` 严格相等、cache/events 无上限、无退避、`state.json` 无锁、`transform`/`loop_map` 串行 replace 可二次替换、`p7_kinds.rs` 的 `/etc/passwd` 已修但仍无 Linux 实跑（CI 未在真 runner 验证）、P2 遗留。
+
+## rev10 复审后的纯文档修正（复审通过后）
+
+独立子代理 rev10 结论 **PASS**（`REVIEW.md` 首行 `<!-- reviewed-by: independent-subagent (rev10: p7.1-ports-ui) -->`，`## § rev10` 追加于末尾）。按其两条文档瑕疵修正，不动代码/测试：
+- CF-A 行补记连带失败的第二个测试（`validation_rejects_cycles_and_bad_ports` at `graph_flow.rs:499`，24 passed / 2 failed）；
+- `rust/README.md` P7.1 节补 **Total Rust tests: 107**。
+
+`domain.rs` sha256 仍 `d7522138…`、`app.js` 仍 `a79b1690…`；107 tests / 124 ui_smoke 结论不变。

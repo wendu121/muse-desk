@@ -183,7 +183,7 @@ const FAKE_TAURI = String.raw`
 
   const CATALOG = [
     { kind: "input_text", label: "任务输入", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { text: "" } },
-    { kind: "input_file", label: "文件输入", inputs: [], outputs: [{ name: "out", ty: "file" }], executable: true, defaultConfig: { path: "" } },
+    { kind: "input_file", label: "文件输入", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { path: "" } },
     { kind: "bot_chat", label: "Bot 对话", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { botId: "" } },
     { kind: "bot_pool", label: "Bot 池（扇出）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { botIds: [] } },
     { kind: "merge_concat", label: "合并·拼接", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: {} },
@@ -628,6 +628,75 @@ const TEST_SRC = String.raw`
   $("ins-save").click();
   await sleep(80);
   ok("P5: invalid config JSON rejected client-side", updCalls().length === nUpdBeforeBadJson && $("ins-error").textContent.indexOf("JSON") >= 0, $("ins-error").textContent);
+
+  // ---- P7.1: typed inspector fields for the new kinds + input_file's text out port
+  const addKind = async (kind) => {
+    $("wb-add-node").click();
+    await sleep(30);
+    document.querySelector('#wb-palette .palette-item[data-kind="' + kind + '"]').click();
+    await sleep(150);
+  };
+
+  await addKind("input_file");
+  ok("P7.1: input_file node added + path row shown", $("ins-id").textContent === "file" && !$("ins-path-row").classList.contains("hidden"), $("ins-id").textContent);
+  ok("P7.1: input_file inspector hides the other kind rows", $("ins-judge-row").classList.contains("hidden") && $("ins-loop-row").classList.contains("hidden") && $("ins-sub-row").classList.contains("hidden") && $("ins-cron-row").classList.contains("hidden") && $("ins-bot-row").classList.contains("hidden"));
+  ok("P7.1: input_file out port is text (was file)", portBtn("file", "out", "out").dataset.ty === "text", portBtn("file", "out", "out").dataset.ty);
+  $("ins-path").value = "notes/brief.txt";
+  $("ins-path").dispatchEvent(new Event("input"));
+  ok("P7.1: path field syncs config JSON", JSON.parse($("ins-config").value).path === "notes/brief.txt", $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const fileNode = lastGraph().nodes.find((n) => n.id === "file");
+  ok("P7.1: input_file save persists config.path", !!fileNode && fileNode.config.path === "notes/brief.txt", JSON.stringify(fileNode && fileNode.config));
+
+  await addKind("merge_judge");
+  ok("P7.1: merge_judge inspector shows the judge select only", $("ins-id").textContent === "judge" && !$("ins-judge-row").classList.contains("hidden") && $("ins-path-row").classList.contains("hidden"));
+  ok("P7.1: judge select = none + 2 bots, defaults to none", $("ins-judge").options.length === 3 && $("ins-judge").value === "", $("ins-judge").options.length + "/" + $("ins-judge").value);
+  $("ins-judge").value = "bot-1";
+  $("ins-judge").dispatchEvent(new Event("change"));
+  ok("P7.1: judge select syncs config.judgeBotId", JSON.parse($("ins-config").value).judgeBotId === "bot-1", $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const judgeNode = lastGraph().nodes.find((n) => n.id === "judge");
+  ok("P7.1: merge_judge save persists config.judgeBotId", !!judgeNode && judgeNode.config.judgeBotId === "bot-1", JSON.stringify(judgeNode && judgeNode.config));
+  ok("P7.1: memberBotIds picks up the judge bot", JSON.stringify(updCalls().pop().args.patch.memberBotIds) === JSON.stringify(["bot-2", "bot-1"]), JSON.stringify(updCalls().pop().args.patch.memberBotIds));
+
+  await addKind("loop_map");
+  ok("P7.1: loop_map inspector shows template + maxItems", $("ins-id").textContent === "loop" && !$("ins-loop-row").classList.contains("hidden") && $("ins-template").value === "" && $("ins-max-items").value === "10", $("ins-template").value + "|" + $("ins-max-items").value);
+  $("ins-template").value = "{{index}}={{item}}";
+  $("ins-template").dispatchEvent(new Event("input"));
+  $("ins-max-items").value = "";
+  $("ins-max-items").dispatchEvent(new Event("input"));
+  ok("P7.1: blank maxItems removes the key (default 10 applies)", !("maxItems" in JSON.parse($("ins-config").value)), $("ins-config").value);
+  $("ins-max-items").value = "3";
+  $("ins-max-items").dispatchEvent(new Event("input"));
+  ok("P7.1: template + maxItems sync config JSON", JSON.parse($("ins-config").value).template === "{{index}}={{item}}" && JSON.parse($("ins-config").value).maxItems === 3, $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const loopNode = lastGraph().nodes.find((n) => n.id === "loop");
+  ok("P7.1: loop_map save persists template + maxItems", !!loopNode && loopNode.config.template === "{{index}}={{item}}" && loopNode.config.maxItems === 3, JSON.stringify(loopNode && loopNode.config));
+
+  await addKind("subgraph");
+  ok("P7.1: subgraph inspector shows the project select", $("ins-id").textContent === "sub" && !$("ins-sub-row").classList.contains("hidden") && $("ins-loop-row").classList.contains("hidden"));
+  const subOpts = [...$("ins-sub-project").options].map((o) => o.value);
+  ok("P7.1: subgraph select lists other projects only (no self)", JSON.stringify(subOpts) === JSON.stringify(["", "proj-1"]), JSON.stringify(subOpts));
+  $("ins-sub-project").value = "proj-1";
+  $("ins-sub-project").dispatchEvent(new Event("change"));
+  ok("P7.1: subgraph select syncs config.projectId", JSON.parse($("ins-config").value).projectId === "proj-1", $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const subNode = lastGraph().nodes.find((n) => n.id === "sub");
+  ok("P7.1: subgraph save persists config.projectId", !!subNode && subNode.config.projectId === "proj-1", JSON.stringify(subNode && subNode.config));
+
+  await addKind("trigger_schedule");
+  ok("P7.1: trigger_schedule inspector shows cron only", $("ins-id").textContent === "cron" && !$("ins-cron-row").classList.contains("hidden") && $("ins-sub-row").classList.contains("hidden"));
+  $("ins-cron").value = "*/5 * * * *";
+  $("ins-cron").dispatchEvent(new Event("input"));
+  ok("P7.1: cron field syncs config JSON", JSON.parse($("ins-config").value).cron === "*/5 * * * *", $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const cronNode = lastGraph().nodes.find((n) => n.id === "cron");
+  ok("P7.1: trigger_schedule save persists config.cron", !!cronNode && cronNode.config.cron === "*/5 * * * *", JSON.stringify(cronNode && cronNode.config));
 
   // ---- back to accounts tab
   document.querySelector('.tab[data-tab="accounts"]').click();

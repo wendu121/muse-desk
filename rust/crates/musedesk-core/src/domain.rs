@@ -133,7 +133,6 @@ impl NodeKind {
 pub enum PortType {
     Text,
     Json,
-    File,
     Any,
 }
 
@@ -143,7 +142,6 @@ impl PortType {
         match self {
             Text => "text",
             Json => "json",
-            File => "file",
             Any => "any",
         }
     }
@@ -167,7 +165,11 @@ pub fn node_ports(kind: NodeKind) -> (&'static [(&'static str, PortType)], &'sta
     use PortType::*;
     match kind {
         InputText => (&[], &[("out", Text)]),
-        InputFile => (&[], &[("out", File)]),
+        // P7.1: `input_file` emits the file's text on `out`. It used to be the only `File`
+        // port, and since `validate` only lets `Any` accept a mismatched type, the node could
+        // only reach `output_file.content` / `human_gate.in` / `subgraph.in` — never `bot_chat`
+        // or `transform`. `Text` is what the executor actually produces (`{ out: <text> }`).
+        InputFile => (&[], &[("out", Text)]),
         BotChat => (&[("task", Text), ("context", Text)], &[("out", Text)]),
         BotPool => (&[("task", Text), ("context", Text)], &[("out", Json)]),
         MergeConcat => (&[("candidates", Json)], &[("out", Text)]),

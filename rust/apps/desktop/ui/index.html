@@ -153,6 +153,24 @@
                     <div class="ins-label">Bot 池（可多选）</div>
                     <div id="ins-bots" class="ins-bots"></div>
                   </div>
+                  <div id="ins-path-row" class="hidden">
+                    <label>文件路径（相对项目目录）<input id="ins-path" placeholder="notes/brief.txt" /></label>
+                  </div>
+                  <div id="ins-judge-row" class="hidden">
+                    <label>评审 Bot<select id="ins-judge"></select></label>
+                    <div class="ins-label">不选 = 本地关键词评分（不派发 Bot）</div>
+                  </div>
+                  <div id="ins-loop-row" class="hidden">
+                    <label>模板（{{item}} / {{item_json}} / {{index}}）<textarea id="ins-template" rows="2" spellcheck="false" placeholder="{{item}}"></textarea></label>
+                    <label>最多条目<input id="ins-max-items" type="number" min="1" step="1" placeholder="10" /></label>
+                  </div>
+                  <div id="ins-sub-row" class="hidden">
+                    <label>子项目<select id="ins-sub-project"></select></label>
+                    <div class="ins-label">子图用全新状态运行，最多嵌套 3 层</div>
+                  </div>
+                  <div id="ins-cron-row" class="hidden">
+                    <label>Cron（仅记录，无调度器）<input id="ins-cron" placeholder="*/5 * * * *" /></label>
+                  </div>
                   <label>config（JSON 对象）<textarea id="ins-config" rows="5" spellcheck="false"></textarea></label>
                   <div id="ins-error" class="error"></div>
                   <div class="ins-actions">

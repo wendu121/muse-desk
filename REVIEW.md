@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev9: p7-ci) -->
+<!-- reviewed-by: independent-subagent (rev10: p7.1-ports-ui) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -578,3 +578,51 @@ cargo check --locked --offline -p musedesk-desktop                 → EXIT=0  F
 6. **（极低）`build-tauri-windows` 无 `timeout-minutes`**：`lto = true` + `opt-level = "s"` 的 release 构建在 windows-latest 上可能 10 分钟级，GH 默认 6 小时够用，仅提示。
 
 （两个 workflow 均未在 GitHub Actions 远端实跑，`rust-ci.yml` 无本地 YAML 解析器，按行人工核对；本轮未发现语法/缩进问题。）
+
+## § rev10 — P7.1（input_file 端口 + inspector 控件）复审
+
+**结论：PASS**（无阻断问题；下面 7 条非阻断观察）
+
+### 实测（本轮独立复跑）
+
+- `cd rust && cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → **EXIT=0**
+  - `graph_flow 26 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 22 / p7_kinds 9 / runtime_flow 10`，合计 **107**（与 claims 一致）
+  - 日志唯一警告是 `warning: C:/Users/sfkj/.cargo/config is deprecated in favor of config.toml`；**没有** unused / non-camel-case 之类的 `PortType` 相关警告
+- 仓库根 `node rust/scripts/ui_smoke.mjs` → **`124 passed, 0 failed, 124 total`**（EXIT=0，与 claims 一致）
+- `cargo build -p musedesk-desktop` 本轮**未复跑**（约 6 分钟，不在本轮要求清单里），沿用 VERIFICATION 记录，未独立验证
+
+### git diff 静态核对
+
+- **domain.rs**：`PortType` 现为 `Text / Json / Any`（不 derive `Serialize`，只经 `as_str` 进 catalog，端口类型不落盘）；全仓 grep `PortType::File`、`"file"` 均无残留（`app.js:363` 的 `input_file: "file"` 是 `NODE_ID_BASE` 节点 id 前缀，与端口类型无关）；14 种节点无 `file` 端口。`Text` 比 `File` 严格更宽（`File` 原先只匹配 `Any`），不存在「存量图被新校验拒绝」的问题。执行器 `InputFile` 产出 `{ out: text, path, bytes }`（`executor.rs:660-679`），与 `Text` 对齐。
+- **index.html**：5 个行块 + 6 个控件 id（`ins-path` / `ins-judge` / `ins-template` / `ins-max-items` / `ins-sub-project` / `ins-cron`）全部存在且与 app.js 的 `$()` 一一对应；隐藏靠 `style.css:1168` 的 `.wb-inspector .hidden { display: none; }`，能覆盖新增的 `<div class="hidden">` 行。
+- **app.js**：`setCfgField` 空串 / null / undefined 删键、`0` / `false` 保留（`delete cfg[key]` 路径正确）；`readConfigArea` 解析失败返回 `{}`（见非阻断 1）；5 个行切换在 `insFor` 早退**之后**（与既有 bot 行一致），节点 kind 不能在原地修改，切换选择时 `insFor` 置 null 并重填，故不会残留错 kind 的行与旧值；6 个监听绑定的元素均为静态 HTML 节点，脚本加载时一定存在；`memberBotIdsOf` 追加 `merge_judge.judgeBotId`，去重/顺序与 P5 既有断言 `["bot-2","bot-1"]` 一致。
+- **graph_flow.rs**：新测试有鉴别力（`validate` 通过 + `port_type == Some(Text)` + `input_file → merge_concat.candidates` 仍 `PortTypeMismatch` + 全 catalog 无 `"file"`）；旧异型用例改成 `input_file → merge_concat.candidates` 后仍是真实的类型不匹配。
+- **ui_smoke.mjs**：新增断言实数 **21** 条（逐条数过），每条都从控件操作断言到 config JSON 再断言到落盘后的 graph config，不是只断言「元素存在」。
+
+### 对照抽查（2 个 CF 独立复跑 + 还原）
+
+| 项 | 实测 |
+|---|---|
+| 基线 sha256 | `domain.rs` = `d7522138785b80080a01918c4a7e54f36a01f41a2ab199f4a704da657b99286e`、`app.js` = `a79b1690ee9f5cc9f8d94c2c9d01728a7d3a325ad25f51fca17ffc9b690c9497`（与 VERIFICATION 记的 `d7522138…` / `a79b1690…` 前缀一致） |
+| **CF-A** | 备份 `cp domain.rs /tmp/rev10_domain.bak` → `sed` 把 `InputFile => (&[], &[("out", Text)])` 改成 `("out", Json)` → `cargo test --offline -p musedesk-core --test graph_flow`：**`FAILED. 24 passed; 2 failed`** —— `input_file_out_is_text_and_feeds_bot_chat_and_transform ... FAILED`，`panicked at crates\musedesk-core\tests\graph_flow.rs:918:18`（`validate(&g).unwrap()`）；同时 `validation_rejects_cycles_and_bad_ports ... FAILED`，`panicked at graph_flow.rs:499:5`（新的 mismatch 用例依赖 `text → json` 不兼容）。还原 `cp` 回备份 → sha256 = `d7522138…`，**与改前逐字节一致** |
+| **CF-C** | 备份 `cp app.js /tmp/rev10_app.bak` → 删掉 `memberBotIdsOf` 里 `if (n.type === "merge_judge" && cfg.judgeBotId && !ids.includes(cfg.judgeBotId)) ids.push(cfg.judgeBotId);` → `node rust/scripts/ui_smoke.mjs`：**`FAIL P7.1: memberBotIds picks up the judge bot   [["bot-2"]]`**，`123 passed, 1 failed, 124 total`（与文档逐字一致）。还原 `cp` 回备份 → sha256 = `a79b1690…`，**与改前逐字节一致** |
+| 未复跑 | CF-B（judge 监听）与 CF-D（subgraph 排除自身）未复跑；二者与 CF-C 同属「控件 → 断言」链路，CF-C 已证明该链路有鉴别力 |
+| 收尾 | `git status --short` 仍只有原 7 个未提交文件，`git diff --stat` 与复审开始时完全相同；本轮只改了 `REVIEW.md` |
+
+### 文档核对
+
+- `rust/README.md`：目录计数（`graph_flow.rs # 26 tests`、`ui_smoke.mjs … 124 assertions`）、P5 inspector 段补的 P7.1 字段、`memberBotIds` 说明（+ `merge_judge.judgeBotId`）、新增 `### P7.1` 节，逐项与代码/实测对得上；`124 assertions (52 new for P5, 21 for P7.1)` 的 21 实数一致。
+- `VERIFICATION.md` 的 P7.1 节：交付物清单与 diff 一致；实测块 107 / 124 / 各 suite 计数逐项对上；CF 表 4 条的「回退内容 → 断言」对应关系成立；未验证/已知缺口列表与实际一致（`judgeBotId` 只写驼峰、`maxItems` 无上限、`path` 只 trim、未在真壳手点）。
+- 小瑕疵（非阻断）：① VERIFICATION 的 CF-A 行只列了 `input_file_out_is_text_and_feeds_bot_chat_and_transform` 一个失败，实际还会带倒 `validation_rejects_cycles_and_bad_ports`（2 failed）；② README 没有一处写「当前总数 107」（P7 节仍是 `Total Rust tests: **106**`，P7.1 节只写 graph_flow +1 → 26 与 ui_smoke 103 → 124，107 需自己加）。
+
+### 新发现问题（均非阻断）
+
+1. **（低）`setCfgField` 在 `#ins-config` 是非法 JSON 时会吞掉整段 config**：`readConfigArea()` 的 `catch` 返回 `{}`，此时用户只要动任一类型化控件（path / judge / template / maxItems / subgraph / cron），`setCfgField` 就把 textarea 覆盖成「只剩这一个键」——用户正在手改的其余字段全丢且无提示。建议 `readConfigArea` 失败时返回 `null`，`setCfgField` 见 `null` 直接 return（或在 `#ins-error` 提示先修 JSON）。
+2. **（低）`maxItems` 的 `parseInt` 仍吃数字前缀**：`parseInt("3abc")` → 3、`parseInt("2e3")` → 2、`parseInt("1.9")` → 1。`type="number"` 在 Chrome 里会把 `3abc` 清成 `""`，但 `2e3` 是合法数字字符串，会被静默截成 2。另外 `Math.max(1, n)` 只写 config 不回写输入框：框里是 `0` / `-3` 时 config 已写成 `1`，显示与配置不一致直到重新选节点。上限仍缺（VERIFICATION 已列为已知）。
+3. **（低）`subgraph` 排除当前项目用的是 `wb.projectId`，而 `loadProjectData` 是异步的**：快速切换项目时 `wb.project`（渲染用的图）与 `wb.projectId`（下拉排除用）可能短暂错位，此时排除的是新项目而不是正在显示的项目。执行器有 `subgraph … cannot reference itself`（`executor.rs:924`）兜底；属既有竞态，非本轮引入。
+4. **（极低）自引用 `config.projectId` 在下拉里显示为空**：若 `projectId` 已等于当前项目，它被 `continue` 排除，而「未知项目」占位分支也不触发（它仍在 `wb.projects` 里），`sel.value = cur` 落到不存在的 option → 下拉显示「（选择项目）」空值，textarea 里却仍留着自引用 id；用户以为没选，保存后还是自引用（由执行器报 config 错）。
+5. **（低，覆盖性质）`ui_smoke` 的 `CATALOG` fixture 是手工镜像 Rust `node_catalog()`，无自动 parity 校验**：`P7.1: input_file out port is text (was file)` 实际校验的是「UI 把 catalog 的 `ty` 渲染进 `data-ty`」；若只回退 `domain.rs` 而忘了同步 fixture，ui_smoke 仍全绿（真正的护栏是 graph_flow 新测试）。同理 `loop_map` 的 `maxItems === "10"` 也来自 fixture。属既有结构，非本轮引入。
+6. **（极低，语义外溢）judgeBotId 进 `memberBotIds` 会连带影响空 roster 的 `bot_pool`**：`bot_pool` 在 `config.botIds` 为空时回退到 `project.member_bot_ids`（`executor.rs:1038-1042`），所以带评审 Bot 的项目里「不填 botIds 的 bot_pool」现在会把评审 Bot 一起扇出。语义上说得通（评审 Bot 确是成员），但没有测试钉住；`run_judge` 本身不校验成员关系。
+7. **（极低，既有）`renderInspector` 的 `insFor === node.id` 早退**会连同新行块一起跳过：图被后台改动（`refreshWorkbench` 重新拉项目）后，选中节点的新控件不会刷新到新 config，直到重新选节点或保存。既有模式，新字段沿用。
+
+无阻断问题；`git status` 未多出文件，工作树未被本轮改动（除 `REVIEW.md`）。
