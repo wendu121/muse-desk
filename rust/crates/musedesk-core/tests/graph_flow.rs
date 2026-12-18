@@ -650,6 +650,64 @@ fn missing_contract_is_unknown() {
     assert!(c.diff.is_none());
 }
 
+#[test]
+fn parses_rendered_contract_without_markdown_markers() {
+    // What muse.ai's DOM yields (innerText): `<h2>ARTIFACT</h2>` + `<ul><li>status: DONE</li>`
+    // lose their `## ` and `- ` prefixes, so the block arrives as a bare ARTIFACT line.
+    let text = "PONG-P89\n\nARTIFACT\nstatus: DONE\nfiles: -";
+    let c = parse_output_contract(text);
+    assert_eq!(c.status, ContractStatus::Done);
+    assert_eq!(c.body, "PONG-P89");
+    assert!(c.files.is_empty());
+    assert!(c.diff.is_none());
+    assert_eq!(c.raw, text);
+
+    let c = parse_output_contract("done\n\nartifact\n- status: NEEDS_INPUT\n- files: a.md, b.md");
+    assert_eq!(c.status, ContractStatus::NeedsInput);
+    assert_eq!(c.body, "done");
+    assert_eq!(c.files, vec!["a.md", "b.md"]);
+}
+
+#[test]
+fn bare_artifact_heading_without_contract_fields_is_not_a_marker() {
+    // A rendered body heading "ARTIFACT" with no status:/files: below it is just prose.
+    let c = parse_output_contract("intro\n\nARTIFACT\n\nthat is all");
+    assert_eq!(c.status, ContractStatus::Unknown);
+    assert_eq!(c.body, "intro\n\nARTIFACT\n\nthat is all");
+}
+
+#[test]
+fn last_bare_artifact_with_fields_wins() {
+    let text = "intro\n\nARTIFACT\n\nsection prose\n\nARTIFACT\nstatus: DONE\nfiles: a.md";
+    let c = parse_output_contract(text);
+    assert_eq!(c.status, ContractStatus::Done);
+    assert_eq!(c.body, "intro\n\nARTIFACT\n\nsection prose");
+    assert_eq!(c.files, vec!["a.md"]);
+}
+
+#[test]
+fn crlf_rendered_contract_parses() {
+    let c = parse_output_contract("PONG-CRLF\r\n\r\nARTIFACT\r\nstatus: DONE\r\nfiles: -\r\n");
+    assert_eq!(c.status, ContractStatus::Done);
+    assert_eq!(c.body, "PONG-CRLF");
+    assert!(c.files.is_empty());
+}
+
+#[test]
+fn bare_artifact_inside_a_sentence_is_not_a_marker() {
+    let c = parse_output_contract("see ARTIFACT for details\nand more");
+    assert_eq!(c.status, ContractStatus::Unknown);
+    assert_eq!(c.body, "see ARTIFACT for details\nand more");
+}
+
+#[test]
+fn real_marker_wins_over_a_bare_artifact_line_in_the_body() {
+    let text = "half\nARTIFACT\nlater body\n## ARTIFACT\n- status: BLOCKED\n";
+    let c = parse_output_contract(text);
+    assert_eq!(c.status, ContractStatus::Blocked);
+    assert_eq!(c.body, "half\nARTIFACT\nlater body");
+}
+
 // ---------------------------------------------------------------------------
 // Prompt assembly
 // ---------------------------------------------------------------------------

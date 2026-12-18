@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev25: p8.10-real-site-bot-chat-smoke) -->
+<!-- reviewed-by: independent-subagent (rev26: p8.11-real-site-contract-parse) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1624,3 +1624,70 @@ HEAD `bff1b37`（P8.9，rev24 之后已提交）。`git status --short`：` M VE
 - **6（极低，留档靠手动 cp / 参数化时间线）— 已改驱动**：每次跑直接写 `run20.<accountName>.out`（先清空、每行 append、7 行）；旧 `run20.out` / `run20.museA.out` / `run20.museB.out` 已删，表里两行与 `run20.muse-A.out` / `run20.muse-B.out` 对应，文档注明早先两跑（12190 / 18318 ms，旧驱动）被复跑取代、留档已删。
 
 复跑证据（改后驱动，`run20.muse-A.out` / `run20.muse-B.out` 各 7 行）：A `proj-1a289020880-2`、`real-bot-A`(`bot-1a288fa020f-0`)、`elapsedMs` 16768、`completed`/`dispatches 3`/`events 10`/三 run `["done",1,""]`（bot 第 4 项 `unknown`）、`artifacts ["out-1.md","bot-1.md"]`、两 `.md` 40 B `PONG-P89\n\nARTIFACT\nstatus: DONE\nfiles: -`；B `proj-1a2890264df-3`、`real-bot-B`(`bot-1a288fa5bcc-1`)、`elapsedMs` 9126、同样全绿，文本 `PONG-B89…`。两跑 `ASSERTIONS all passed` / `EXIT 0`。未改源码未重编。`VERIFICATION.md` / `rust/README.md` 仍纯 CRLF；本文件纯 LF（CR=0）。
+
+## § rev26 — P8.11 真站契约解析修复（裸 `ARTIFACT` 行）复审
+
+**结论：PASS with non-blocking findings**（0 阻断：`contract.rs` 的回落实现最小、`## ARTIFACT` 仍优先、`missing_contract_is_unknown` 仍 `Unknown`、mock 路径不变；`cargo test` 32 / 89 重跑一致；真壳第 5 次构建（exe mtime 21:15:33 晚于 `contract.rs` 21:11:54）、主窗 CDP 51183 与 `run20.muse-A.out` / `run20.muse-B.out`（各 8 行）及两项目盘面（`status=done`、`out-1.md` 仅正文 8 B、`bot-1.md` 40 B 原文）全部对上；假回复如实写作「推断（未证实）/ 未修」。5 条非阻断：`parse_diff` 在真站渲染路径仍必为 `None` 且未记入缺口（中）、裸 `ARTIFACT` 首行误判会截断正文（低）、3 条新测试只有 1 条能打死旧实现且缺 CRLF 用例（低）、假回复的 7627 ms / `hasPong:false` / 6 气泡没落进所引 flake JSON（低）、第十二轮小节头与现留档轮次表述易混（极低））
+
+### 范围
+
+HEAD `a51b927`（P8.10，rev25 之后已提交）。`git status --short`：` M REVIEW.md`、` M VERIFICATION.md`、` M rust/README.md`、` M rust/crates/musedesk-core/src/contract.rs`、` M rust/crates/musedesk-core/tests/graph_flow.rs`（本轮复审只改 `REVIEW.md`，不改其他文件、不 commit）。`git diff --numstat`：`23/2 VERIFICATION.md`、`29/7 rust/README.md`、`9/1 rust/crates/musedesk-core/src/contract.rs`、`33/0 rust/crates/musedesk-core/tests/graph_flow.rs`；`git diff --check` 无输出（exit 0）。行尾（python 字节计数）：`contract.rs` 4255 B（LF 135 / CR 0，工作区纯 LF；`core.autocrlf=true` 故 git 提示下次 touch 转 CRLF）、`graph_flow.rs` 38962 B（LF 1105 / CR 0）、`VERIFICATION.md` 174178 B（LF 1401 / CR 1401，维持纯 CRLF）、`rust/README.md` 72851 B（LF 860 / CR 860，维持纯 CRLF）；`REVIEW.md` 改前 330396 B、LF 1626、CR 0。
+
+**独立核对清单**（只读；除 `REVIEW.md` 外未改任何文件、未 commit、未 stash、未重启壳）：
+
+- `git diff --stat` / `--numstat` / `--check`、`git status --short`、`git log -3`；`contract.rs` / `graph_flow.rs` diff 全文与 `git show HEAD:...contract.rs` 旧实现；`VERIFICATION.md` / `rust/README.md` diff 全文与第十三轮段。
+- 重跑 `cargo test -p musedesk-core --offline`（32 passed）与 `cargo test -p musedesk-runtime --offline`（89 passed = 23+13+4+26+13+10）。
+- 读 `verify-shell/run20_real_bot_chat.mjs` 全文、`run20.muse-A.out` / `run20.muse-B.out`（各 8 行、2160 B）、`run20.muse-A.flake.json`（537 B）、`probe_bubble.mjs`（19 行）并只读跑 `node probe_bubble.mjs acct-1a28888b5ad-0`。
+- 读三项目 `proj-1a2894c6ab8-1` / `proj-1a2894caeee-2` / `proj-1a2894b9521-0` 的 `state.json`、`events.jsonl`、`artifacts/bot-1.md`、`artifacts/out-1.md`（字节 + repr）。
+- 读 `%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort`、`curl -s http://127.0.0.1:51183/json/version`、`tasklist`、exe 与源码 mtime。
+- 读 `musedesk-core/src/contract.rs`、`musedesk-runtime/src/executor.rs:1435-1470` 核对 `BotChat` 输出 `out=contract.body` 与 artifact 落 `contract.raw`。
+
+### 已核对（PASS）
+
+| 项 | 事实 | 结论 |
+|---|---|---|
+| `contract.rs` 实现 | `:24-28` `MARKER="## ARTIFACT"` 保留，新增 `RENDERED_MARKER="ARTIFACT"` + 3 行注释（`<h2>ARTIFACT</h2>`、innerText 丢 `## ` 与 `- `，与 probe 实测 HTML 一致）；`:50-52` `find_marker` 先 `## ARTIFACT` 再裸行；`:54-65` `find_marker_line` 用 `split_inclusive('\n')` + `trim().eq_ignore_ascii_case(marker)`，`after = offset + line.len()` 含行尾换行；`:67-114` `parse_status` / `parse_files` 原有 `trim_start_matches('-')`，裸 `status: DONE` / `files: -` 与 `- status:` / `- files:` 都能吃；`parse_diff` `:116-135` 未动 | 实现与文档一致（边界见发现 1/2/3） |
+| 契约兼容 | `parses_output_contract_block` / `parses_needs_input_and_blocked` / `missing_contract_is_unknown` 仍过（`:653-651` 原有 3 条）；`parse_output_contract` 在命中 marker 时 `body = text[..start].trim()`、`block = &text[after..]`；mock 页回显原始 `## ARTIFACT` 文本走 `MARKER` 分支不受影响 | 兼容成立 |
+| 测试重跑 | `cargo test -p musedesk-core --offline` 32 passed（含 6 条 contract 测试）；`cargo test -p musedesk-runtime --offline` 89 passed（23+13+4+26+13+10），与文档「32 / 89」一致 | 数字一致 |
+| 驱动与 `.out` | `run20_real_bot_chat.mjs` 末尾 `log("contract:", { bot: f.runs?.bot, out: f.runs?.out })`，`runs` 元组 `[v.state, v.attempt, v.error \|\| "", (v.output && v.output.status) \|\| ""]`；`run20.muse-A.out` / `run20.muse-B.out` 各 8 行、2160 B：`prep.projectId` `proj-1a2894c6ab8-1` / `proj-1a2894caeee-2`、`elapsedMs` 9128 / 9138、`contract: {"bot":["done",1,"","done"],"out":["done",1,"",""]}`、`reply` 与 `texts` 逐字一致、`ASSERTIONS all passed` / `EXIT 0` | 与 `VERIFICATION.md:1360-1365` 表、README 一致 |
+| 盘面项目 A/B | 两 `state.json`：`runs.bot.state=done`、`attempt=1`、`output.status="done"`、`out="PONG-P89"` / `"PONG-B89"`、`files=[]`、`diff=null`、`raw` 40 字符；`artifacts/bot-1.md` 40 B 原文（无尾换行）、`artifacts/out-1.md` 8 B 仅正文（无尾换行）；`events.jsonl` 10 行顺序 `project.started → dispatched/completed(in) → dispatched/artifact/completed(bot) → dispatched/artifact/completed(out) → project.completed`；`dispatches=3`、`completed=true` | 一致（「`out-1.md` 仅正文」成立） |
+| 假回复项目 | `proj-1a2894b9521-0`：`state.json` `runs.bot.output.status="unknown"`、`out=raw="好，记下了：zmin20133 也是你的号，以后它的安全提醒我就不问了。"`（88 B）、`bot-1.md` / `out-1.md` 均 88 B 同文；`run20.muse-A.flake.json`（537 B，mtime 21:17:29）内容与 state 相符；项目时间戳 1797599761712 早于 A 绿 1797599816391、B 绿 1797599833854，顺序「同轮第一次 muse-A」成立；文档两处都写「推断（未证实）」+「未修，列为下一步」，未当作已修 | 一致（引用证据字段见发现 4） |
+| 运行态 / 构建 | `DevToolsActivePort` 首行 `51183`；`curl http://127.0.0.1:51183/json/version` 返回 `Edg/154.0.4258.62` + `webSocketDebuggerUrl`；`tasklist` 有 `musedesk-desktop.exe` PID 28864；`musedesk-desktop.exe` mtime `21:15:33.4` 晚于 `contract.rs` `21:11:54.2`、早于两 `.out`（21:17:05.5 / 21:17:23.0） | 「第 5 次构建 / 主窗 51183」与盘面一致（构建次数本身无日志可查） |
+| 真站 DOM 复核（只读 probe） | `node probe_bubble.mjs acct-1a28888b5ad-0`（只 `querySelectorAll` + 读 `innerHTML/innerText/textContent`，末尾 `process.exit(0)`）：当前页 `count:1`，`html` 含 `<p>PONG-P89</p><h2 …>ARTIFACT</h2><ul …><li>status: DONE</li><li>files: -</li></ul>`，`innerText="PONG-P89\n\nARTIFACT\nstatus: DONE\nfiles: -"`，`textContent="PONG-P89ARTIFACTstatus: DONEfiles: -"` | 裸 `ARTIFACT` 行与文档所述渲染形状逐字一致 |
+| 文档口径 | 第十二轮 `VERIFICATION.md:1341-1345` 已改写成「模型漏 `## ` / `- ` → `unknown`、节点仍 `done`」；第十三轮 `:1348-1367` 与缺口第一条 `:1371`、README `:758-813`（Twelfth/Thirteenth/Next）与新事实对齐：32/89、9128/9138 ms（README 9.13 s / 9.14 s 为四舍五入）、两项目 id、`contract:` 元组、`out-1.md` 只含正文、假回复「inferred (not proven) / not fixed yet」 | 一致（小表述见发现 5） |
+
+### 非阻断发现
+
+1. **（中，渲染后 `diff` 仍拿不到 + 缺口未记档）** `musedesk-core/src/contract.rs:116-135` 的 `parse_diff` 要求原文里有一整行以 ```` ```diff ```` 开头、以 ```` ``` ```` 收尾；真站把 markdown 围栏代码块渲染成 `<pre><code>`，`extract_last_reply_script` 读 `el.innerText` 后围栏行整体丢失，因此真站回复即便带 diff，`parse_diff(block)` 与 `parse_diff(text)`（`:40`）都会返回 `None`。本轮只修了 status/files，`VERIFICATION.md:1348-1367` / `rust/README.md:782-797` 与「未验证 / 已知缺口」列表都没提 `diff`，容易被读成「真站契约解析已整体修好」。**建议**：在两文档第十三轮段与缺口第一条各加一句「innerText 渲染丢 ```` ```diff ```` / ```` ``` ```` 围栏 → `parse_diff` 在真站必为 `None`（`output.diff` 字段空），body/status/files 正常」；Next 记「真站 diff：按渲染后 DOM 结构（`pre code` 文本 / `---`/`+++` 头）或改读 DOM 原始 markdown 解析」，需要时补一条渲染形态的 parse_diff 单测。
+
+2. **（低，裸 `ARTIFACT` 行误判会截断 body / 误取第一处）** `contract.rs:50-52` + `:54-65`：整行 trim 后忽略大小写等于 `ARTIFACT` 即认，且取文中**第一处**。两种现实边缘：(a) 模型正文写了一节标题「ARTIFACT」（渲染后同样是裸 `ARTIFACT` 行），后面再附真正的渲染契约（也是裸行）→ marker 落在正文标题上，`body` 被截短，`block` 从正文后半段开始，`parse_status` 还会走 `:86-95` 的 `block.to_ascii_uppercase().contains("DONE")` 兜底从正文里猜状态；(b) 回复以单行 `ARTIFACT` 结尾（最后一行无换行）→ `after == text.len()`，`block=""`，`body` 丢掉这个词、`status=Unknown`。现网风险不高的依据：`prompt.rs:14-22` 要求模型只在末尾附契约，且真站实测回复只有末尾一处 `ARTIFACT`。**建议**：对 `RENDERED_MARKER` 取**最后一处**匹配（或要求其后的 1–2 个非空行里有 `status:` / `files:` 才认），并补两条单测（正文标题 `ARTIFACT` + 尾部契约；结尾单行 `ARTIFACT`）。
+
+3. **（低，新测试的杀伤力与 CRLF 覆盖）** `graph_flow.rs:653-684` 的 3 条新测试里，只有 `parses_rendered_contract_without_markdown_markers`（`:653-669`）在旧实现（`HEAD` 的 `find_marker` 只认 `## ARTIFACT`）上会失败（实际得 `Unknown`、`body` 整段）；`bare_artifact_inside_a_sentence_is_not_a_marker`（`:671-676`）与 `real_marker_wins_over_a_bare_artifact_line_in_the_body`（`:678-684`）在旧实现上照样绿——它们是新实现的优先级/边界守卫，不是回归测试，文档写「+3 tests」没错，但别读成「3 条都钉住了这个 bug」。另外 `split_inclusive('\n')` 的行带 `\r`，`:57` `trim()` 会去掉、`:59` `after` 落在 `\r\n` 之后、`:35` `text[..start]` 也安全，CRLF 行为正确但全无单测。**建议**：加一条 `\r\n` 换行的渲染契约测试（`PONG\r\n\r\nARTIFACT\r\nstatus: DONE\r\nfiles: -`），如需防回归可在旧实现上确认第 1 条会红。
+
+4. **（低，假回复引用的三个数字没落在所引文件里）** `VERIFICATION.md:1367` 与 `rust/README.md:794-797` 把 `7627 ms`、`hasPong:false`、`页面 6 个气泡` 都挂在「证据存 `verify-shell/run20.muse-A.flake.json`」名下，但该 JSON（537 B）只有 `project / status / dispatches / bot{state,attempt,status,out} / events / eventTypes / artifacts`，没有 `elapsedMs`、`hasPong`、气泡计数；`state.json` 里 `startedAt == finishedAt`（冻结时间戳）也推不出 7627 ms；flake JSON mtime 21:17:29 晚于两绿跑（21:17:05 / 21:17:23），flake 项目目录为 21:16；`hasPong` 只在未留档输出的 `probe_threads.mjs:15` 里。**建议**：把 `elapsedMs` / `hasPong` / `bubbles` 补进 flake JSON（或文档注明这三个数来自当次终端回显、未单独落档），别把整句都标成 flake.json 证据。
+
+5. **（极低，第十二轮小节头与现留档轮次易混）** `VERIFICATION.md:1336` 开头仍写「（真壳第 4 次构建，主窗 CDP 55555）」，行尾才括注「当前留档是第十三轮复跑」（8 行 / 第 5 次构建 / 51183）；`run20.muse-A.out` / `-B.out` 已是 13 轮 8 行档。README `:765-768` 已把「7 lines then … now hold the Thirteenth-pass reruns, 8 lines」写清。**建议**（可选）：`VERIFICATION.md:1336` 改成「（第十二轮：第 4 次构建 / 55555 / 7 行；当前留档为第十三轮第 5 次构建 / 51183 / 8 行）」。
+
+### 未改 / 状态
+
+`REVIEW.md` 仅第一行 `reviewed-by` 注释改为 rev26 + 本 § 追加（python 二进制读写、纯 LF、写后复核 CR = 0）；未改 `VERIFICATION.md` / `rust/README.md` / `contract.rs` / `graph_flow.rs` / 其他任何文件或盘面，未 commit、未 stash；仅重跑了 `cargo test`（只读验证）与只读 `probe_bubble.mjs`。`git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M rust/README.md
+ M rust/crates/musedesk-core/src/contract.rs
+ M rust/crates/musedesk-core/tests/graph_flow.rs
+```
+
+### 主线程处理（rev26 之后，commit 前）
+
+6 条（1 中 / 4 低 / 1 极低）逐条处理，并按第 2 条收紧了实现、重编第 6 次构建、在真站重跑两个号：
+
+- **1（中，`parse_diff` 真站拿不到 diff）— 已记入文档缺口**：`VERIFICATION.md` 第十三轮加「已知未修：`parse_diff` 只认 ```diff 围栏，真站渲染丢围栏 → `output.diff` 为 `None`」，「未验证 / 已知缺口」第一条并存两条未修（假回复、diff）；`rust/README.md` Thirteenth pass 与 `Next` 也各写一条（修法：抽取脚本从 `<pre><code class="language-diff">` 还原围栏，或解析器加渲染态回退）。
+- **2（低，裸 `ARTIFACT` 取第一处会误切）— 已改代码 + 加测试**：`contract.rs::find_marker` 保持 `## ARTIFACT` 取第一处不变；回退改为 `marker_lines(text, RENDERED_MARKER)` 收集全部裸行，`.rev().find(|(_, after)| has_contract_fields(&text[*after..]))`——取**最后一处**且其后必须有 `status:` / `files:` 行（`has_contract_fields` 接受 `- ` 前缀与 `parse_status`/`parse_files` 认的大小写前缀）；句中的 `ARTIFACT`、正文里孤立一行无字段的 `ARTIFACT`、末尾单独一个 `ARTIFACT` 都不再算。新增测试 `bare_artifact_heading_without_contract_fields_is_not_a_marker`、`last_bare_artifact_with_fields_wins`、`crlf_rendered_contract_parses`。`cargo test -p musedesk-core --offline` 35 passed（原 29 + 6）；`cargo test -p musedesk-runtime --offline` 89 passed。
+- **3（低，测试性质说明）— 已改文档**：两文档写明 6 条新测试里只有 `parses_rendered_contract_without_markdown_markers` 在旧实现上会失败（回归），其余五条是边界/优先级守卫；CRLF 已补测试。
+- **4（低，flake 文件缺字段）— 已补**：`verify-shell/run20.muse-A.flake.json` 重写为两跑数组：`proj-1a2894b9521-0`（`elapsedMs 7627`，probe `hasPong:false, bcount:6`，注明该次探页输出当时未留档）与 `proj-1a2895336c2-0`（`elapsedMs 8117`，probe 指向 `probeA_after_flake.json`），`note` 说明 elapsed 来自驱动 stdout、hasPong/bcount 来自当时探页。
+- **5（极低，第十二轮小节头仍写第 4 次构建 / 55555）— 已注**：第十二轮开头注明「当时为第 4 次构建、主窗 CDP 55555；现在 `run20.*.out` 留档已被第十三轮复跑覆盖」。
+
+**重跑时的新证据（已写入两文档）**：第 6 次构建（`cargo build -p musedesk-desktop --offline` 1m06s；主窗 CDP 49389）muse-A 第一次又假回复（`proj-1a2895336c2-0`，8117 ms，返回旧气泡 `zmin20133…`、`status=unknown`），随后探页 `probeA_after_flake.json` 显示页面 5 个气泡、最后一个是 `PONG-P89 ARTIFACT status: DONE files: -`（`hasPong:true`）——**prompt 已发出且已被回复**，是回复抽取在真回复到达前拿旧气泡当了回复（此前第 5 次构建 `proj-1a2894b9521-0` 7627 ms 那次的探页 `hasPong:false` 只是当时回复尚未出现）。推断（未证实，文档如此写）：`open_new_side_chat` 连点 `hatch-chat-switcher-trigger` 最多 3 次把切换面板打开 → 气泡不可见 → `baseline = ""` → 面板关闭后旧气泡重新可见被当新回复。重试 muse-A 绿：`proj-1a28953d565-2` 10670 ms，contract `["done",1,"","done"]`，out `PONG-P89`；muse-B 绿：`proj-1a289535d67-1` 7621 ms，contract done，out `PONG-B89`；留档 `run20.muse-A.out` / `run20.muse-B.out`（各 8 行）现为这两跑。`VERIFICATION.md` / `rust/README.md` 仍 CRLF；本文件纯 LF（CR=0）。未 commit。

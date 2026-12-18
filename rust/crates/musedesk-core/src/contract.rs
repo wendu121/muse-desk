@@ -22,6 +22,10 @@ pub struct OutputContract {
 }
 
 const MARKER: &str = "## ARTIFACT";
+/// The same heading after a Markdown renderer flattened it: muse.ai renders `## ARTIFACT` to
+/// `<h2>ARTIFACT</h2>`, and the webview extractor reads `innerText`, which drops the `## ` prefix
+/// (and the `- ` bullets). Real-site replies therefore carry a bare `ARTIFACT` line.
+const RENDERED_MARKER: &str = "ARTIFACT";
 
 /// Parses the trailing output contract. Missing contract -> `status = Unknown`,
 /// `body = whole text`, no files, no diff.
@@ -44,16 +48,38 @@ pub fn parse_output_contract(text: &str) -> OutputContract {
 }
 
 fn find_marker(text: &str) -> Option<(usize, usize)> {
+    if let Some(m) = marker_lines(text, MARKER).into_iter().next() {
+        return Some(m);
+    }
+    // Rendered replies have no `## `: take the last bare `ARTIFACT` line whose block actually
+    // carries `status:` / `files:` so a body heading that happens to read `ARTIFACT` (or a
+    // trailing word on the last line) is not mistaken for the contract.
+    marker_lines(text, RENDERED_MARKER)
+        .into_iter()
+        .rev()
+        .find(|(_, after)| has_contract_fields(&text[*after..]))
+}
+
+fn marker_lines(text: &str, marker: &str) -> Vec<(usize, usize)> {
+    let mut hits = Vec::new();
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
-        if line.trim().eq_ignore_ascii_case(MARKER) {
-            let line_start = offset;
-            let after = offset + line.len();
-            return Some((line_start, after));
+        if line.trim().eq_ignore_ascii_case(marker) {
+            hits.push((offset, offset + line.len()));
         }
         offset += line.len();
     }
-    None
+    hits
+}
+
+fn has_contract_fields(block: &str) -> bool {
+    block.lines().any(|line| {
+        let l = line.trim().trim_start_matches('-').trim();
+        l.starts_with("status:")
+            || l.starts_with("Status:")
+            || l.starts_with("files:")
+            || l.starts_with("Files:")
+    })
 }
 
 fn parse_status(block: &str) -> ContractStatus {

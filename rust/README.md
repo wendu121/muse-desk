@@ -764,8 +764,8 @@ activate the account, create `real-bot-A` / `real-bot-B` bound to it, create a p
 non-empty (elapsed, reply text and the contract `output.status` are logged, not asserted); each
 run writes `run20.<account>.out`. Results: muse-A (`acct-1a28888b5ad-0`, wendy,
 `proj-1a289020880-2`) 16.77 s and muse-B (`acct-1a28888b60a-1`, haha, `proj-1a2890264df-3`)
-9.13 s, both `ASSERTIONS all passed` / `EXIT 0` (7 lines: `run20.muse-A.out`,
-`run20.muse-B.out`). Reply text was `PONG-P89` / `PONG-B89` plus `ARTIFACT\nstatus: DONE\nfiles:
+9.13 s, both `ASSERTIONS all passed` / `EXIT 0` (7 lines then: `run20.muse-A.out`,
+`run20.muse-B.out`; the archives now hold the Thirteenth-pass reruns, 8 lines with a `contract:` line). Reply text was `PONG-P89` / `PONG-B89` plus `ARTIFACT\nstatus: DONE\nfiles:
 -` — the model omitted the `## ` heading and `- ` bullet, so the contract parser recorded
 `runs.bot.output.status = "unknown"` (the node still finished `done` and passed the raw reply
 through to `out-1.md`). Proven on the live site: composer wait (page has a `textarea`), composer
@@ -779,6 +779,36 @@ reply selectors and real-site `bot_pool` / `merge_judge` / `subgraph` / concurre
 still unrun. An earlier pair of runs with the pre-patch driver (12.19 s / 18.32 s) was superseded
 by these reruns and its archives removed.
 
+Thirteenth pass (P8.11 — real-site contract parsing fix). The `output.status = unknown` seen in
+the Twelfth pass was not a model miss: muse.ai renders `## ARTIFACT` / `- status: DONE` to
+`<h2>ARTIFACT</h2>` + `<ul><li>status: DONE</li></ul>`, and the extractor reads `innerText`, so
+the reply arrives as `PONG-P89\n\nARTIFACT\nstatus: DONE\nfiles: -` (the mock echoes raw text,
+which is why local tests never saw it). `musedesk-core/src/contract.rs::find_marker` keeps the
+first `## ARTIFACT` line as before, and when there is none falls back to the **last** bare
+`ARTIFACT` line whose block actually carries a `status:` / `files:` line (`marker_lines` +
+`has_contract_fields`; a sentence mention, a body heading without fields, or a trailing
+`ARTIFACT` word do not count; CRLF works via `trim()`). +6 tests in
+`musedesk-core/tests/graph_flow.rs` (one regression — `parses_rendered_contract_without_markdown_markers`
+— plus five boundary guards); 35 core passed, 89 runtime passed. Two debug builds were made:
+build 5 (first-match fallback; main CDP 51183) gave `contract {"bot":["done",1,"","done"]}` on
+muse-A `proj-1a2894c6ab8-1` 9.13 s and muse-B `proj-1a2894caeee-2` 9.14 s; build 6 (tightened
+last-with-fields fallback; main CDP 49389) gave `done` on muse-A `proj-1a28953d565-2` 10.67 s and
+muse-B `proj-1a289535d67-1` 7.62 s — `bot-1.md` keeps the raw 40 B reply, `out-1.md` now holds
+only the body (`PONG-P89` / `PONG-B89`). Not fixed: `parse_diff` looks for ```diff fences that
+the rendered reply no longer has, so `output.diff` is `None` on the live site.
+
+Reproduced on the live site — **stale-bubble false reply (not fixed)**: on muse-A, the first run
+of build 5 (`proj-1a2894b9521-0`, 7.63 s) and of build 6 (`proj-1a2895336c2-0`, 8.12 s) both
+returned the old bubble `好，记下了：zmin20133 …` with `status=unknown`. A probe right after the
+second one (`verify-shell/probeA_after_flake.json`) shows 5 bubbles and the last is
+`PONG-P89 ARTIFACT status: DONE files: -` (`hasPong:true`): the prompt WAS sent and answered, but
+the reply was taken before the real answer arrived. Inferred (not proven): clicking
+`hatch-chat-switcher-trigger` up to 3 times in `open_new_side_chat` hides the bubbles, `baseline`
+reads `""`, and once the panel closes the old bubble counts as a new reply (two stable polls).
+Evidence for both runs: `verify-shell/run20.muse-A.flake.json` (elapsed from driver stdout,
+hasPong/bcount from the live probe). Next fix direction: require a non-empty baseline and/or
+confirm the prompt / a new bubble appeared before accepting a reply.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -787,11 +817,20 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site
-  `bot_chat` smoke ran on both (Twelfth pass, `run20_real_bot_chat.mjs`; contract status came back
-  `unknown` because the model's reply lacked `## ARTIFACT` / `- `). Still unrun on the live site:
-  whether `open_new_side_chat` opens a new side-chat panel, side-chat scroll / reply selectors,
-  `bot_pool` / `merge_judge` / `subgraph` / concurrency / cancel, and the contract block under a
-  real model beyond this single format miss.
+  `bot_chat` smoke runs on both (Twelfth/Thirteenth passes, `run20_real_bot_chat.mjs`) and the
+  contract now parses as `done` on the rendered reply. Still unrun on the live site: whether
+  `open_new_side_chat` opens a new side-chat panel, side-chat scroll / reply selectors,
+  `bot_pool` / `merge_judge` / `subgraph` / concurrency / cancel.
+- **Real-site false reply when the baseline is empty** (muse-A `proj-1a2894b9521-0`,
+  `proj-1a2895336c2-0`): the prompt is sent and answered, but the reply is read before the real
+  answer arrives — inferred: the chat-switcher panel opened by `open_new_side_chat` hides the
+  bubbles, `baseline = ""`, and the old bubble returning counts as a new reply (two stable
+  polls). Needs a non-empty baseline / "prompt or new bubble visible" guard in
+  `run_prompt_in_webview`.
+- **Rendered reply loses the ```diff fence**: `parse_output_contract` only finds a diff between
+  ```diff fences, which `innerText` drops, so `output.diff` is `None` on the live site; the
+  extractor would need to rebuild fences from the DOM (`<pre><code class="language-diff">`) or the
+  parser needs a rendered-diff fallback.
 - `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
   a real parallel mode needs per-account headless webviews (or a worker pool) — and note the shell
   now serialises webview turns **per account** (`account_turn_lock`, P8.5), so parallel workers
