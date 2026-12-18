@@ -1040,6 +1040,36 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 （`merge_judge.judgeBotId` 路径与 `subgraph` 多 sink 除外，见下；`human_gate` 不消耗 dispatch —— 批准项目的
 `dispatches=3` 由 `in` + `bot` + `out` 构成）。
 
+### 第三轮（P8.3）：阻塞步中途 pause / resume —— 第二个 `Executor` 并发跑同一个项目
+
+承接 rev12/rev13 记的缺口「`project_pause` 没有 `is_running` 守卫」。真壳实测证实了，而且比预想的严重。
+
+**修复前（构建 15:03 之前那版，CDP 63788，未改源码）**
+
+| 场景 | 项目 | 结果 |
+|---|---|---|
+| 阻塞步中途 `project_pause` | `proj-1a287f3a6a8-e` | 1.27s `invoke("project_pause")` **返回 ok / `status=paused`**（24ms），盘上 `state.json` 写成 `paused=true`、`events.jsonl` 追加 `project.paused`（ev 5）；但在途的 `project_start` 照跑 A→B 两个 webview turn（mock A `…221931`、B `…231205`），18.6s 结束后用自己内存里的 state 覆盖盘上：`paused=false` / `completed=true` / `dispatches=5`。**暂停被静默吞掉**，事件日志里 `project.paused` 夹在两次 dispatch 中间而结尾是 `project.completed`。 |
+| pause 后立刻 resume | `proj-1a287f467ab-10` | 1.24s pause 返回 `paused`，1.75s `project_resume` 建出第二个 `Executor`（从盘上的 paused 快照 `dispatches=0` 起跑）。**两个 Executor 同时跑同一个项目**：mock 收到 4 次发送 `["A","A","B","B"]`（2.07s 两次 A、9.47s/9.79s 两次 B）；`events.jsonl` 出现两份 `node.dispatched / node.completed / node.artifact / node.pool_worker` 和**两个 `project.completed`**（31 条）；两个命令都返回 `completed`；最终 `dispatches=5`（两份完整链 × 5 ≈ 10 次派发，记账被覆盖丢一半——`dispatches=5` 是盘上事实，10 为推算）。 |
+| 12 并发 `project_pause`（同进程同 pid） | `proj-1a287f41ef8-f` | 3 轮 × 12 全部 ok（36/36），没撞出 `atomic_write` 的 `tmp<pid>` 冲突（窗口太小，未复现；保留为理论风险，见缺口）。 |
+
+**修复（`rust/apps/desktop/src/bot_cmds.rs`）**
+
+- `RunningGuard::enter` → `RunningGuard::try_enter(project_id) -> Option<Self>`：在 `running_projects()` 的锁内 `insert`，返回 `false` 即 `None` —— 原子的「查并占」。
+- `run_project_step` 的闭包里 `let Some(_guard) = RunningGuard::try_enter(&project_id) else { return Err(STEP_BUSY.to_string()) };`（`STEP_BUSY = "项目正在运行：等当前步骤结束后再试"`）。`project_start / resume / pause / human_decision` 全走它：第二个 `Executor` 不会再被建出来，也就不会有两个写者。
+- `project_cancel`：保留 `is_running` 快路径；若正好在 `is_running` 检查与 `try_enter` 之间有步进来（`Err(STEP_BUSY)`），回落到「只报告盘上状态」的分支（flag 已落盘，在途步会在下一个检查点处理）。
+- 新单测 `bot_cmds::tests::running_guard_refuses_a_second_step_for_the_same_project`（`cargo test -p musedesk-desktop`：1 passed）：同项目第二次 `try_enter` 为 `None`、别的项目不受影响、Drop 后可再进。`ui_smoke` 仍 **135 passed**。
+
+**修复后（同一批真壳脚本，构建 15:03，CDP 53306）**
+
+| 场景 | 项目 | 结果 |
+|---|---|---|
+| 阻塞步中途 pause | `proj-1a287f7b4b1-1` | 1.26s pause 4ms 返回 `err="项目正在运行：等当前步骤结束后再试"`，盘上 `state.json` 未被动过（仍为 null）、events 4；随后正常跑完：`completed`、dispatches 5、15 events（无 `project.paused`）、mock A→B 两次 |
+| pause 后立刻 resume | `proj-1a287f75a92-0` | pause（1.25s）与 resume（1.76s）都被拒：`err="项目正在运行：等当前步骤结束后再试"`；mock 只收到 `["A","B"]` 2 次；15 events 只有一份 `project.completed`；`completed` / 5 dispatches |
+| 回归：运行中取消（`run4_cancel`） | `proj-1a287f80d62-2` | 1.25s 点 `#wb-cancel` → `cancelled`、dispatches 3、`in done / pool cancelled(attempt1) / merge、out cancelled(attempt0)`、`project.cancelled "3 node(s) stopped"`、flag 被消费 —— 与 P8.1 一致 |
+| 回归：闸门 pause/resume/approve（`run5_gate`） | `proj-1a287f8438c-3` | `waiting_human` → `paused`（+`project.paused`）→ `running`（+`project.resumed`）→ 批准 4.75s → `completed`、dispatches 3、14 events、`out-1.md` + `bot-1.md` —— 与 P8.2 一致 |
+
+对照判据 = 「同项目同时有几个 `Executor`」：修复前 `-e` 的 pause 写入 `paused=true` 后被在途步覆盖为 `completed`（2 次 mock 发送、1 份 `project.completed`），`-10` 是 4 次 mock 发送、两份 `project.completed`（两个 `Executor`）；修复后 `-1` / `-0` 的 pause、resume 均报错，2 次 mock 发送、一份 `project.completed`（一个 `Executor`）。
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
@@ -1048,8 +1078,10 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
   `invoke("project_human_decision", {approve:false})` 实测（见上表）。
 - `merge_judge.judgeBotId`（评审 Bot 走 webview）没在真壳跑：mock 回声尾巴的 `#<seq>` 会成为 `parse_choice`
   读到的第一个数字（`seq` 超过候选数就报错），需要 mock 支持可控的评审回复后才能稳定验证。
-- 没在阻塞步中途按暂停（UI 在 `wb.busy` 时本就禁用 pause）；`project_pause` 没有 `is_running` 守卫，
-  真要在 in-flight 步里并发暂停，会与在途 `Executor` 争写 `state.json`（与 rev11 记录的竞态同类）。
+- 阻塞步进行中 `pause / resume / human_decision` 不再静默生效，而是直接报错（`项目正在运行：等当前步骤结束后再试`，
+  P8.3 `RunningGuard::try_enter`）：没有 `pause.flag` 那种跨命令投递，步中暂停不会排队到下一个检查点。UI 在
+  `wb.busy` 时本来就禁用 pause/resume，所以按钮路径不受影响；错误只会出现在程序化调用或竞态下（`runStep` 的
+  `catch` 会 `alert`）。
 - `subgraph` 在真壳只跑过单 sink 子项目（多 sink 的 `{sinkId: out}` 聚合只在 `p7_kinds` 单测里覆盖）。
 - 单次阻塞步内的时间戳是冻结的：`bot_cmds.rs` 的 `run_project_step` 只取一次 `now_ms()`，`executor.rs` 全程复用
   `self.now`，所以同一步里 `events.ts` / `startedAt` / `finishedAt` / `completedAt` 都等于步开始时刻
@@ -1058,5 +1090,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 - 多账号仍是逐 worker 串行（先 A 后 B），没有同时驱动两个账号窗口的并发压测（焦点 / 回复 DOM 争用）。
 - 取消仍只在检查点生效（节点内无检查点）：真壳里 worker A 的 6s 回复等完才在 worker B 之前停下，符合设计。
 - 壳的启动环境要求（Bash 后台 + `--no-sandbox`）只在当前沙箱工具环境下验证过；`verify-shell/` 脚本在仓外，未入库。
-- 双击「取消」会并发发两次 `project_cancel`：`atomic_write` 的临时名固定为 `cancel.tmp<pid>`，同进程并发写同一路径
-  理论上可能让一次 `rename` 失败并弹 `alert`（后端取消幂等、`request_cancel` 先落 flag，暂未做按钮防抖）；见 REVIEW rev12 发现 1。
+- 双击「取消」会并发发两次 `project_cancel`；同一进程同 pid 并发写 `state.json / project.json / cache.json / cancel.flag`
+  时 `atomic_write` 的临时名固定为 `<name>.tmp<pid>`（两线程共用）。本轮 12 并发 `project_pause` × 3 轮（36 次）
+  没有撞出 `rename` 失败，窗口太小未复现；理论上同进程并发写仍可能让一次 `rename` 拿到 ENOENT 并弹 `alert`
+  （后端幂等、`request_cancel` 先落 flag，暂未做按钮防抖，也未改临时名）；见 REVIEW rev12 发现 1。

@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev13: p8.2-real-shell-kinds) -->
+<!-- reviewed-by: independent-subagent (rev14: p8.3-exclusive-steps) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -824,3 +824,61 @@ cargo check --locked --offline -p musedesk-desktop                 → EXIT=0  F
 5. **`human_gate` 不消耗 dispatch 未提**：文档写 `gate(attempt0)` 正确，但没提 `dispatches=3` 只由 `in + bot + out` 构成（gate 走 `AwaitHuman` 不计派发）。属既有计费口径，非必须补，仅作提示。
 
 无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / 其他文档；`git status --short` 与复审开始时一致（除 `REVIEW.md` 本节追加外，仍是 `VERIFICATION.md`、`rust/README.md` 两个未提交文件）。
+
+## § rev14 — P8.3（阻塞步独占守卫 RunningGuard::try_enter）复审
+
+**结论：PASS**（无阻断问题；1 条既有低危时序观察 + 2 条代码/测试 nit + 4 条文档 nit）
+
+### 范围
+
+未提交工作树 3 个文件（`git diff --numstat`：`VERIFICATION.md` +38/-4、`rust/README.md` +23/-8、`rust/apps/desktop/src/bot_cmds.rs` +72/-15）；`git status --short` 只有这三项；HEAD 仍是 `bedb70e`（P8.2）。`ui_smoke.mjs`、`crates/**`、`app.js`、`main.rs` 不在 diff 内（`project_start/resume/pause/cancel/human_decision` 早已全部注册在 `main.rs:469-473`）。改动 = `RunningGuard::enter` → `try_enter -> Option<Self>`（bot_cmds.rs:58-91）、`run_project_step` 闭包内 `let Some(_guard) = … else { return Err(STEP_BUSY…) }`（:426-433）、`project_cancel` 抽出 `disk_report` 闭包 + `Err(e) if e == STEP_BUSY` 回落（:502-525）、末尾 `#[cfg(test)] mod tests`（:528-551）；文档 = `VERIFICATION.md` 新增「### 第三轮（P8.3）…」小节（:1043-1071）+ 两条缺口 bullet 改写（:1081-1085、:1093-1097），`rust/README.md` 在 `### P8.1` 节插入 Third pass (P8.3) 段（:575-588）+ `### Next` 两条 bullet 改写（:607-618）。
+
+### 本轮独立执行 / 读盘
+
+- `node rust/scripts/ui_smoke.mjs` → **`135 passed, 0 failed, 135 total`**（EXIT=0），与文档「`ui_smoke` 仍 135 passed」一致。
+- `cargo test -p musedesk-desktop` → **`running 1 test … running_guard_refuses_a_second_step_for_the_same_project ... ok`；`1 passed; 0 failed`**（编译 4m40s，test profile；未改任何源文件）。
+- 只读盘：`%APPDATA%/com.musedesk.rust/workspace/projects/` 7 个项目目录 + `project.json / state.json / events.jsonl / artifacts`、`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort`、仓外 `verify-shell/events.jsonl`（mock 真 webview turn 日志）、`rust/target/debug/musedesk-desktop.exe` mtime（**15:03:37**，对应文档「构建 15:03」；`DevToolsActivePort` = **53306**、mtime 15:04:12 → 「修复后壳在 15:04 重启」成立；修复前项目 mtime 15:00:40–15:01:28 早于 15:03 的构建）。
+
+**7 个真壳项目逐盘核对**
+
+| 项目 | 盘上事实 | 与文档 |
+|---|---|---|
+| 修复前 `-1a287f3a6a8-e` 步中暂停 | `completed` / `dispatches=5` / `completedAt=1797577221881`；events **16** = …`node.dispatched`(pool) → **`project.paused`(ev5)** → `node.artifact/pool_worker ×2` → `node.completed` → merge → out → `project.completed`；mock 日志两条 A `1797577221931`、B `1797577231205` | 一致（「16 events」「`project.paused` 夹在两次 dispatch 之间」「A `…221931` / B `…231205`」逐值命中） |
+| 修复前 `-1a287f467ab-10` pause 后 resume | `completed` / `dispatches=5`；events **31** 条（含 **2× `project.completed`**、`project.paused`+`project.resumed`、重复的 `node.dispatched/node.completed/node.artifact/node.pool_worker`）；mock 日志 4 条 `[A,A,B,B]`：`…271300 / …273031 / …280544 / …280766`（Δ 2071ms / 9471ms / 9792ms） | 事实一致；**条数文档写「30 条」，盘上 31 条**（见文档 nit 1） |
+| 修复前 `-1a287f41ef8-f` 12 并发 pause ×3 | events 36 条全部 `project.paused`，`project.json` status `paused` / `dispatches=0`，`state.json` 全部 `idle` | 一致（36/36 确实落盘；无 `tmp<pid>` 冲突复现的说法也如实标了「窗口太小未复现、保留为理论风险」） |
+| 修复后 `-1a287f7b4b1-1` 步中暂停 | `completed` / `dispatches=5`；events **15** 条、**无 `project.paused`**、1× `project.completed`；runs `in/pool/merge/out` 全 `done(a1)`；mock 2 条 A `…487626` → B `…496876` | 一致 |
+| 修复后 `-1a287f75a92-0` pause+resume 被拒 | `completed` / `dispatches=5`；events **15** 条、无 `paused/resumed`、1× `project.completed`；mock 2 条 A `…465637` → B `…474460` | 一致 |
+| 回归 `-1a287f80d62-2` run4_cancel | `status=cancelled` / `dispatches=3`；runs `in done(a1)`、`pool cancelled(a1)`、`merge/out cancelled(a0)`；events 7 条 = 前 6 + `project.cancelled`；`cancel.flag` **不存在**（被消费）；mock 只有 1 条 A（pool B 前停下） | 一致 |
+| 回归 `-1a287f8438c-3` run5_gate | `completed` / `dispatches=3`；events **14** 条 = `… node.awaiting_human → project.paused → project.resumed → node.human_approved → bot → out → project.completed`；artifacts `bot-1.md` + `out-1.md`；runs `gate done(a0)` | 一致 |
+
+### 逐项核对
+
+**1. `try_enter` 原子性与 Drop（PASS）** — `try_enter` 在 `running_projects().lock()` 持有的同一作用域内做 `set.insert(...)` 并以其返回值决定 `None` / `Some`（bot_cmds.rs:73-81）：查与占在同一次加锁内完成，没有「先 `is_running` 再 `enter`」的窗口；失败分支 `return None` 前局部守卫 `set` 已被 drop（锁未泄出函数），失败路径不会留下半占用。poison 处理与 `is_running` / `Drop` 一致（`unwrap_or_else(|p| p.into_inner())`，bot_cmds.rs:54、76、88），锁内只有 `HashSet` 操作不会 panic，poison 只是兜底。`Drop` 按 `self.0` 移除（:84-91），且守卫绑定在 `spawn_blocking` 闭包体内（:431），`proj_load` / `bots_list` / `step` 任一 `?` 提前返回、或闭包 panic 展开，都会走 `Drop` 解锁；异步 future 被丢弃不影响在途阻塞步的占用（与原设计一致）。
+
+**2. 会建 `Executor` 的入口是否遗漏（PASS）** — `grep Executor::new`：`apps/desktop/src/**` 只有两处 —— `run_project_step` 的 :436（守卫之后）与 `project_cancel` 的 `disk_report` :507。`disk_report` 里 `Executor::new` 只做 `load_state / read_events / load_cache`（executor.rs:158-181，全是读盘），随后 `report_of` 只读内存字段，**不调 `advance/chain/start/cancel`，不写 `state.json / events.jsonl / cache.json`**，故不是第二个写者（`store.clone()` 传入仅因 `Executor::new` 取值；`Clone` 只是路径拷贝）。`project_start / resume / pause / human_decision`（:448-484）与 `project_cancel` 的「无步在跑」分支（:515）全部经 `run_project_step`。`subgraph` 的 `Executor::nested` 在 runtime 内部 `persist=false`，不落子项目盘，不属于命令入口。无遗漏。
+
+**3. `project_cancel` 回落分支（PASS，1 条 nit）** — `disk_report` 闭包按参数借用 `&AppHandle / &Store / &str`，不捕获外层变量，`emit_report(app, …)` + `Ok(report)`（:504-511）；`is_running` 快路径（:512-514）保留。`Err(e) if e == STEP_BUSY => disk_report(...)`（:523）只拦 `STEP_BUSY`，其余 `Err(e) => Err(e)`（:524）原样上抛，**不会吞别的错误**；`run_project_step` 的 `map_err(|e| e.to_string())??`（:442）让 `STEP_BUSY` 逐字透传，`String == &str` 可比较且与生产端共用同一 `const`（:60、:432）。`request_cancel` 在两次尝试之前已落 flag（:502），故两条路径都保证 flag 已写。语义正确。（字符串哨兵比类型化哨兵脆一点，见 nit 1。）
+
+**4. 新单测有效性（PASS，1 条 nit）** — `cargo test -p musedesk-desktop` 独立复跑通过（1 passed，0.00s）。测试用 `proj-guard-test-a / -b` 两个不与真实项目冲突的 id；`#[cfg(test)] mod tests` 是本 crate 唯一 `#[test]`（`grep "#\[test\]" apps/desktop/src` 只命中 bot_cmds.rs:532），cargo 同进程多线程跑测试时没有第二个测试碰 `running_projects()`，故**不会因全局 static 互相污染**；断言中途 panic 也会经展开 `Drop` 清掉 `first` / `other`。覆盖了「第二次拒绝 / 别的项目不受影响 / Drop 后可再进」三点。小缺口：第二次 `try_enter` 返回 `None` 后没有立刻再断言 `is_running(id) == true`（若错误实现把已有占用删掉，现有断言仍会通过），见 nit 2。
+
+**5. `STEP_BUSY` 到前端与 `wb.busy` 禁用逻辑（PASS）** — `runStep`（app.js:1058-1076）在 `try/catch` 里 `alert(String(e))`：Tauri 命令返回 `Result<_, String>` 时 `invoke` rejection 就是该字符串，弹窗显示「项目正在运行：等当前步骤结束后再试」，随后 `wb.busy = false` 并 `loadProjectData / renderProject` 刷新，UI 能自愈，可接受。按钮侧：`start.disabled = wb.busy || !notStarted || st==="cancelled"`、`pause.disabled = wb.busy || st!=="running"`、`resume.disabled = wb.busy || st!=="paused"`、`cancelBtn.disabled = !(wb.busy || st==="running" || st==="paused")`（app.js:841-847）——阻塞步期间 `wb.busy=true` 三键全禁，`#wb-cancel` 保留可点且 handler 绕过 `runStep`、`!wb.busy` 时才采纳回包（:1269-1284），与后端「阻塞步中 pause/resume 报 STEP_BUSY、cancel 走 flag」完全一致；节点卡上的「批准/驳回」按钮虽未单独 disabled，但走 `runStep` 且入口 `if (wb.busy) return`（:1059）兜底，不会触发。`project_cancel` 的 `disk_report` 在 `is_running` 时照旧 `emit("project-changed")`，对 `wb.busy=true` 的前端无副作用（`runStep` 返回早退、cancel handler 只在 `!wb.busy` 采纳）。
+
+**6. 文档 vs 实测盘面（PASS，4 条 nit）** — 上表 7 项逐值命中（事件条数 / 事件顺序 / 状态 / dispatches / artifacts / mock ts / `cancel.flag` 消费 / exe 与 CDP 端口时间线）；「12 并发 ×3 轮 36/36 无 tmp 冲突」如实标为「窗口太小、未复现、保留为理论风险」，没有把未复现说成已排除；修复前后的判据（same project 同时有几个 Executor）在盘上与 mock 日志上都可复核：修复前 `-e` 有 `project.paused` 被覆盖、`-10` 有两份 `project.completed` 与 4 条 mock 发送，修复后两个项目各 15 events / 1 份 `project.completed` / 2 条 mock 发送。文档未把没跑过的说成跑过。可改的小处见文档 nit。
+
+### 新发现问题（非阻断）
+
+1. **（低，既有，非本轮引入）`project_cancel` 的最后一段窗口可能留下未被消费的 `cancel.flag`**：`Executor::advance` 在 `chain` 结束后于 :343 `clear_cancel`，再 `save_project / save_state / save_cache` 才返回并释放守卫。若 `request_cancel` 的 `atomic_write(cancel.flag)` 恰好落在这几毫秒内（`clear_cancel` 之后、闭包返回之前），flag 会留在盘上，本次步已无检查点可消费它；下一次对该项目的 `advance`（需图编辑清掉 `state.json` 才会真跑）会在第一个 `RunNode` 检查点 `poll_cancel` 立即自取消。这正是 `executor.rs:337-341` 注释里写到的「a leftover flag would cancel the next run (e.g. after a graph edit cleared state.json)」。P8.3 的 `STEP_BUSY` 回落假定「在途步会在下一个检查点处理」，对绝大多数时刻成立，唯独这个末端窗口例外；属既有窗口（原 `is_running` 快路径同样存在），不影响本轮结论，仅记录。若要收紧：`project_cancel` 在 `STEP_BUSY` 回落后（或任一路径）不改；更根本的是 `advance` 把 `clear_cancel` 挪到 `save_*` 之后或与守卫释放同序。
+
+### 代码 / 测试 nit
+
+1. **`STEP_BUSY` 用显示字符串当错误码比较**（bot_cmds.rs:60、523）：生产/消费共用同一 `const`，且 `proj_load / bots_list / step` 的错误不会逐字等于这句中文，实际安全；但把控制流转折绑在面向用户的文案上，日后改文案或做 i18n 容易漏改。可考虑 `enum StepError { Busy, Other(String) }` 或至少加注释「勿改文案/改则同步 `project_cancel` 匹配」。
+2. **单测可再钉一条**（bot_cmds.rs:538-541）：第二次 `try_enter(id)` 返回 `None` 后补 `assert!(is_running(id))`，才能证明「失败的占用不破坏既有占用」；目前把 `assert!(!is_running(id))` 放在 `drop(first)` 之后，错误实现（`None` 分支误删）也能通过该断言。
+
+### 文档 nit
+
+1. **`VERIFICATION.md:1052` 的「（30 条）」与盘上不符**：`proj-1a287f467ab-10/events.jsonl` 实为 **31** 行（31 条事件），应为「31 条」。同句「实际跑了 10 次派发」是「两份完整链 × 5」的推算，可加「≈」或注明为推算（盘上 `dispatches=5` 是事实）。
+2. **`rust/README.md:487-491` 的设计描述已过期**：仍写「`RunningGuard` entering/leaving in `run_project_step`」「when `is_running(project_id)` it **only** drops the flag … otherwise it runs `run_project_step`」，没有提 `try_enter` 的独占拒绝与 `STEP_BUSY` 回落。Third pass 段把行为讲对了，但这条架构 bullet 建议同步补一句（例如「steps are exclusive via `try_enter`；`project_cancel` 在 `is_running` 或 `STEP_BUSY` 时都只报盘上状态」）。
+3. **`VERIFICATION.md:1049-1051` 修复前表里「pause 写入 `paused=true`、4 次 mock 发送、两份 `project.completed`」是把 `-e` 与 `-10` 两个项目的事实并到一句**（`-e` 只有 1 份 `project.completed`、2 次发送），读起来像单个项目；建议像表格那样各自归属，或句首写「两例合起来」。
+4. **`rust/README.md:575` 的 Third pass 段与 `### P8.1` 标题的从属**：P8.2 的 rev13 nit 3 已提过没有独立小节标题，本轮 P8.3 也继续挂在 `### P8.1 / P8.2` 节里，可一并给 `Second/Third pass` 各自加一行小标题或把节标题改成 `### P8.1 / P8.2 / P8.3`。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md`；`git status --short` 与复审开始时一致（除 `REVIEW.md` 外仍是 `VERIFICATION.md`、`rust/README.md`、`rust/apps/desktop/src/bot_cmds.rs` 三个未提交文件）。

@@ -55,15 +55,30 @@ fn is_running(project_id: &str) -> bool {
     set.contains(project_id)
 }
 
+/// Returned by `run_project_step` when another step is already in flight for the same project.
+/// `project_cancel` matches on this exact string to fall back to the "flag only" path — keep the
+/// wording in step with `project_cancel` if it ever changes.
+const STEP_BUSY: &str = "项目正在运行：等当前步骤结束后再试";
+
 struct RunningGuard(String);
 
 impl RunningGuard {
-    fn enter(project_id: &str) -> Self {
+    /// Atomically registers `project_id` as busy; `None` when a step is already in flight for it.
+    ///
+    /// A second `Executor` built from the same `state.json` would run the graph a second time
+    /// underneath the first one: `chain` has no cross-process lock, so both write `state.json`,
+    /// `events.jsonl` and `artifacts/` and both dispatch the same webview accounts. That is what
+    /// `pause` followed by `resume` during a `bot_pool` step used to do (4 webview turns for a
+    /// 2-worker pool, duplicated `project.completed`). `project_cancel` already avoided building
+    /// a second executor by checking `is_running`; every other step now goes through this guard.
+    fn try_enter(project_id: &str) -> Option<Self> {
         let mut set = running_projects()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        set.insert(project_id.to_string());
-        Self(project_id.to_string())
+        if !set.insert(project_id.to_string()) {
+            return None;
+        }
+        Some(Self(project_id.to_string()))
     }
 }
 
@@ -393,7 +408,9 @@ fn emit_report(app: &AppHandle, report: &ProjectRunReport) {
 }
 
 /// Loads the project + bots, builds an `Executor` (which reloads `state.json` / `cache.json`)
-/// and applies `step` on a blocking thread.
+/// and applies `step` on a blocking thread. Steps are exclusive per project: when another step
+/// is already in flight for the same project this fails with `STEP_BUSY` instead of building a
+/// second `Executor` over the same `state.json` (see `RunningGuard::try_enter`).
 async fn run_project_step<F>(
     app: AppHandle,
     project_id: String,
@@ -409,8 +426,12 @@ where
     let handle = app.clone();
     let report = tauri::async_runtime::spawn_blocking(move || -> Result<ProjectRunReport, String> {
         // the guard lives on the blocking task, not on the async future: it is released exactly
-        // when the executor stops (a dropped future must not unregister a still-running step)
-        let _guard = RunningGuard::enter(&project_id);
+        // when the executor stops (a dropped future must not unregister a still-running step).
+        // `try_enter` is the one atomic check-and-claim: a second step for the same project is
+        // refused here instead of building a second `Executor` over the same `state.json`.
+        let Some(_guard) = RunningGuard::try_enter(&project_id) else {
+            return Err(STEP_BUSY.to_string());
+        };
         let project = proj_load(&store, &project_id)?;
         let bots = bots_list(&store)?;
         let mut exec = Executor::new(store, project, bots);
@@ -480,15 +501,56 @@ pub async fn project_cancel(
         Store::new(state.app_data_dir.join("workspace"))
     };
     store.request_cancel(&project_id).map_err(|e| e.to_string())?;
-    if is_running(&project_id) {
-        // the flag is the whole request; report what is on disk (the in-flight step will emit
-        // its own `project-changed` when it stops)
-        let project = proj_load(&store, &project_id)?;
-        let bots = bots_list(&store)?;
-        let exec = Executor::new(store, project, bots);
+    // report what is persisted on disk: the flag is the whole request while a step is in flight
+    let disk_report = |app: &AppHandle, store: &Store, project_id: &str| -> Result<ProjectRunReport, String> {
+        let project = proj_load(store, project_id)?;
+        let bots = bots_list(store)?;
+        let exec = Executor::new(store.clone(), project, bots);
         let report = report_of(&exec);
-        emit_report(&app, &report);
-        return Ok(report);
+        emit_report(app, &report);
+        Ok(report)
+    };
+    if is_running(&project_id) {
+        return disk_report(&app, &store, &project_id);
     }
-    run_project_step(app, project_id, |exec, runner, now| exec.cancel(now, runner)).await
+    match run_project_step(app.clone(), project_id.clone(), |exec, runner, now| {
+        exec.cancel(now, runner)
+    })
+    .await
+    {
+        Ok(report) => Ok(report),
+        // a step entered the guard between the `is_running` check above and `try_enter`:
+        // the flag is already on disk, so the in-flight step will apply it at its next checkpoint
+        Err(e) if e == STEP_BUSY => disk_report(&app, &store, &project_id),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_guard_refuses_a_second_step_for_the_same_project() {
+        let id = "proj-guard-test-a";
+        let first = RunningGuard::try_enter(id);
+        assert!(first.is_some());
+        assert!(is_running(id));
+        assert!(
+            RunningGuard::try_enter(id).is_none(),
+            "a second step for the same project must be refused"
+        );
+        assert!(
+            is_running(id),
+            "a refused step must not clear the existing claim"
+        );
+        let other = RunningGuard::try_enter("proj-guard-test-b");
+        assert!(other.is_some(), "another project is unaffected");
+        drop(first);
+        assert!(!is_running(id));
+        assert!(
+            RunningGuard::try_enter(id).is_some(),
+            "the guard must be released on drop"
+        );
+    }
 }

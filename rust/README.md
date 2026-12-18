@@ -484,11 +484,15 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - Accounting: `Fanout` still charges `planned - 1` up front (F5: a mid-loop failure must not skip
     the bookkeeping) and a cancelled node does **not** refund dispatches — a 3-worker pool
     cancelled after worker 1 reports `dispatches = in 1 + pool 1 + extra 2 = 4`.
-  - Desktop shell: `bot_cmds.rs` keeps `running_projects()` (`Mutex<HashSet<String>>`) with a
-    `RunningGuard` entering/leaving in `run_project_step`. `project_cancel` first drops
-    `cancel.flag`; when `is_running(project_id)` it **only** drops the flag and reports the state
-    on disk (no second `Executor` writing `state.json` underneath the live one); otherwise it runs
-    `run_project_step(… exec.cancel(…)`. Registered in `main.rs`.
+  - Desktop shell: `bot_cmds.rs` keeps `running_projects()` (`Mutex<HashSet<String>>`); steps are
+    exclusive per project — `run_project_step` claims the id with `RunningGuard::try_enter`
+    (check-and-insert under one lock) and fails with `STEP_BUSY` (`项目正在运行：等当前步骤结束后再试`)
+    instead of building a second `Executor` over the same `state.json` (P8.3; see the Third pass
+    below). `project_cancel` first drops `cancel.flag`; when `is_running(project_id)` — or when
+    `run_project_step` comes back with `STEP_BUSY`, i.e. a step entered between the check and the
+    claim — it **only** reports the state on disk (no second `Executor` writing `state.json`
+    underneath the live one); otherwise it runs `run_project_step(… exec.cancel(…)`. Registered in
+    `main.rs`.
   - UI: `#wb-cancel`（取消）with `disabled = !(wb.busy || st === "running" || st === "paused")`
     (P8 shipped it as `st !== "running" && st !== "paused"`; the real shell showed that a blocking
     step leaves `project.status` at its pre-step value — `idle` for a fresh `project_start` — while
@@ -527,7 +531,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
-### P8.1 / P8.2 — real-shell end-to-end (Tauri 2 window + WebView2)
+### P8.1 / P8.2 / P8.3 — real-shell end-to-end (Tauri 2 window + WebView2)
 
 Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
 mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
@@ -571,8 +575,20 @@ the executor surface, driven through the real workbench buttons:
 - All 14 node kinds now have a `done` instance in a real-shell project. Not exercised in the shell:
   the 驳回 *button* (it opens `window.prompt`, which would block the automation),
   `merge_judge.judgeBotId` (the mock's `#<seq>` suffix is the first number `parse_choice` sees),
-  pause while a blocking step is in flight (the UI disables pause while `wb.busy`), and a
-  `subgraph` child with more than one sink.
+  and a `subgraph` child with more than one sink.
+
+Third pass (P8.3 — a step is now exclusive per project; `ui_smoke` still 135, `cargo test -p
+musedesk-desktop` 1 passed). The real shell reproduced the missing `is_running` guard on
+`project_pause` / `project_resume`: a `pause` 1.2s into a `bot_pool` step returned `paused` and
+wrote `state.json` / `project.paused`, then the in-flight step overwrote it with `completed`; a
+`pause` then `resume` pair built a second `Executor` over the same paused snapshot, so both ran
+the pool (mock saw `A,A,B,B`, `events.jsonl` got two `project.completed`, dispatches accounted
+once). Fix: `RunningGuard::try_enter` is an atomic check-and-claim inside `run_project_step`;
+`project_start / resume / pause / human_decision` now fail with `项目正在运行：等当前步骤结束后再试`
+(STEP_BUSY) while another step is in flight for that project, and `project_cancel` falls back to
+its "cancel.flag only" path on that error. After the fix the same scripts show pause/resume
+refused, 2 mock sends, one `project.completed`; cancel mid-run and gate pause/resume/approve
+regressions unchanged.
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
@@ -592,14 +608,17 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `REPLY_TIMEOUT_MS = 240s` on the webview path — runs to completion, and a `subgraph` child runs
   to completion before the parent stops. Cancel takes effect before the next dispatch and between
   `bot_pool` workers; those nodes are then marked `Cancelled` with their partial work dropped.
-- `state.json` has no lock (single-writer by convention: one command at a time; `project_cancel`
-  avoids writing while a step is in flight), `cache.json` / `events.jsonl` are unbounded, and there
-  is no retry backoff.
+- `state.json` has no file lock: steps are exclusive per project inside the desktop process
+  (`RunningGuard::try_enter`), but `pause / resume / human_decision` arriving during a blocking
+  step are refused with `STEP_BUSY` instead of being queued (there is no `pause.flag` like
+  `cancel.flag`), and `atomic_write` still uses a fixed `<name>.tmp<pid>` temp name, so concurrent
+  same-pid writers could in theory collide on `rename`. `cache.json` / `events.jsonl` are
+  unbounded, and there is no retry backoff.
 - Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
-  The 驳回 button, `merge_judge.judgeBotId`, a multi-sink `subgraph` child, pause mid-step and
-  concurrent two-account stress were not run in a real shell window; the pool is still sequential.
-  One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
+  The 驳回 button, `merge_judge.judgeBotId` and a multi-sink `subgraph` child were not run in a
+  real shell window; concurrent two-account stress is not covered either (the pool is still
+  sequential). One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
   `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
   measure per-node wall time.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
