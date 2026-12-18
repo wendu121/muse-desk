@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev18: p8.7-subgraph-multi-sink) -->
+<!-- reviewed-by: independent-subagent (rev19: p8.8-merge-judge-edges) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1089,3 +1089,77 @@ HEAD `9f4cee9`（P8.6）；`git status --short` 为 ` M VERIFICATION.md`、` M r
 - **nit 3（未修，留 nit）** — `run15_subgraph_multisink.mjs` 仍无退出码断言（`done:false` / 子目录变化也照打 `final` 写 `run15.out`）；本次实跑 `done:true` 且盘面三方吻合。
 
 （此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/run15_subgraph_multisink.mjs` 注释。）
+
+## § rev19 — P8.8（`merge_judge` 异常分支：不可解析 / 单候选 / 禁用评审 / 11 候选）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；7 条非阻断：中间重跑 `-f` 未入文档且 mock 计数只算最终一跑、`{seq}` 字母来源里 N 页张冠李戴、单候选候选块只举了 B1 的 `#15`、缺口列表「多个数字」的覆盖说法不成立、`run16` 脚本无断言且等待循环不校验结束、`mock_muse.py` docstring 与实现不符、"真实站点不会逐字重复" 是未验证推断）
+
+### 范围
+
+HEAD `9c4856e`（P8.7，2026-12-18 16:09:15 +0800）；`git status --short` 为 ` M VERIFICATION.md`、` M rust/README.md`（`git diff --stat`：`2 files changed, 65 insertions(+), 7 deletions(-)`）；产品源码 / 测试 / UI / `rust/scripts/**` 零 diff，`rust/target/debug/musedesk-desktop.exe` mtime `15:42:09`（早于 HEAD 提交与 16:23 起的运行）→ **未重编**属实。仓外 `verify-shell/`：`mock_muse.py` mtime 16:25:07（`{seq}`）、`run16_judge_abnormal.mjs` 16:30:33、`run16.out` 16:31:44、`events.jsonl` 16:31:39。本轮只改 `REVIEW.md`。
+
+**独立执行**
+
+- `git diff` 逐行核对两份文档：`VERIFICATION.md` 新增「### 第八轮（P8.8）…」整段（表 6 行 + 候选块 + mock 计数 + baseline 发现）与缺口列表两处（重写 `merge_judge` 条目、新增 baseline 条目）；`rust/README.md` 标题 `:534` 加 `/ P8.8`、`:644-660` 新增 `Eighth pass (P8.8 …)`、`:690-700` `### Next` 缺口段同步（`unknown judgeBotId` 改 unit-only、`merge_judge` edges 移入已跑、补 baseline 说明）。无其它改动。
+- `cargo test -p musedesk-runtime --test p7_kinds --offline --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → `running 13 tests` / `test result: ok. 13 passed; 0 failed; 0 ignored`（0.48s），含 `judge_bot_picks_a_candidate_by_number ... ok`。
+- 盘面：`%APPDATA%/com.musedesk.rust/workspace/projects/` 下本轮 8 个目录（`-e`、`-f`、`-10`…`-15`），逐个读 `project.json` / `state.json` / `events.jsonl` / `artifacts/`；`verify-shell/events.jsonl` **65 行**（本轮前 44 行，见发现 1）。
+- CDP `http://127.0.0.1:64598/json` → 仅 1 个 target `('page', 'MuseDesk', 'http://tauri.localhost/')`。
+
+### 盘面逐值核对（PASS）
+
+| 项 | 盘上事实 | 与文档 |
+|---|---|---|
+| A `proj-1a288464b03-10` | `status=failed`、`dispatches=5`、`maxDispatches=24`；runs `in done/1`、`pool done/1 (ok=2,failed=0)`、`judge failed/2 error="merge_judge judge: judge bot bot-1a2883f5ce9-0 did not name a candidate number (1..=2): \"not-a-number-g\""`、`out skipped/0`；**16 events**：`node.retrying` `…(1..=2): "not-a-number-e"` → `node.artifact judge-2.md` → `node.failed` `…(1..=2): "not-a-number-g"` → `node.skipped out` → `project.failed`；artifacts `judge-1.md` 14B=`not-a-number-e`、`judge-2.md` 14B=`not-a-number-g`、2 份 pool 产物（125B/124B） | 一致（19.0s = `elapsedMs 18994`） |
+| B1 `proj-1a2884695b2-11` | `failed`、`dispatches=4`；`judge failed/2` `…(1..=1): "2-c"`；**14 events**（`node.retrying` `"2-a"` → `node.failed` `"2-c"` → `node.skipped out`）；`judge-1.md`=`2-a`、`judge-2.md`=`2-c`、1 份 pool 产物 | 一致（15.2s = 15242） |
+| B2 `proj-1a28846d191-12` | `completed`、`dispatches=4`、`completedAt` 有值；`judge done/1` output 逐键 = `{"choice":1,"judge":"bot-1a2883f5cfc-1","keywords":[],"out":"… #17","score":0,"scores":[{"botId":"bot-1a287a847d3-0","choice":1,"score":0}]}`；**13 events** 以 `project.completed` 收尾；`judge-1.md` 1B=`1`、`out-1.md` 125B = A 回声 `#17`、1 份 pool 产物 | 一致（10.8s = 10829） |
+| C `proj-1a28846fc69-13` | `failed`、`dispatches=4`；`judge failed/1 error="merge_judge judge: judge bot bot-1a28808fb6d-0 is disabled"`、**无 `node.retrying`**；**13 events**；artifacts 仅 2 份 pool 产物；`run16.out` `restored J: {"id":"bot-1a28808fb6d-0","enabled":true}` | 一致（9.7s = 9737；表格未写 events 数，盘上 13） |
+| D1 `proj-1a2884722c4-14` | `completed`、`dispatches=3`；`judge done/1` `choice:2`、`out:"b"`、`scores` 11 项 `botId:""`/`choice:1..11`/`score:0`；`t` output `["a".."k"]`；**10 events**；`judge-1.md` 3B=`2-a`、`out-1.md` 1B=`b` | 一致（5.7s = 5668） |
+| D2 `proj-1a288473932-15` | `completed`、`dispatches=3`；`judge done/1` `choice:11`、`out:"k"`、`scores` 11 项；**10 events**；`judge-1.md` 2B=`11`、`out-1.md` 1B=`k` | 一致（5.7s = 5663） |
+| 首跑 `proj-1a2883f5d18-e` | `failed`、`dispatches=5`；`judge failed/2`、`error="等待「mock-K」回复超时（240s）"`；**15 events**（`node.retrying` `…(1..=2): "not-a-number"` → `node.failed` 超时）；artifacts 仅 `judge-1.md` 12B=`not-a-number` + 2 份 pool 产物，**无 `judge-2.md`** | 一致 |
+| 中间重跑 `proj-1a288439b90-f` | `failed`、`dispatches=5`；**16 events**；`node.retrying` `…(1..=2): "not-a-number-a"` → `node.failed` `…(1..=2): "not-a-number-c"`；`judge-1.md`=`not-a-number-a`、`judge-2.md`=`not-a-number-c`；K 页全新（字母从 a 起） | 文档未提（见发现 1） |
+| mock `events.jsonl` | 65 行；本轮前 44 行（A 27 / B 16 / J 1）→ 现 A 33 / B 20 / J 2 / K 6 / N 2 / L 1 / M 1 | tag 总数一致；「本轮新发送 13 次」只对最终一跑（见发现 1） |
+| 候选块 prompt（实录） | L：`1. [bot-1a287a847d3-0] [A] echo:… #17` + `…（1 到 1 之间的一个整数）…`；N：同形但 `#15`；J/M：`1. [-] a` … `11. [-] k` + `…（1 到 11 之间的一个整数）…` | 一致（`#15/#17` 细节见发现 3） |
+
+### 逐项核对
+
+1. **改动范围与文档内容（PASS）** — 只有 `VERIFICATION.md` / `rust/README.md` 两份文档有 diff（`git diff --stat` 2 files），无源码 / 测试 / `ui_smoke` 改动；README 自述「no source change, no rebuild, `ui_smoke` not re-run / still 135」与 exe mtime / 前文 135 一致。表格 6 行的项目 id、状态、耗时、dispatches、events 数、错误串、artifacts 内容逐值对盘全部吻合（见上表）；`-e` 段落的 5 项数字（failed / 5 dispatches / attempt 2 / 15 events / 无 `judge-2.md`）也全部成立。缺口列表两处（重写 `merge_judge`、新增 baseline）事实成立，唯「多个数字」一句的覆盖说法不成立（发现 4）。
+
+2. **六个项目盘面（PASS）** — 见上表。`dispatches` 记账与源码一致：`graph.rs:509` 每次入队派发 `st.dispatches += 1`；`graph.rs:735-776` retryable 且 `attempt < max_attempts` 时 `attempt += 1` 并 `st.dispatches += 1`（发 `node.retrying`），config 失败走 `:760-769` 直接 `Failed`（attempt 1、无 retry）；`executor.rs:1160-1174` 池子 `extra = planned.saturating_sub(1)` 在循环**前**用 `Fanout` 记账（`graph.rs:683-688` 只加 `dispatches`）。于是 A = in1 + pool1 + extra1 + judge2 = **5**；B1 = in1 + pool1 + extra0 + judge2 = **4**；B2 = in1 + pool1 + judge1 + out1 = **4**；C = in1 + pool1 + extra1 + judge1 = **4**；D1/D2 = t1 + judge1 + out1 = **3**；`out` 被 `skipped` 不计。六个项目全部对得上。
+
+3. **mock 次数与 prompt 块（PASS，2 处文档细节见发现 1/3）** — 65 行按 tag 计数 A 33 / B 20 / J 2 / K 6 / N 2 / L 1 / M 1，与文档所列总数一致；最终一跑的 13 次（A4 / B2 / K2 / N2 / L1 / J1 / M1）与六场景 turn 数逐项吻合（A 场景 A、B 各 1 + K 2；B1 A 1 + N 2；B2 A 1 + L 1；C A、B 各 1 + J 0；D1 J 1；D2 M 1）。候选块逐字核对：单候选 `1. [bot-1a287a847d3-0] [A] echo:…` + `只回复入选候选的编号（1 到 1 之间的一个整数），不要解释。`；11 候选 `1. [-] a` … `11. [-] k` + `…（1 到 11 之间的一个整数）…`，与 `executor.rs:935-942`（空 botId 渲染成 `-`）一致。
+
+4. **`run16_judge_abnormal.mjs` 与 `run16.out`（PASS；无断言见发现 5）** — 真点按钮：`:88` `document.getElementById("wb-start").click()`（`#wb-start` handler → `runStep("project_start")`），不是直接 invoke `project_start`；`create_project` 后才 `refreshWorkbench / selectProject / switchTab`。等待循环（`:91-97`）`!busy && status ∉ {idle, running}` 才 break：点击后 250ms 内即使还没置 `busy`，`status==="idle"` 也会继续等，不会假阳性；六场景实跑状态迁移 `busy:true/idle → busy:false/completed|failed` 与盘面 pids 一一对应，`elapsedMs` 与文档秒数一致。`connect(port)` 默认 `match="tauri.localhost"` + title 回退 `=== "MuseDesk"`：64598 上 `/json` 只有主窗口一个 target（`title="MuseDesk"`, `url="http://tauri.localhost/"`），mock 页标题是 `mock-muse <tag>`，不会误命中，不影响结论。文件头注释（`:1-11`）与实际脚本正文（账号 / URL / 六个场景 / 断言对象）一致。缺陷：脚本恒退出 0、无任何断言、60s 上限后不检查 `busy`（见发现 5）。
+
+5. **源码侧陈述（PASS）** — baseline：`bot_cmds.rs:314` `let baseline = last_reply(&win).await.unwrap_or_default();`，`:325` `if current.is_empty() || current == baseline { stable = 0 }`，超时分支 `:340-345` `if candidate.is_empty() → Err("等待「{name}」回复超时（240s）")`，与文档引用的行号 / 行为逐字一致；`-e` 盘上 `error=等待「mock-K」回复超时（240s）`、只有 `judge-1.md` 也吻合（K 两次发送 ts 16:23:15 / 16:23:19，间隔 4.7s ≈ 1.5s×2 稳定轮询 + 回复延迟，之后 240s 才超时）。`parse_choice`（`executor.rs:1656-1669`）：从第一个 ASCII 数字起累加、遇非数字即 `break`、结果须在 `1..=n`，所以 `"2-a"`→2（n=1 时越界→None）、`"11"`→11、`"not-a-number-e"`→None，与文档一致。`run_judge`（`:909-957`）：`unknown judge bot {bid}`（`:915`）与 `is disabled`（`:917`）走 `NodeFail::config`（`:116-121` `retryable:false`，不重试）；`did not name a candidate number (1..=n): {:?}`（`:951-956`）走 `NodeFail::retryable`（重试 1 次，`maxAttempts=2`）。`candidate_texts`（`:1698-1739`）对纯字符串候选给 `botId=""`，与 D1/D2 的 `scores` 一致。
+
+6. **`p7_kinds`（PASS）** — 13 passed / 0 failed（含 `judge_bot_picks_a_candidate_by_number`），本轮未改测试，与文档「未重编、未重跑 cargo test」不冲突。
+
+### 非阻断发现
+
+1. **（低，证据/文档）中间重跑 `proj-1a288439b90-f` 未入文档，且 mock 计数「本轮 13 次」实为整轮 21 次** — 盘上 `-f`（16:27:41，A 场景重跑，`{seq}` 已在 16:25 加好、K 账号被 hibernate 后全新页 → `not-a-number-a` / `not-a-number-c`、16 events、stdout 被最终 `run16.out` 覆盖）是文档「K 页保留了上一跑的气泡，`{seq}` 字母从 e 起」里的那个「上一跑」，但文档只提了 `-e`（固定 `?reply=not-a-number`）这一跑，没提 `-f`；`-e` 的 K 页在 URL 改成 `?reply=not-a-number-{seq}` 时已被 `update_account + hibernate_account` 关掉，留不下 e 起的气泡。另外 `events.jsonl` 本轮前 44 行（A27/B16/J1）→ 现 65 行，整轮新增 **21** 次（`-e` A1+B1+K2、`-f` A1+B1+K2、最终一跑 13），文档写「本轮 mock 新发送 13 次（A 29→33、…K 4→6…）」只统计了最终一跑。修：在第八轮段落补一句「中间还有一次只跑 A 的重跑 `proj-1a288439b90-f`（K 页全新，a/c），它留下 4 个气泡使最终跑的 K 页从 e 起；下表 13 次只统计最终六场景那一跑，整轮共 21 次（44→65）」。
+
+2. **（低，文档事实）「B2 的 N 页」张冠李戴** — `VERIFICATION.md:1203` 写「全新页是 a / c（B2 的 N 页与新开的 J / M / L 页都是从 `a` 起）」：N（`?tag=N&reply=2-{seq}`）是 **B1** 的评审账号（`2-a`/`2-c`），B2 用 L（`?reply=1`，无 `{seq}`）；M（`?reply=11`）也没有 `{seq}`，只有 J 有字母（`2-a`）。修：改成「B1 的 N 页（a/c）与新开的 J 页（`2-a`）从 a 起；L/M 是固定回复无字母」。
+
+3. **（低，文档事实）单候选候选块只举了 B1 的 `#15`** — `VERIFICATION.md:1198` 写「B1/B2 单候选 → `1. [bot-1a287a847d3-0] [A] echo:… #15`」；实录里 B1（N）是 `#15`，B2（L）是 `#17`（B2 表格行自己写的就是 `#17`）。修：写成「B1 `#15` / B2 `#17`」。
+
+4. **（低，文档事实）缺口列表对「多个数字」的覆盖说法不成立** — `VERIFICATION.md:1219` 写「评审回复里出现多个数字（如 `1 或 2` 取首个连续数字）只在单测与 `2-a`/`11` 的首段解析中间接覆盖」。实际 `p7_kinds::judge_bot_picks_a_candidate_by_number` 只喂了 `"2"` / `"选 1"` / `"都不错"` 三种回复（`:691` / `:724` / `:768`），没有任何「多个独立数字」用例；`2-a` 测的是「数字后遇非数字截断」，`11` 测的是两位数累加，都不是「多个数字取首个」。修：改成「回复里出现多个独立数字（如 `1 或 2`）单测与真壳都没有覆盖」，或补一条 `parse_choice` 单测。
+
+5. **（低，脚本无断言）`run16_judge_abnormal.mjs` 恒退出 0、等待循环不校验结束** — `scenario()` 的循环（`:91-97`）60s 到点即退出，不检查 `snap.busy === false` / `status` 是否真的终态，随后照常读 `final` 并进入下一场景（若上一场景未结束，C 场景会去禁用 J，后续状态互相污染）；也没有任何期望断言（A/B1/C `failed`、B2/D1/D2 `completed`、`runs.judge.attempt`、`error` 含 `did not name a candidate number (1..=1): "2-c"` / `is disabled`、`choice`/`out`、artifacts 名单）。若 `#wb-start` 静默无效，会等 60s 后打印 `status:"idle"` 仍退出 0。另：脚本中段抛异常时不会写 `run16.out`（旧文件留着会被误当本次结果）。本次实跑 `run16.out` 与盘面三方互证，无假阳性。修：循环后 `if (snap.busy || !snap.status || ["idle","running"].includes(snap.status)) throw new Error("run did not finish");`，每场景加期望断言；并在脚本开头先写一次 `run16.out` 或挂 `process.on("exit")`。
+
+6. **（极低，注释）`mock_muse.py:14-15` docstring 说「a, b, c… by send count」与实现不符** — `add()` 对 user / assistant 各 `seq += 1`，回复取 `seq - 1`，所以是**按气泡数**、每次发送前进 2 个字母（a → c → e…），不是按发送次数 a/b/c；`VERIFICATION` 里写的 a/c、e/g 是对的。修：docstring 改为 "by bubble count (two bubbles per send → a, c, e…)”。
+
+7. **（极低，推断当结论）「真实站点每次回复不会逐字重复」未验证** — `VERIFICATION.md:1208` 用这句把 baseline 问题限定在 mock 侧。实际 mock 撞上是因为 `is_muse_host` 为 false 跳过了 `open_new_side_chat`（`bot_cmds.rs:306`），真实站点每轮会新建侧聊，baseline 是否为空、旧气泡是否留在 DOM 里都没测过；反过来 `merge_judge` 的 roleCard 就是「只回复一个数字」，重试时两次都回 `2` 恰是最可能的情形。修：把那句改成「真实站点上 `open_new_side_chat` 之后的 baseline 行为未验证；judge 被要求只回一个数字，重试逐字相同并非不可能」。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md` / 仓外脚本 / 盘面，未 commit、未 checkout、未 stash；改完后 `git status --short`：` M REVIEW.md`、` M VERIFICATION.md`、` M rust/README.md`。
+
+### 主线程处理（rev19 之后，commit 前）
+
+- **nit 1（已修）** — VERIFICATION 第八轮：把「本轮 mock 新发送 13 次」改成「本轮（最终这一跑）13 次」，并补整轮 21 次（44→65）的来源（首跑 `proj-1a2883f5d18-e` 4 次 + 中间重跑 `proj-1a288439b90-f` 4 次 + 最终 13 次）；写明 `-f` 那次 A 场景（`not-a-number-a` / `not-a-number-c`、20.2s、failed、judge attempt 2）就是留下 K 页气泡、使最终跑字母从 e 起的「上一跑」。
+- **nit 2（已修）** — VERIFICATION 第八轮候选字母句改成：K 页 `e`/`g`（中间重跑 `a`/`c`）、B1 的 N 页从 `2-a` 起、J 页从 `2-a` 起、L / M 是固定回复无字母（删掉「B2 的 N 页」）。
+- **nit 3（已修）** — 单候选候选块写成「B1（N）`… #15`、B2（L）`… #17`」。
+- **nit 4（已修措辞，未补单测）** — 缺口句改成「评审回复里出现多个数字（如 `1 或 2` 取首个连续数字）真壳没实测（`p7_kinds` 只喂 `"2"` / `"选 1"` / `"都不错"`，真壳喂过 `2-a` / `2-c` / `11` / `1`）」；没有新增 `parse_choice` 单测。
+- **nit 6（已修）** — `verify-shell/mock_muse.py` docstring 改成「by the page's bubble counter: both the user and the assistant bubble bump `seq`, so consecutive sends give a, c, e…」。
+- **nit 7（已修）** — baseline 那句改成「重试或复读场景下会退化成 240s 超时（真实站点上的复现未验证；mock 撞上是因为非 muse host 跳过了 `open_new_side_chat`，`judge` 又被要求只回一个数字）」。
+- **nit 5（未修，留 nit）** — `run16_judge_abnormal.mjs` 仍无期望断言、恒退出 0，等待循环 60s 到点不校验终态，中段异常不写 `run16.out`；本次实跑六场景 `busy:false` + 终态 + 盘面 + `run16.out` 四方吻合，无假阳性。
+
+（此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` 与仓外 `verify-shell/mock_muse.py` docstring。）

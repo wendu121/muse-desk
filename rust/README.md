@@ -531,7 +531,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
-### P8.1 / P8.2 / P8.3 / P8.4 / P8.5 / P8.6 / P8.7 — real-shell end-to-end (Tauri 2 window + WebView2)
+### P8.1 / P8.2 / P8.3 / P8.4 / P8.5 / P8.6 / P8.7 / P8.8 — real-shell end-to-end (Tauri 2 window + WebView2)
 
 Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
 mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
@@ -641,6 +641,25 @@ Side note: a first run with a non-JSON transform template (`X:{{in}}`) also exer
 child-failed path — `x`/`y` config error → `sg` `node.retrying` → attempt 2 → parent `failed`,
 9 dispatches, `out` skipped.
 
+Eighth pass (P8.8 — `merge_judge` edge cases, no source change, no rebuild, `ui_smoke` not
+re-run / still 135). The mock page gained a `{seq}` placeholder inside `?reply=` (replaced by
+a/b/c… from the page's bubble counter) because of a real limit found on the first run: the
+webview baseline is the *text* of the last assistant bubble, so a retried judge that answers the
+same unparseable text twice is treated as "no reply yet" and burns the full 240s
+`REPLY_TIMEOUT_MS` (`node.failed 等待「mock-K」回复超时（240s）`). With `{seq}` the six scenarios
+all ran through the real UI: A `pool{A,B} → judge{K(not-a-number-<x>)} → out` → `failed`, 5
+dispatches, judge attempt 2, `judge-1.md` = `not-a-number-e` → `judge-2.md` = `not-a-number-g`,
+`node.retrying` then `node.failed … did not name a candidate number (1..=2): "not-a-number-g"`,
+16 events; B1 single candidate + `{N(2-<x>)}` → `failed`, 4 dispatches, `(1..=1): "2-a"` →
+`"2-c"`, 14 events; B2 single candidate + `{L(1)}` → `completed`, `choice:1`, 4 dispatches,
+13 events, `out-1.md` = A's reply; C `update_bot J {enabled:false}` → `failed` on **attempt 1**
+with `merge_judge judge: judge bot … is disabled` (config error, no `node.retrying`), 4
+dispatches, `finally` restores `enabled:true`; D1 11 candidates from a `transform` array +
+`{J(2-<x>)}` → `completed`, `choice:2`, `out:"b"`, 11 `scores` (empty `botId` for plain-string
+candidates), 3 dispatches; D2 same 11 candidates + `{M(11)}` → `choice:11`, `out:"k"`.
+13 new mock sends in total, matching the webview turns of the six scenarios. Driver:
+`verify-shell/run16_judge_abnormal.mjs` → `run16.out`.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -671,11 +690,15 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
   Still not run in a real shell window: a multi-sink `subgraph` child where one sink is a `Skipped`
   branch (the aggregate map would carry `null`); a two-level nesting (parent → child → grandchild);
-  the unparseable-judge-reply error path (unit-only); three accounts at once; the focus switch on
-  the real site. The multi-sink `subgraph` itself was run in the seventh pass, the 驳回 button in
+  an unknown `judgeBotId` (unit-only); three accounts at once; the focus switch on
+  the real site. `merge_judge` edges (unparseable / single candidate / disabled judge / 11
+  candidates) were run in the eighth pass, the multi-sink `subgraph` in the seventh, the 驳回 button in
   the sixth (CDP Page domain, `window.prompt` filled and dismissed); the other JS dialogs in `app.js`
   (5 `alert(`, 5 `window.confirm(`) were not driven in the shell — the CDP dialog handler would
   auto-accept them.
+  The webview reply baseline compares **text**, not bubble count (`bot_cmds.rs:314 / :325`): when the
+  new reply is byte-identical to the previous assistant bubble the turn never settles and fails after
+  `REPLY_TIMEOUT_MS` (240s) — seen in the eighth pass, worked around on the mock side with `{seq}`.
   Two-account concurrency was measured in the fifth pass (different accounts run in
   parallel; same-account turns serialise).
   One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
