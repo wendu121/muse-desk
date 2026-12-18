@@ -1013,12 +1013,48 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 03s    EXIT=0
 子图        proj-1a287d222c3-4  completed  dispatches=5  node.subgraph ✓  childDirUnchanged=true
 ```
 
+### 第二轮：闸门 / 暂停继续 / 其余 5 种节点 / 分支未选中 / 驳回（同一构建 63788，未改源码）
+
+驱动脚本 `verify-shell/run5_gate.mjs`（`in → gate(human_gate) → bot_chat(A) → out`，全程走 UI 按钮）、
+`run6_kinds.mjs`（4 个纯执行器 kind 各一项目 + 1 个池→`merge_judge` 项目，每个项目一次 `create_project → selectProject → #wb-start.click() → 等 !wb.busy`）、
+`run7_extra.mjs`（`branch_if` 未选中分支 + `project_human_decision` 驳回）。
+
+| 项 | 项目 | 结果 |
+|---|---|---|
+| `human_gate` 起跑 | `proj-1a287e44c57-5` | `start` 后 `status=running`、`gate=waiting_human`、`in=done`、events 4（含 `node.awaiting_human gate`）；卡片上 批准 ×1 / 驳回 ×1；按钮 `pause` 可点、`resume` 禁用、`cancel` 可点、`start` 禁用 |
+| 暂停 | 同上 | 点 `#wb-pause` → `status=paused`、events 5（+`project.paused`）、`pause` 禁用 / `resume` 可点；`gate` 仍 `waiting_human` |
+| 继续 | 同上 | 点 `#wb-resume` → `status=running`、events 6（+`project.resumed`） |
+| 批准 | 同上 | 点卡片「批准」→ `wb.busy` ~4.7s（bot A 的一轮 webview）→ `completed`、dispatches 3、`in/gate(attempt0)/bot/out` 全 `done`、events 14（`node.human_approved gate` → `node.dispatched bot` → … → `project.completed`）、artifacts `out-1.md` + `bot-1.md`（`[A] echo:… #7`） |
+| `input_file` | `proj-1a287e49e85-6` | `completed`、dispatches 2、`out-1.md` = 项目目录内 `note.txt` 原文（`来自文件的文本\n第二行\n`） |
+| `loop_map` | `proj-1a287e4a017-7` | `completed`、dispatches 4（in → transform 透传 `["a","b","c"]` → loop_map `maxItems=2` + `{{index}}:{{item}}`）→ `out-1.md` = `["0:a","1:b"]`（截断生效） |
+| `trigger_schedule` | `proj-1a287e4a191-8` | `completed`、dispatches 2、`out-1.md` = `now` 毫秒时间戳（`1797576237634`） |
+| `branch_if` 命中 | `proj-1a287e4a327-9` | `completed`、dispatches 3、`out-1.md` = `yes` |
+| `merge_judge`（criteria `[B]`） | `proj-1a287e4a52f-a` | `completed`、dispatches 5、9.7s（池 2 个 webview turn）、`out-1.md` = `[B] echo:…`（B 1 命中 vs A 0；A/B 候选 artifacts 都在） |
+| `merge_concat` | `proj-1a287e65efa-d` | `completed`、dispatches 5、9.7s、`out-1.md` = A 的回声 + `\n\n` + B 的回声 |
+| `branch_if` 未选中 | `proj-1a287e50bad-b` | `completed`、dispatches 2、`out=skipped`、events 含 `node.skipped out`、无 artifacts |
+| 闸门驳回 | `proj-1a287e50c94-c` | `project_human_decision {approve:false, note:"驳回测试"}` → `status=failed`、`gate=failed`（error `驳回测试`）、`out=skipped`、events `node.human_rejected gate "驳回测试"` / `node.skipped out` / `project.failed` |
+
+本轮未改任何源码（`ui_smoke` 仍 135 passed）；真壳两轮合计覆盖了 14 种节点全部：`input_text` / `input_file` /
+`bot_chat` / `bot_pool` / `merge_concat` / `merge_vote` / `merge_judge`（criteria 路径）/ `branch_if`（两分支）/
+`loop_map` / `human_gate`（批准 + 驳回）/ `transform` / `output_file` / `trigger_schedule` / `subgraph`
+（`merge_judge.judgeBotId` 路径与 `subgraph` 多 sink 除外，见下；`human_gate` 不消耗 dispatch —— 批准项目的
+`dispatches=3` 由 `in` + `bot` + `out` 构成）。
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
   真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测层面验证过。
-- 真壳下没测 `project_pause` / `project_resume` / `project_human_decision` 的按钮路径，也没跑
-  `trigger_schedule` / `loop_map` / `input_file` / `merge_judge` / `branch_if` 节点。
+- 真壳下没点「驳回」按钮：它走 `window.prompt`，模态框会把 CDP 自动化卡住；驳回的后端语义已用
+  `invoke("project_human_decision", {approve:false})` 实测（见上表）。
+- `merge_judge.judgeBotId`（评审 Bot 走 webview）没在真壳跑：mock 回声尾巴的 `#<seq>` 会成为 `parse_choice`
+  读到的第一个数字（`seq` 超过候选数就报错），需要 mock 支持可控的评审回复后才能稳定验证。
+- 没在阻塞步中途按暂停（UI 在 `wb.busy` 时本就禁用 pause）；`project_pause` 没有 `is_running` 守卫，
+  真要在 in-flight 步里并发暂停，会与在途 `Executor` 争写 `state.json`（与 rev11 记录的竞态同类）。
+- `subgraph` 在真壳只跑过单 sink 子项目（多 sink 的 `{sinkId: out}` 聚合只在 `p7_kinds` 单测里覆盖）。
+- 单次阻塞步内的时间戳是冻结的：`bot_cmds.rs` 的 `run_project_step` 只取一次 `now_ms()`，`executor.rs` 全程复用
+  `self.now`，所以同一步里 `events.ts` / `startedAt` / `finishedAt` / `completedAt` 都等于步开始时刻
+  （实测：gate 项目 `completedAt=1797576216405`，而 mock 收到 A 的请求在 `…216464`；`merge_judge` 项目
+  `completedAt=…238549` 而 B 的请求在 `…243308`）。事件日志不能用来算节点耗时；`trigger_schedule` 的 `now` 也是步开始时刻。
 - 多账号仍是逐 worker 串行（先 A 后 B），没有同时驱动两个账号窗口的并发压测（焦点 / 回复 DOM 争用）。
 - 取消仍只在检查点生效（节点内无检查点）：真壳里 worker A 的 6s 回复等完才在 worker B 之前停下，符合设计。
 - 壳的启动环境要求（Bash 后台 + `--no-sandbox`）只在当前沙箱工具环境下验证过；`verify-shell/` 脚本在仓外，未入库。

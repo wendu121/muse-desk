@@ -527,7 +527,7 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   1 done card, the cancelled badge's computed style, `cancelled` in the status line).
   **Total Rust tests: 117** (was 107).
 
-### P8.1 — real-shell end-to-end (Tauri 2 window + WebView2)
+### P8.1 / P8.2 — real-shell end-to-end (Tauri 2 window + WebView2)
 
 Ran the real `musedesk-desktop.exe` (debug build) with the real `WebviewRunner` against a local
 mock Muse chat page (`verify-shell/mock_muse.py`, `127.0.0.1:8765`), two accounts (`mock-A` / `?tag=A`,
@@ -551,6 +551,29 @@ st === "paused")`; `ui_smoke` gained 2 assertions (133 → **135**: cancel click
 while `wb.busy` on an idle project). Reverting just that line fails
 `P8: cancel enabled while a step is in flight on an idle project` (134 passed, 1 failed).
 
+Second pass on the same shell build (P8.2 — no source change, `ui_smoke` still 135) — the rest of
+the executor surface, driven through the real workbench buttons:
+
+- **`human_gate` + pause / resume / approve** (`in → gate → bot_chat → out`): `project_start`
+  returns `status=running` with `gate` `waiting_human` (1 批准 + 1 驳回 button, pause/cancel
+  clickable, resume disabled); `#wb-pause` → `paused` (+`project.paused`), `#wb-resume` → `running`
+  (+`project.resumed`); clicking 批准 on the card runs the bot turn (~4.7s) → `completed`,
+  3 dispatches, `in/gate/bot/out` done, `node.human_approved` event, `bot-1.md` + `out-1.md`.
+  `human_gate` itself costs no dispatch (3 = in + bot + out).
+- **reject** (`project_human_decision {approve:false, note:"驳回测试"}`): `gate` `failed` with that
+  error, `out` `skipped`, `status=failed`, `node.human_rejected` + `node.skipped` + `project.failed`.
+- **`input_file`** → `out-1.md` = the file's exact text (`note.txt` in the project dir);
+  **`loop_map`** (3 items, `maxItems:2`, `{{index}}:{{item}}`) → `["0:a","1:b"]`;
+  **`trigger_schedule`** → the `now` timestamp; **`branch_if`** (taken) → `"yes"`, (not taken) →
+  `out` `skipped` with `status=completed` + `node.skipped`; **`merge_judge`** with
+  `criteria:"[B]"` → winner is bot B's reply (1 hit vs 0), 5 dispatches, ~9.7s (two webview turns);
+  **`merge_concat`** → `out-1.md` = A's reply + `\n\n` + B's reply.
+- All 14 node kinds now have a `done` instance in a real-shell project. Not exercised in the shell:
+  the 驳回 *button* (it opens `window.prompt`, which would block the automation),
+  `merge_judge.judgeBotId` (the mock's `#<seq>` suffix is the first number `parse_choice` sees),
+  pause while a blocking step is in flight (the UI disables pause while `wb.busy`), and a
+  `subgraph` child with more than one sink.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -573,10 +596,12 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   avoids writing while a step is in flight), `cache.json` / `events.jsonl` are unbounded, and there
   is no retry backoff.
 - Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
-  (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests,
-  `project_pause` / `project_resume` / `project_human_decision` and the `trigger_schedule` /
-  `loop_map` / `input_file` / `merge_judge` / `branch_if` nodes were not run in a real shell window,
-  and the pool is still sequential (no concurrent two-account stress).
+  (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
+  The 驳回 button, `merge_judge.judgeBotId`, a multi-sink `subgraph` child, pause mid-step and
+  concurrent two-account stress were not run in a real shell window; the pool is still sequential.
+  One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
+  `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
+  measure per-node wall time.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.

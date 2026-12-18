@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev12: p8.1-real-shell-cancel-fix) -->
+<!-- reviewed-by: independent-subagent (rev13: p8.2-real-shell-kinds) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -764,3 +764,63 @@ cargo check --locked --offline -p musedesk-desktop                 → EXIT=0  F
 3. **取消点击时刻两处写法**：VERIFICATION 写 `1.26s`、README 写 `1.3s`——同一数取整，可不算矛盾；若求严可统一为 `~1.3s`。
 
 无阻断问题；本轮未改任何源码 / 测试 / 文档（除 `REVIEW.md` 本节的追加），`git status --short` 与复审开始时一致（4 个未提交文件）。
+
+
+## § rev13 — P8.2（真壳补跑：闸门 / 暂停继续 / 其余节点 / 分支 / 驳回）复审
+
+**结论：PASS**（无阻断问题；1 条低危既有发现 + 1 条记录项 + 5 条文档 nit）
+
+### 范围
+
+未提交工作树 2 个文件（`git diff --stat`：`VERIFICATION.md` +34/-2、`rust/README.md` +28/-6，合计 +56/-6），`git status --short` 只有这两项；HEAD 仍是 `e8a8b5e`（P8.1）。源码 / 测试零改动：`rust/apps/desktop/ui/app.js`、`rust/scripts/ui_smoke.mjs`、`rust/crates/**`、`rust/apps/desktop/src/**` 均不在 diff 内。`VERIFICATION.md` 的改动 = 新增「### 第二轮：闸门 / 暂停继续 / 其余 5 种节点 / 分支未选中 / 驳回（同一构建 63788，未改源码）」小节（12 行表格 + 14 节点收口句）与改写「### 未验证 / 已知缺口（真壳后）」两条；`rust/README.md` = `### P8.1` 里插入 Second pass 段、`### Next` 真壳条目改写。本轮只读源码、真壳落盘产物与仓外 `verify-shell/`，只改 `REVIEW.md`。
+
+### 实测（本轮独立复跑 / 读盘）
+
+- `node rust/scripts/ui_smoke.mjs` → **`135 passed, 0 failed, 135 total`**（EXIT=0），与「本轮未改源码（`ui_smoke` 仍 135 passed）」一致。
+- 按约束未跑 `cargo build/test`、未启停任何 exe；改为逐目录读盘 + 读仓外 mock 日志 + 源码推演。
+
+**9 个真壳项目逐个读盘（`%APPDATA%/com.musedesk.rust/workspace/projects/`）**
+
+| 项目 | 盘上事实（project.json / state.json / events.jsonl / artifacts） | 与文档 |
+|---|---|---|
+| `proj-1a287e44c57-5` gate | `completed`、`dispatches=3`、`completedAt=1797576216405`；runs `in=done(a1) / gate=done(a0) / bot=done(a1) / out=done(a1)`；events **14** 条 = `project.started` → `node.dispatched in` → `node.completed in` → `node.awaiting_human gate` → `project.paused` → `project.resumed` → `node.human_approved gate` → `node.dispatched bot` → `node.artifact bot` → `node.completed bot` → `node.dispatched out` → `node.artifact out` → `node.completed out` → `project.completed`；artifacts `bot-1.md` + `out-1.md`（各 124B，均为 `[A] echo:… #7`） | 一致 |
+| `proj-1a287e49e85-6` input_file | `completed`、`dispatches=2`、`f=done(a1)` `output={bytes:32, path:"note.txt", out:"来自文件的文本\n第二行\n"}`；`out-1.md` 32B 与项目内 `note.txt` 逐字节相同 | 一致 |
+| `proj-1a287e4a017-7` loop_map | `completed`、`dispatches=4`、`in/x/lm/out` 全 `done(a1)`；`x.output.out=["a","b","c"]`；`lm.inputs.list=["a","b","c"]`、`lm.output={count:2, out:["0:a","1:b"], truncated:true}`；`out-1.md` 13B = `["0:a","1:b"]` | 一致 |
+| `proj-1a287e4a191-8` trigger_schedule | `completed`、`dispatches=2`、`t.output={cron:"*/5 * * * *", firedAt:1797576237634, out:"1797576237634"}`；`out-1.md` = `1797576237634` | 一致 |
+| `proj-1a287e4a327-9` branch_if(true) | `completed`、`dispatches=3`、`br.output={true:"yes"}`；`out-1.md` = `yes` | 一致 |
+| `proj-1a287e4a52f-a` merge_judge(`[B]`) | `completed`、`dispatches=5`；`mj.output={keywords:["[b]"], score:1, scores:[{A:0},{B:1}], out:<B 的回声>}`；`out-1.md` = `[B] echo:… #3`（B 的原文，不是 A）；artifacts 3 个（`out-1.md` + `pool-bot-…847d3-0-1.md` + `pool-bot-…8483a-1-1.md`） | 一致 |
+| `proj-1a287e65efa-d` merge_concat | `completed`、`dispatches=5`；`mc.output={count:2, out:A+"\n\n"+B}`；`out-1.md` 251B 逐字节 = A 回声 + 空行 + B 回声 | 一致 |
+| `proj-1a287e50bad-b` branch_if(false) | `completed`、`dispatches=2`、`br.output={false:"yes"}`、`out.state=skipped (attempt 0, output null)`；events 7 条含 `node.skipped out`；`artifacts/` 空目录 | 一致 |
+| `proj-1a287e50c94-c` 闸门驳回 | `status=failed`、`failed=true`、`completedAt=null`；`gate=failed (a0, error:"驳回测试")`、`out=skipped`；events 7 条含 `node.human_rejected gate text="驳回测试"` / `node.skipped out` / `project.failed`；`artifacts/` 空 | 一致 |
+
+**时间与环境旁证**：`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort` 首行 `63788`、文件 mtime 14:21（壳未重启），9 个项目目录 mtime 14:43–14:46 → 「同一构建、同一窗口补跑」成立。仓外 `verify-shell/events.jsonl` 14 行，第 10–14 行对应第二轮 5 次真实 webview turn：gate A `1797576216464`；merge_judge A `1797576238566` → B `1797576243308`（间隔 4742ms）；merge_concat A `1797576351579` → B `1797576356295`（间隔 4716ms）。单轮 ≈4.7s 与 `REPLY_POLL_MS=1500 × (首检 1 + 稳定 2)` ≈ 4.5s 加注入/取回开销吻合（bot_cmds.rs:251-256、303-325），故文档的「~4.7s」「9.7s（池 2 个 webview turn）」与日志自洽（项目内时间戳不能用来算耗时，见新发现 1）。
+
+### 逐项核对
+
+**1. 文档表格 12 行 × 磁盘（PASS）** — 上表 9 项逐字段命中，无一处不符：
+- gate 行的 `events 4 / 5 / 6 / 14` 与 `node.awaiting_human`、`project.paused`、`project.resumed`、`node.human_approved` 全部对上；`gate(attempt0)` 与 `state.json` 一致；`out-1.md` + `bot-1.md` 与 `[A] echo:… #7` 一致。
+- loop_map 的 `["0:a","1:b"]`（含 `truncated:true`）、merge_judge 取 B（`score 1 vs 0`）、merge_concat 的 `\n\n` 拼接、branch_if(false) 的 `out=skipped` 且项目 `completed`、驳回的 `error="驳回测试"` + `out skipped` + `failed`，逐字节 / 逐字段命中。
+- 表格里的 UI 状态（卡片 批准×1 / 驳回×1、`pause` 可点 / `resume` 禁用 / `cancel` 可点 / `start` 禁用）按 `app.js` 推演一致：`start.disabled = wb.busy || !notStarted || st === "cancelled"`、`pause.disabled = wb.busy || st !== "running"`、`resume.disabled = wb.busy || st !== "paused"`、`cancelBtn.disabled = !(wb.busy || st === "running" || st === "paused")`（app.js:841-847），在 `st=running` 且 `gs.started=true` 下四值正是 `true / false / true / false`；gate 卡只在 `ns === "waiting_human"` 时渲染 1 个 `button.ok`「批准」+ 1 个「驳回」（app.js:900-918）。运行期 stdout 未入库（`verify-shell/` 只有脚本与 mock 事件日志），这部分按脚本输出采信。
+
+**2. 「真壳两轮合计覆盖 14 种节点全部」（PASS，措辞见 nit 2）** — 对照 `musedesk-core/src/domain.rs:93-108` 的 `NodeKind::ALL` 14 项，逐项在真壳项目目录里找到 `state=done` 的实例：`input_text`(-5 `in`)、`input_file`(-6 `f`)、`bot_chat`(-5 `bot` / d1a105-1)、`bot_pool`(-a/-d/d1d3b4-2)、`merge_concat`(-d `mc`)、`merge_vote`(d1d3b4-2 `merge`，第一轮)、`merge_judge`(-a `mj`，criteria 路径)、`branch_if`(-9 true / -b false)、`loop_map`(-7 `lm`)、`human_gate`(-5 approve done / -c reject failed)、`transform`(-7 `x`)、`output_file`(多项)、`trigger_schedule`(-8 `t`)、`subgraph`(d222c3-4 `sg`，第一轮)。**14/14 成立**；句子里已显式限定两处「除外」（`merge_judge.judgeBotId`、`subgraph` 多 sink），不算夸大。
+
+**3. `merge_judge.judgeBotId` 未跑的原因（PASS）** — `parse_choice`（executor.rs:1656-1669）取正文里**第一段连续 ASCII 数字**，落在 `1..=n` 才接受；mock 回声 = `[<tag>] echo:<prompt 末 60 字（空白折叠）> #<seq>`（mock_muse.py 页面脚本 `short = t.replace(/\s+/g,' ').slice(-60)`），而 assemble_prompt 的末 60 字（events.jsonl 第 10–14 行原文）是「…` ```diff 代码块（unified diff）。`」不含数字，于是第一个数字就是 `#<seq>`；`seq` 是页面级 `add()` 计数（每轮 user + assistant 各 +1），实测已到 #3/#5/#7/#9/#11，>2 时 `parse_choice` → None → `merge_judge {id}: judge bot {bid} did not name a candidate number (1..=2)`（executor.rs:951-957，retryable）。文档与代码 + mock 格式一致；「需 mock 支持可控评审回复后才能稳定验证」也准确（seq 恰为 1 或 2 时会偶然通过）。
+
+**4. `rust/README.md` Second pass 段与 `### Next` 改写（PASS，结构见 nit 3）** — 与 VERIFICATION 逐条对齐：gate + pause / resume / approve、reject、input_file、loop_map、trigger_schedule、branch_if 两分支、merge_judge（1 hit vs 0、5 dispatches、~9.7s）、merge_concat；「Not exercised」三条（驳回按钮走 `window.prompt`、`judgeBotId`、阻塞步中暂停因 UI 禁 pause）与缺口列表一一对应，且与 `app.js:915` 的 `window.prompt`、`project_pause` 无 `is_running` 守卫（bot_cmds.rs:445-450，只有 `project_cancel` 在 :483 查 `is_running`）相符。**没有把没跑过的说成跑过。**
+
+**5. 缺口列表新增两条的技术准确性（PASS）** — 「`project_pause` 没有 `is_running` 守卫」属实：`run_project_step` 只 `RunningGuard::enter`，`project_pause / resume / human_decision` 直通 `Executor::pause / resume / human_decision`，不查 `is_running`（bot_cmds.rs:395-418、445-464）；与 rev11 记的竞态同类。「UI 在 `wb.busy` 时禁用 pause」属实（app.js:842）。
+
+### 新发现问题（非阻断）
+
+1. **（低，既有）单次阻塞命令内所有时间戳被冻结在命令开始时刻**：`run_project_step` 只在进 `spawn_blocking` 后取一次 `now_ms()`（bot_cmds.rs:418 `step(&mut exec, &runner, now_ms())`），executor 每次 advance 复用 `self.now = input_now(&input)`（executor.rs:334），于是同一次 `project_start` 里 `node.dispatched / node.completed / project.completed` 的 `ts`、`runs[*].startedAt / finishedAt`、`project.completedAt` 全部相等且等于步开始时刻。盘上旁证：gate 项目 `completedAt=1797576216405`，而 mock 收到 bot A 请求是 `1797576216464`（晚 59ms，那一轮实跑 ~4.7s）；merge_judge 项目 `completedAt=1797576238549`，mock 的 B 请求在 `1797576243308`（晚 4.76s）；P8.1 的 pool 项目同样（`…005163` < mock A `…005177`）。后果：`events.jsonl` 算不出真实耗时，`trigger_schedule` 的 `now / firedAt` 是步开始时刻而非触发时刻。非本轮引入，也不影响本轮文档（4.7s / 9.7s 取自脚本 `Date.now()` 差，与 mock 日志吻合）；如在意可在 `step` 循环里逐步传 `now_ms()`。
+2. **（极低，仅记录）`merge_judge` 的 criteria 判定是 lowercased 子串包含**（executor.rs:964 `lower.contains(k)`，关键词由 criteria 切分并 lowercase），无词边界；本轮 `criteria="[B]"` 命中 `[B] echo:` 正确，但同类短标记也会命中 `x[B]y`。既有设计（P7 起），非本轮改动。
+
+### 文档 nit
+
+1. **`VERIFICATION.md:1040` 的「见下」是悬空引用**：「（`merge_judge.judgeBotId` 路径与 `subgraph` 多 sink 除外，见下）」——下方缺口列表只有 `judgeBotId` 一条，全篇没有 `subgraph` 多 sink 的真壳缺口条目（「多 sink」只在 `:644` 的规格描述里出现）。要么补一条缺口（真壳只跑了单 sink 子图），要么把「见下」只挂在 `judgeBotId` 上。
+2. **「`run6_kinds.mjs`（5 个纯执行器 kind）」措辞与事实不合**：run6 的 5 个 case 里 `merge_judge` 那一例带 `bot_pool`，mock 日志第 11/12 行证明真跑了两次 webview turn（间隔 4.74s）；表格自己那行也写了「池 2 个 webview turn」。建议改成「5 个 kind（其中 `merge_judge` 一例另带 `bot_pool` 两次 webview turn）」。
+3. **`rust/README.md` 段落顺序**：Second pass 段（548-567）插在 P8.1 四条结果之后、而「The live run exposed one UI bug and it is fixed here …」（569-573，讲的是 P8.1 的 `#wb-cancel` 修复）之前，读起来像第二轮之后才修；另外这一节标题仍是 `### P8.1 — real-shell end-to-end`，P8.2 没有自己的小节标题 / 日期锚点。建议把 Second pass 段挪到修复段之后，或给它一个 `Second pass (P8.2)` 小标题。
+4. **两份文档的「未跑」清单不对称**：VERIFICATION 的 14 节点句里列了 `subgraph` 多 sink，README 的 `### Next` 只列了「驳回按钮 / `judgeBotId` / 阻塞步中暂停 / 两账号并发」。配合 nit 1 一起改最省事。
+5. **`human_gate` 不消耗 dispatch 未提**：文档写 `gate(attempt0)` 正确，但没提 `dispatches=3` 只由 `in + bot + out` 构成（gate 走 `AwaitHuman` 不计派发）。属既有计费口径，非必须补，仅作提示。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未触碰任何源码 / 测试 / 其他文档；`git status --short` 与复审开始时一致（除 `REVIEW.md` 本节追加外，仍是 `VERIFICATION.md`、`rust/README.md` 两个未提交文件）。
