@@ -701,6 +701,23 @@ and no `node.dispatched f` (so the `null` is the skipped-branch value, not a fai
 grandchild dirs are byte-identical before and after the parent runs (`project.json` stays `idle`);
 `node.subgraph` event text `project <id>: N dispatch(es), completed=true failed=false cancelled=false`.
 
+Tenth pass (P8.8e — three accounts at once; no source change, no rebuild, `p7_kinds` 13 passed).
+Driver: `verify-shell/run18_three_accounts.mjs` → `run18.out` (14 lines, `ASSERTIONS all passed` /
+`EXIT 0`). A third echo account `mock-C` (`?tag=C`) + `mock-bot-C` (worker) were created in the
+shell; P0 warms C's webview (`completed`, 4.78s, mock +1). Phase 1 fires three `project_start`
+invokes in the same JS tick on `in → bot_chat → out` with `delay=3000`: P1 botA `苹果派`,
+P2 botB `香蕉派`, P3 botC `樱桃派` → all three `completed`, 3 dispatches / 10 events each, wall
+elapsed 6438 ms, and the three mock sends land within **1 ms** of each other (`ts`
+`…108539/539/540`; first run 5 ms) — each prompt carries only its own marker and each `out-1.md`
+only its own `[A] echo:` / `[B] echo:` / `[C] echo:`. P4 re-runs botA alone afterwards
+(`completed`, 4.845s) to show the account is still healthy. Note: one turn has ~4.6s of polling-quantisation overhead
+(`REPLY_POLL_MS=1500` × 3 polls, `REPLY_STABLE_POLLS=2`; `delay=200` solo runs take 4.78–4.85s),
+and a `delay=3000` reply lands on the 3 s mark (about one extra 1.5 s poll) — so one turn is
+≈6.0–6.5 s and three serial turns would need ≈18–19.5 s. 6.44 s proves the three accounts do not
+wait on each other; the same-account lock was measured in the fifth pass. Clocks: `ts` is the
+mock page's `Date.now()` just before `fetch` (renderer clock, not server arrival); `elapsed` is
+the Node driver's wall clock including invoke round-trips and ≤150 ms poll granularity.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -729,11 +746,12 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   unbounded, and there is no retry backoff.
 - Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
-  Still not run in a real shell window: three accounts at once; the focus switch on
+  Still not run in a real shell window: the focus switch on
   the real site; the `MAX_SUBGRAPH_DEPTH` rejection branch. `merge_judge` edges (unparseable /
   single candidate / disabled judge / unknown `judgeBotId` / 11 candidates, scenario E included)
   were run in the eighth pass; the multi-sink `subgraph` in the seventh (Skipped-branch `null`
-  aggregate and parent → child → grandchild nesting in the ninth); the 驳回 button in
+  aggregate and parent → child → grandchild nesting in the ninth); three accounts at once in the
+  tenth; the 驳回 button in
   the sixth (CDP Page domain, `window.prompt` filled and dismissed); the other JS dialogs in `app.js`
   (5 `alert(`, 5 `window.confirm(`) were not driven in the shell — the CDP dialog handler would
   auto-accept them.
@@ -741,7 +759,7 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   new reply is byte-identical to the previous assistant bubble the turn never settles and fails after
   `REPLY_TIMEOUT_MS` (240s) — seen in the eighth pass, worked around on the mock side with `{seq}`.
   Two-account concurrency was measured in the fifth pass (different accounts run in
-  parallel; same-account turns serialise).
+  parallel; same-account turns serialise); three accounts at once in the tenth (`run18`).
   One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
   `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
   measure per-node wall time.

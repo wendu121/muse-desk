@@ -1275,6 +1275,28 @@ S1 的 `null` 与 S3 的 `f.state="skipped"` 互相印证；S2 的 `{{in_json}}`
 观察（未断言）：S3 的 `events.jsonl` 里 `node.skipped f` 记在 `project.completed` 之后（行序：… `project.completed` → `node.skipped f`）；第八轮 C 里 `node.skipped` 在 `project.failed` 之前。
 另：`gx`/`t`/`f` 这类 transform sink 不写 `artifacts/`，故 S3 的 `artifacts` 为空数组。
 
+### 第十轮（P8.8e）：三账号并发（mock-A / mock-B / 新建 mock-C）
+
+脚本 `verify-shell/run18_three_accounts.mjs`（stdout → `run18.out`，14 行，带断言与退出码）。只改仓外 `verify-shell/`，**未改产品源码、未重编**。
+本轮在壳内新建第三个回声账号 `mock-C`（`acct-1a2887ac4c8-0`，`http://127.0.0.1:8765/chat?tag=C`）与 `mock-bot-C`（`bot-1a2887ac89b-0`，role worker）；
+三个项目图都是 `in(input_text) → bot(bot_chat{botId}) → out(output_file)`，同一 evaluate 里对 3 个 `project_start` 同时 `invoke`（不经过 `#wb-start`）。
+
+| 阶段 | 项目 | 结果 |
+|---|---|---|
+| P0 预热（bot C，`delay=200`） | `proj-1a2887b2d25-2d` | `completed`、4.78s、dispatches 3、10 events、mock +1、`out-1.md` 含 `[C] echo:` |
+| Phase1 三账号并行（P1 botA `苹果派 delay=3000` / P2 botB `香蕉派 delay=3000` / P3 botC `樱桃派 delay=3000`） | `proj-1a2887b3ff6-2e`(A) / `proj-1a2887b4005-2f`(B) / `proj-1a2887b4014-30`(C) | 三项目全 `completed`，`elapsed` **6438ms**（settle 时间戳 `…114779`/`…114783`/`…114794`，30ms 内）；各自 dispatches 3、10 events、runs in/bot/out done attempt 1；`out-1.md` 分别含 `[A] echo:… #39` / `[B] echo:… #21` / `[C] echo:… #7`，互不含别的 tag；mock 该窗口 +3 行：tag C/B/A，`ts` `1797586108539`/`…539`/`…540` → **极差 1ms**，prompt 各带自己的标记（P1 苹果派 / P2 香蕉派 / P3 樱桃派）且不含别人的 |
+| P4 回归（并发后单跑 bot A，`delay=200`） | `proj-1a2887b5989-31` | `completed`、4.845s、dispatches 3、10 events、mock +1、`out-1.md` 含 `[A] echo:… #41` |
+
+首跑（`proj-1a2887ac8ab-28` P0 / `…7ae894-29` / `…7ae8a7-2a` / `…7ae8c0-2b` / `…7b0255-2c`）也是 `EXIT 0`：P0 7.375s（C 账号第一次建 webview 的额外开销）、
+Phase1 **6449ms**、send `ts` 极差 **5ms**、P4 4.851s；out 序号 `#1` / `#35` / `#19` / `#3` / `#37`（首跑 P4 `-2c` 为 `#37`）。注意：这些首跑耗时是现场读数——脚本开跑即清空 `run18.out`，首跑 stdout 被复跑覆盖、未留档，首跑存在由盘上 5 个目录、mock 5 行与 ~6s 量级时间线间接印证。现存 `run18.out` 是复跑（14 行，末两行 `ASSERTIONS all passed` / `EXIT 0`）。
+两跑 Phase1 的 elapsed 都在 ~6.44s：单 turn 的 **4.6s** 固定开销来自轮询量化（`REPLY_POLL_MS=1500` × 3 次轮询，`REPLY_STABLE_POLLS=2` 再加首次读取；delay=200 的 P4/P0 单跑 4.85/4.78s），
+delay=3000 的回复落在第 3 秒、只多约 1 次 1.5s 轮询，单 turn ≈6.0–6.5s（两跑并行实测 6438/6449ms 正好是该量级），三个 turn 串行应 ≥ ~18–19.5s，
+并发 6.44s 即互不等待；更直接的证据是三次发送 `ts` 极差 1–5ms。
+断言覆盖：三项目 `status==="completed"`、dispatches 3、events 10、runs 三节点 done、`out-1.md` 含自己的 `[<tag>] echo:` 且不含其它两个 tag；
+Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A,B,C}、每行 prompt 带自己标记且不含别的标记、`ts` 极差 ≤ 1500ms；P0/P4 各 mock +1；`errs` 空。
+（`project_start` 返回结果的 `ok/status` 也逐一断言；mock `events.jsonl` 用行切片比对，不依赖旧行。）
+时钟口径：`ts` 是 mock 页面在 `fetch` 发出前的 `Date.now()`（renderer 时钟，不是服务端到达时刻）；`elapsed` 是 Node 驱动墙钟，含 invoke 往返与 ≤150ms 轮询粒度，不含建项目与 P0 预热。
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
@@ -1299,8 +1321,9 @@ S1 的 `null` 与 S3 的 `f.state="skipped"` 互相印证；S2 的 `{{in_json}}`
   （实测：gate 项目 `completedAt=1797576216405`，而 mock 收到 A 的请求在 `…216464`；`merge_judge` 项目
   `completedAt=…238549` 而 B 的请求在 `…243308`）。事件日志不能用来算节点耗时；`trigger_schedule` 的 `now` 也是步开始时刻。
 - 并发压测做了两个账号（第五轮）：异号真的并行（5–334ms 内同时发送、各自回声不串），同号并发由
-  `account_turn_lock` 串行化（修前会丢 prompt + 两项目共用一条回复）。仍缺：三账号同时跑；`broadcast_prompt` /
-  `handoff_conversation` 不拿这把锁；窗口焦点切换在真实站点下的影响只对 mock 页看过。
+  `account_turn_lock` 串行化（修前会丢 prompt + 两项目共用一条回复）。第十轮补了三个账号（mock-A / mock-B / 新建 mock-C，`run18`）：
+  同一 tick 起 3 个 `project_start` → 三项目都 `completed`、mock 三次发送 `ts` 极差 1–5ms、总耗时 6.44s（串行应 ≥ ~18–19.5s）、各自 `out-1.md` 只含自己的 `[tag] echo:`。
+  仍缺：`broadcast_prompt` / `handoff_conversation` 不拿这把锁；窗口焦点切换在真实站点下的影响只对 mock 页看过。
 - 取消仍只在检查点生效（节点内无检查点）：真壳里 worker A 的 6s 回复等完才在 worker B 之前停下，符合设计。
 - 壳的启动环境要求（Bash 后台 + `--no-sandbox`）只在当前沙箱工具环境下验证过；`verify-shell/` 脚本在仓外，未入库。
 - 双击「取消」会并发发两次 `project_cancel`；同一进程同 pid 并发写 `state.json / project.json / cache.json / cancel.flag`

@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev22: p8.8d-subgraph-skipped-nested) -->
+<!-- reviewed-by: independent-subagent (rev23: p8.8e-three-accounts) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1392,3 +1392,85 @@ HEAD `eec3b9e`（P8.8c，2026-12-18 17:12:46 +0800；run17 在 17:16 跑，晚�
 - **nit 6（保留）** — 顶层 `await connect(port)` 仍在 try/finally 之外；连不上时 Node 以未捕获 rejection 退出（非 0），只是 `run17.out` 为空、无 `EXIT` 行；脚本是仓外一次性验证件，不改。
 
 （此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/run17_subgraph_skipped.mjs`。）
+
+## § rev23 — P8.8e 三账号并发（run18）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；3 条低 + 2 条极低：`VERIFICATION.md` 第十轮表复跑 id 配了首跑 `#` 序号——`#35/#19/#3/#37` 实为 `-29/-2a/-2b/-2c`，复跑 `-2e/-2f/-30/-31` 应为 `#39/#21/#7/#41`；两文档「串行 ≥3×(3.0+4.6)≈23s」把 3s delay 与 4.5s 轮询量化开销相加，实际串行约 18–19.5s；首跑 stdout 被复跑覆盖，「首跑同样 EXIT 0 / 7.375s / 6449ms / 4.851s」无原始日志；`connect()` 在顶层 `try/finally` 之外；`ts` 是 mock 页面 `Date.now()`（发送前 renderer 时钟）而非服务端接收时间，文档未注明口径）
+
+### 范围
+
+HEAD `45f0f56`（P8.8d，2026-12-18 17:22:00 +0800）。`git status --short`：` M VERIFICATION.md`、` M rust/README.md`；`git diff --numstat`：`23/2 VERIFICATION.md`、`18/3 rust/README.md`；`git diff --check` 无输出（exit 0）。两文件纯 CRLF、无行尾漂移：`VERIFICATION.md` 159625 B、CRLF 1330 / LF 1330 / CR 1330；`rust/README.md` 64122 B、CRLF 766 / LF 766 / CR 766。diff 仅：VERIFICATION 在「第九轮」段后、「未验证 / 已知缺口（真壳后）」前新增「### 第十轮（P8.8e）：三账号并发…」标题 + 说明 + P0/Phase1/P4 三行表 + 5 段（首跑、4.6s 开销推算、断言覆盖、project_start/切片说明），并把并发缺口 bullet 改为三账号已跑面；README 在第九轮段后新增 "Tenth pass (P8.8e — three accounts at once…)" 段，Next 缺口段把 `three accounts at once` 从未跑移到第十轮已跑面、把 `Two-account concurrency…` 句补上三账号。产品源码 / 测试零 diff；`rust/target/debug/musedesk-desktop.exe` mtime `2026-12-18 15:42:09.245821700 +0800` → **未重编**属实。仓外 `verify-shell/`：`run18_three_accounts.mjs` 17:27:51（11308 B，234 行）、`run18.out` 17:28:39（5601 B，14 行）、`events.jsonl` 17:28:35（111392 B，138 行）、`mock_muse.py` 16:38:20（5949 B，未改）。
+
+**独立执行清单**（未重跑 `run18`、除 `REVIEW.md` 外未改任何文件、未改产品源码 / 测试 / 文档 / 盘面）：
+
+- `git status --short` / `git diff --numstat` / `git diff --check` / 两文档 diff 全文；Python 统计两文件字节与 CRLF/LF/CR 计数；`head -1 REVIEW.md`。
+- 通读 `verify-shell/run18_three_accounts.mjs` 全文（234 行）与 `run18.out` 逐行编号（14 行），对照 `cdp_client.mjs` 的 `connect/evaluate/sleep`。
+- 盘面 10 个目录（首跑 `-28/-29/-2a/-2b/-2c`，复跑 `-2d/-2e/-2f/-30/-31`）：逐个读 `project.json`（name / status / dispatches / createdAt / completedAt）、`state.json` 的 `runs`（state / attempt）、`events.jsonl` 类型序列（10 行）、`artifacts/out-1.md` 全文与 `[tag] echo:` / `#seq`。
+- `verify-shell/events.jsonl`：`wc -l` = 138；最后 12 行逐行解析（129–138 为 run18 两跑增量：每跑 P0 1 + Phase1 3 + P4 1），按 prompt 内 `说明：…` 核对 tag 与标记。
+- 真壳只读 CDP（63857）：`list_bots` 与 `get_state` 中 `mock-bot-C` / `mock-C` 的 id、role、enabled、accountId、url。
+- 源码：`rust/apps/desktop/src/bot_cmds.rs:266-406`（`REPLY_POLL_MS=1500`、`REPLY_STABLE_POLLS=2`、`run_prompt_in_webview` 轮询循环、`account_turn_lock`、`WebviewRunner::run`）与 `rust/crates/musedesk-runtime/src/executor.rs:1290-1460`（`build_request` 的 BotChat 分支、`chat_request_for`、`finalize_reply`）；`p7_kinds.rs` 的 `#[test]` 计数 = 13（复审未重跑 `cargo test`，避免动 `target/`）。
+- 环境：PID 37356 存活与命令行、TCP 63857 / 8765 属主、`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort` 首行、exe mtime。
+- 两文档 `grep`（`三账号` / `three accounts` / `仍缺` / `Still not run` / `#35` / `#37` / `23s`）比对旧表述与数值。
+
+### 盘面 / 证据逐项核对（PASS）
+
+| 项 | 盘上 / 日志事实 | 与文档 |
+|---|---|---|
+| 复跑 P0 `proj-1a2887b2d25-2d` | `completed`、dispatches 3、10 events（`project.started` / in 2 / bot 3（dispatched、artifact、completed）/ out 3 / `project.completed`）、`runs` 三节点 `done`/attempt 1、`artifacts` `out-1.md`+`bot-1.md`、`out-1.md` = `[C] echo:… #5`；`run18.out` 第 2 行 `elapsed=4780ms mock+1`；mock 第 134 行 C `ts=1797586103635`、说明 `预热P0 柠檬派 delay=200` | 一致（4.78s / mock +1 / `[C] echo:`） |
+| 复跑 Phase1 `-2e`(A) / `-2f`(B) / `-30`(C) | 三项目全 `completed`、dispatches 3、10 events、runs in/bot/out `done`/attempt 1；`out-1.md` 分别 `#39` / `#21` / `#7`，各自只含自己的 `[A]/[B]/[C] echo:`；`run18.out` 第 4 行 `elapsed=6438ms`，settle `at` = 1797586114794(A) / …4783(B) / …4779(C)（极差 15ms）；mock 第 135–137 行 tag C/B/A、`ts` `1797586108539`/`…539`/`…540`（极差 1ms），prompt 分别含 `P3 樱桃派` / `P2 香蕉派` / `P1 苹果派` 且不含别的标记 | 盘面/日志一致；表内 `#35/#19/#3` 是首跑值（发现 1） |
+| 复跑 P4 `proj-1a2887b5989-31` | `completed`、dispatches 3、10 events、runs `done`/attempt 1、`out-1.md` = `[A] echo:… #41`；`run18.out` 第 10 行 `elapsed=4845ms mock+1`；mock 第 138 行 A `ts=1797586115005`、说明 `回归P4 葡萄派 delay=200` | pid / 4.845s / mock +1 一致；`#37` 是首跑值（发现 1） |
+| 首跑 `-28`(P0) / `-29`(A) / `-2a`(B) / `-2b`(C) / `-2c`(P4) | 五项目全 `completed`、dispatches 3、10 events、runs `done`/attempt 1；`out-1.md` = `#1` / `#35` / `#19` / `#3` / `#37` 且各自单 tag；mock 第 129–133 行：P0 C `1797586081128`、Phase1 C/A/B `1797586086282`/`…282`/`…287`（极差 5ms）、P4 A `1797586092705`，标记 `柠檬派` / `樱桃派` / `苹果派` / `香蕉派` / `葡萄派` | 项目 id、结果、`ts` 极差 5ms 一致；7.375s / 6449ms / 4.851s / `EXIT 0` 无留档日志（发现 3） |
+| `verify-shell/events.jsonl` | 共 **138** 行 = rev22 后的 128 行（run17 未碰 mock）+ 10 行（两跑各 P0 1 + Phase1 3 + P4 1）；第 129–138 行 tag 序列 `C/C/A/B/A` ×2，`ts` 与 `说明：…` 标记逐行吻合（见上两行） | 一致 |
+| 壳内状态（CDP 只读） | `list_bots` 新增 `mock-bot-C`：id `bot-1a2887ac89b-0`、accountId `acct-1a2887ac4c8-0`、role `worker`、enabled `true`；`get_state` 新增账号 `mock-C`：id `acct-1a2887ac4c8-0`、url `http://127.0.0.1:8765/chat?tag=C`；账号 / bot 各 8 个 | 一致 |
+| `run18.out` | 14 行；第 1 行 `prep C: {"accC":"acct-1a2887ac4c8-0",...}`；第 12 行 `SUMMARY`（Phase1 pids、elapsedMs 6438、sends C/B/A、spread 1）；第 13 行 `ASSERTIONS all passed`；第 14 行 `EXIT 0`；无 `FATAL` / `FAILURES` | 一致 |
+| 源码语义 | `account_turn_lock` 是 `HashMap<account_id, Arc<Mutex<()>>>`，`WebviewRunner::run` 按 account 取锁后 `block_on(run_prompt_in_webview)` → 异号不共享锁、同号串行；`run_prompt_in_webview` 每 1.5s 轮询、连续 2 次相同才返回（≥3 次轮询 ≈4.5s，delay=200 实测 4.78/4.85s 对得上）；`build_request` BotChat 取 bot/account，`chat_request_for` 组 prompt，`finalize_reply` 写 `bot-1.md` 并记 `node.artifact` → 每项目 dispatch in+bot+out=3、events 10（含 bot 的 dispatched/artifact/completed 与 out 的 artifact） | 一致（推算措辞见发现 2） |
+| 环境 | PID **37356** 存活，命令行 `/e/第二电脑/Muse desk/muse-desk/rust/target/debug/musedesk-desktop`；TCP 63857 → PID 1240、8765 → PID 6912；`DevToolsActivePort` = `63857\n/devtools/browser/3c38d437-8325-42b9-bf71-e148717a9d09`；exe mtime 15:42:09.2458217 | 一致（同一壳、未重编、未重启） |
+
+### 逐项核对
+
+1. **工作区与 diff 范围（PASS；数值见发现 1/2/3）** — 只有 `VERIFICATION.md`（+23/-2）与 `rust/README.md`（+18/-3）有改动，产品源码 / 测试零 diff；`git diff --check` 干净；两文件纯 CRLF（CRLF==LF==CR）、字节数与行数一致，无整文件行尾重写。diff 内容与交办一致：VERIFICATION 加第十轮标题/说明/三行表/推断段并把并发缺口 bullet 里「仍缺：三账号同时跑」改成三账号已跑（保留 `broadcast_prompt` / `handoff_conversation` 与焦点切换缺口）；README 加 Tenth pass 段、Next 段从 `Still not run` 删去三账号并把它挂到第十轮已跑面、`Two-account concurrency…` 句补上 `three accounts at once in the tenth (run18)`；`git grep` 无「仍缺：三账号 / three accounts at once」残留（只剩已跑叙述）。
+
+2. **脚本断言逻辑 / 退出口径（PASS；发现 4/5）** — `run18_three_accounts.mjs` 无 TDZ / 未初始化：`port/outPath/mockLog/log/failures/check/mockLines/mockCount/cdp/ev/prepC/makeProject/startAll/finalOf/verifySolo/main` 均先声明后调用，`marker` 在 Phase1 前定义；`prepC` 用 `get_state` / `create_account` / `list_bots` / `create_bot` 幂等查找并断言 `acc.url` 与 `bot.enabled===true`；`makeProject` 在 bot 缺失 / disabled 时返回 `err` 并 throw，graph 为 `in→bot_chat{botId}→out`、`maxDispatches:12`，`create_project` 名称带 `Date.now()`；`startAll` 在同一次 `evaluate` 的循环里同时 `invoke("project_start")`，回调存 `window.__conc18[pid]`（`ok/status/at`），轮询 `sleep(150)` 直到三个都非空，60s 超时 `throw` 不静默返回；`finalOf` 对每个 `invoke` 都 `try/catch` 记入 `errs`（无吞错）；`verifySolo` 断言 `errs` 空、`status==="completed"`、`dispatches===3`、`events.length===10`、runs `in/bot/out` 的 state 均 `"done"`、`out` 含 `[tag] echo:`；Phase1 额外断言每个 `t.done[p.id]` 的 `ok===true && status==="completed"`、out 不含另外两个 tag；mock 用 `before = mockLines()` 行数切片 `slice(before.length)`（不依赖旧行内容）、恰好 3 行、`byTag` 覆盖 `{A,B,C}`、每行 prompt 含自己标记且不含别人标记、`ts` 极差 ≤1500ms；`P0/P4` 各断言 mock 行 +1；`elapsed` 断言 `>=2500 && <7500`；`try/catch/finally` 打 `FATAL` / `FAILURES` / `ASSERTIONS all passed` / `EXIT`，失败 `process.exitCode=1` 与 `EXIT 1` 一致，最后 `cdp.close()`。边界观察：`verifySolo` 未断言 `attempt===1` 与 `#seq`（文档表写 attempt 1 为盘面事实，断言清单只承诺 done；`#` 未承诺）；跨 tag 排除只在 Phase1 断言；`const cdp = await connect(port)` 在顶层 `try/finally` 之外（发现 4）；`ts` / settle `at` 为页面时钟、`elapsed` 为 Node 侧时钟（发现 5）。
+
+3. **盘面 10 项目（PASS；序号见发现 1）** — 10 个目录全在且 `project.json.name` 为 `三号并发-预热-P0/并行-P1..P3/回归-P4-<ts>`；全部 `completed`、dispatches 3、`events.jsonl` 10 行、`state.json` 三节点 `done`/attempt 1、`artifacts` 含 `out-1.md` 与 `bot-1.md`、`out-1.md` 只含自己的 `[tag] echo:`（A/B/C 对应 `-29/-2e`、`-2a/-2f`、`-2b/-30`，P0 `-28/-2d` 为 C，P4 `-2c/-31` 为 A）。复跑三组 `#seq` 分别为 `-2d #5`、`-2e/-2f/-30 #39/#21/#7`、`-31 #41`；首跑为 `-28 #1`、`-29/-2a/-2b #35/#19/#3`、`-2c #37`。盘面 `project.json.completedAt` 仍是步开始时的冻结时间（如 `-2e` 1797586108450 与 mock 发送 `…108539` 相差 89ms），与文档「事件日志不能算耗时」一致。
+
+4. **mock `events.jsonl` 与时钟口径（PASS；发现 5）** — 138 行；增量 10 行按两跑分组，tag 集合 `{A,B,C}` 齐、每行 prompt 含对应 `说明：…` 标记（P0 柠檬派 / P1 苹果派 / P2 香蕉派 / P3 樱桃派 / P4 葡萄派）且不含别的标记；复跑 Phase1 `ts` 极差 1ms（`…08539/…08539/…08540`）、首跑 5ms（`…86282/…86282/…86287`）；`ts` 来自 `mock_muse.py` 页面脚本 `fetch('/_event', { body: JSON.stringify({tag, prompt, href, ts: Date.now()}) })`，是 **renderer 页面时钟**在发送前的时刻，由 Python 服务端原样追加进文件，不是服务端收到请求的时钟；`send ts spread` 只能证明三次发送动作在页面时钟上同时，不测服务端到达/处理时间。
+
+5. **壳内状态（PASS）** — 见上表：`mock-C` 与 `mock-bot-C` 的 id / url / role / enabled / accountId 与脚本 `prepC` 输出、`run18.out` 第 1 行及文档逐字一致；本轮只读查询，未创建 / 修改任何壳体数据。
+
+6. **源码语义（PASS；推算见发现 2）** — `account_turn_lock(account_id)` 按账号 id 返回独立 `Arc<Mutex<()>>`，`WebviewRunner::run` 在 blocking 线程上持该锁调用 `run_prompt_in_webview`：三个不同账号（botA/B/C 各绑 acct-A/B/C）互不共享锁，可并行；同账号才排队。`run_prompt_in_webview` 的固定开销来自轮询：发送后每 `REPLY_POLL_MS=1500` 读一次最后气泡，`REPLY_STABLE_POLLS=2` 需连续两次相同，即使回复即刻出现也需 3 次读取（≈4.5s），与 delay=200 的 P0/P4 4.78/4.85s 吻合；`REPLY_TIMEOUT_MS=240_000` 未触及。每项目 3 dispatches = in 1 + bot 1 + out 1；10 events = `project.started` + in(dispatched/completed) + bot(dispatched/artifact/completed) + out(dispatched/artifact/completed) + `project.completed`，与 10 个目录逐一吻合。
+
+7. **环境（PASS）** — 见上表：PID 37356 存活且就是该 exe；`DevToolsActivePort` 63857 与端口监听一致；8765 由 PID 6912（mock python）监听；exe mtime `15:42:09.245821700` 未变，源码零 diff → 未重编；`p7_kinds.rs` 13 个 `#[test]` 与「13 passed」计数一致（未重跑）。
+
+8. **文档自洽 / 旧表述（PASS；发现 1/2/3/5）** — 第十轮段与 README Tenth pass 段的 elapsed 6438ms、mock 极差 1ms/5ms、P0 4.78s、P4 4.845s、10 events / 3 dispatches、20 个新项目 id、mock 138 行、assertions 覆盖清单均可与盘面 / `run18.out` 对号，唯 `#35/#19/#3/#37` 与复跑 id 不对应（发现 1），串行 23s 推算偏高（发现 2），首跑数值无留档（发现 3），时钟口径未注明（发现 5）；`VERIFICATION.md` 缺口 bullet 已无「仍缺：三账号同时跑」，README `Still not run in a real shell window` 已只剩焦点切换与 `MAX_SUBGRAPH_DEPTH` 拒绝分支，`Two-account concurrency…` 已补三账号。
+
+### 非阻断发现
+
+1. **（低，文档数值串用）`VERIFICATION.md:1287-1288` 复跑项目 id 配了首跑 `#` 序号** — 表中 Phase1 项目是复跑 `-2e/-2f/-30`，但 `out-1.md` 写 `#35/#19/#3`；P4 项目是复跑 `-31`，却写 `#37`。盘上这些序号属于首跑 `-29/-2a/-2b/-2c`；复跑实际为 `-2e #39`、`-2f #21`、`-30 #7`、`-31 #41`（mock 第 135–138 行与 `run18.out` 第 5/6/7/11 行均可证）。`rust/README.md` 第十轮段未写具体 `#`，无此错。修：VERIFICATION 表里 4 处改成 `#39 / #21 / #7` 与 `#41`（或明确标为首跑数值并换回首跑 id）。
+
+2. **（低，文档推算）两文档「串行 ≥ 3×(3.0s+4.6s)≈23s」把 3s delay 与轮询量化开销重复相加** — `run_prompt_in_webview` 的 `4.6s` 固定开销本身已经是 `REPLY_POLL_MS=1500 × 3 次轮询 ≈4.5s`（`REPLY_STABLE_POLLS=2` 再加首次读取）；delay=3000 的回复落在第 3 秒，只会多约 1 次轮询，单 turn ≈6.0–6.5s（两跑并行实测 6438 / 6449ms 正好是该量级），串行 3 个应约 `3×6.0–6.5 ≈ 18–19.5s`，而非 23s。并行结论（6.44s 远小于串行 ~18s，且 `ts` 极差 1–5ms）不受影响。修：`VERIFICATION.md:1292-1293` 与 `rust/README.md:714-715` 把 `23s` 改为约 `18–19s`，并把 4.6s 注成「轮询量化固定开销，随 delay 只按 1.5s 步进增加」。
+
+3. **（低，证据留档）首跑 stdout / 退出码被复跑覆盖** — 脚本第 16 行 `fs.writeFileSync(outPath, "")` 开跑即截断 `run18.out`，所以现存 14 行只是复跑；文档 `VERIFICATION.md:1290-1291`「首跑（`-28/-29/-2a/-2b/-2c`）同样 `EXIT 0`：P0 7.375s、Phase1 6449ms、P4 4.851s」中的耗时与退出码无原始日志可核（盘上 5 个首跑目录、mock 5 行、`ts` 极差 5ms 与 ~6s 量级时间线可间接印证首跑确实发生；复跑 7.375/6449 不能反推首跑精确值）。与 rev22 发现 3 同类。修：保留首跑输出（`RUN18_OUT` 环境变量或复跑前改名 `run18.first.out`），或文档把首跑耗时标为「现场读数、无留档 stdout」。
+
+4. **（极低，脚本健壮性）`const cdp = await connect(port)`（第 31 行）在顶层 `try/finally` 之外** — 连不上 CDP 时 `run18.out` 已被第 16 行清空，进程以未捕获 top-level rejection 退出，既无 `FATAL` 也无 `EXIT 1` 行（与 rev22 发现 6 同型）。修：`let cdp = null;` 提前，`connect` 移入 `try`，`finally` 里 `cdp?.close()`；或 connect 失败先 `log("FATAL", …)` 再退出。
+
+5. **（极低，文档口径）`ts` / settle `at` 为页面时钟、`elapsed` 为 Node 侧时钟，文档未注明** — mock 的 `ts` 是页面 JS `Date.now()`（`fetch` 发出前，renderer 时钟，服务端仅原样追加）；`window.__conc18[pid].at` 也是页面 `Date.now()`；`elapsed` 是 Node 驱动 `Date.now()` 从 `evaluate` 前到三个 `project_start` promise 全部 settle 的墙钟，包含 invoke 往返与 ≤150ms 轮询粒度，不含建项目与 P0 预热。文档说「发送 `ts` 极差」「elapsed」本身准确，但建议在 `VERIFICATION.md:1292-1296` 或 README 括号注一句「`ts` = mock 页面发送前 `Date.now()`（非服务端到达时刻）；`elapsed` 含驱动轮询粒度」，避免读者误当成服务端收包时间 / 精确执行时长。另 `verifySolo` 只断言 runs 三个 state=`done`（未断言 attempt=1），表内 attempt 1 为盘面事实、断言清单措辞一致，无需改代码。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未 commit、未重跑 `run18`、未改其他文件（未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md` / 仓外脚本 / 盘面，未 checkout/stash）；改完后 `git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M rust/README.md
+```
+
+### 主线程处理（rev23 之后，commit 前）
+
+- **nit 1（已修）** — `VERIFICATION.md` 第十轮表 Phase1 三处 `#` 改回复跑实际值 `[A] #39` / `[B] #21` / `[C] #7`，P4 改 `#41`；首跑序号 `#1` / `#35` / `#19` / `#3` / `#37`（首跑 P4 `-2c` 为 `#37`）另在首跑说明句里列出，不再与复跑 id 混用。
+- **nit 2（已修）** — 两文档把 23s 推算改为：`4.6s` 是轮询量化开销（`REPLY_POLL_MS=1500` × 3 次轮询，`REPLY_STABLE_POLLS=2` 再加首次读取），`delay=3000` 只多约 1 次 1.5s 轮询 → 单 turn ≈6.0–6.5s，三个 turn 串行应 ≥ ~18–19.5s（`VERIFICATION.md` 第十轮段与缺口 bullet、`rust/README.md` Tenth pass 段同步）；并行结论不变。
+- **nit 3（已修：标注，未重跑）** — 首跑 stdout 被复跑覆盖是既成事实，不重跑（重跑也不是首跑）；`VERIFICATION.md` 把首跑耗时明确标为「现场读数、无留档 stdout」，由盘上 5 个首跑目录、mock 对应 5 行与 ~6s 量级时间线间接印证。
+- **nit 4（保留）** — `const cdp = await connect(port)` 仍在顶层 `try/finally` 之外；仓外一次性验证脚本，不改。
+- **nit 5（已修 + 保留）** — `VERIFICATION.md` 第十轮段末加「时钟口径」句、`rust/README.md` Tenth pass 末加 `Clocks:` 句（`ts` = mock 页面 `fetch` 前 `Date.now()`，非服务端到达；`elapsed` = Node 墙钟含 invoke 往返与 ≤150ms 轮询粒度）；`verifySolo` 不断言 `attempt===1`、表内 attempt 1 为盘面事实，断言清单措辞一致，不改脚本。
+
+（此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md`，未改仓外脚本、未改源码、未重跑 `run18`。）
+
