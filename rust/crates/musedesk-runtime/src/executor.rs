@@ -34,6 +34,7 @@ fn input_now(input: &GraphInput) -> i64 {
     match input {
         GraphInput::Start { now }
         | GraphInput::Pause { now }
+        | GraphInput::Cancel { now }
         | GraphInput::Resume { now }
         | GraphInput::Tick { now }
         | GraphInput::NodeCompleted { now, .. }
@@ -139,6 +140,10 @@ pub struct Executor {
     /// Subgraph nesting level (0 = top-level). A `Subgraph` node runs a fresh nested executor
     /// with `depth + 1`; at `MAX_SUBGRAPH_DEPTH` the node fails as a config error.
     depth: u32,
+    /// `false` for a nested `Subgraph` executor: it evaluates the child graph in memory only and
+    /// never touches the child project's `project.json` / `state.json` / `cache.json` /
+    /// `events.jsonl` / `artifacts/`. A child project keeps whatever state its own run saved.
+    persist: bool,
     /// Test seam (R6): total event appends attempted by this executor.
     event_writes: u32,
     /// Test seam (R6): 1-based index of the event append that fails once (`None` = no fault).
@@ -169,13 +174,15 @@ impl Executor {
             now: 0,
             event_seq,
             depth: 0,
+            persist: true,
             event_writes: 0,
             event_fail_at: None,
         }
     }
 
     /// Fresh executor for a `Subgraph` node: no state / cache inherited from a previous
-    /// invocation of the referenced project, and `depth` incremented for the recursion guard.
+    /// invocation of the referenced project, `depth` incremented for the recursion guard, and
+    /// `persist = false` so the child project's own files are left untouched.
     fn nested(store: Store, project: Project, bots: Vec<Bot>, depth: u32) -> Self {
         let salt = role_salt(&bots);
         let state = GraphState::new(&project.id, &project.graph, project.max_dispatches, &salt);
@@ -193,6 +200,7 @@ impl Executor {
             now: 0,
             event_seq,
             depth,
+            persist: false,
             event_writes: 0,
             event_fail_at: None,
         }
@@ -295,6 +303,14 @@ impl Executor {
         self.advance(GraphInput::Resume { now }, runner)
     }
 
+    /// Stops the run (`GraphInput::Cancel`): every node that has not settled becomes
+    /// `Cancelled`, the project status becomes `cancelled`, and the cancel flag is cleared.
+    /// Idempotent; a `completed` / `failed` project is left as it is.
+    pub fn cancel<R: NodeRunner>(&mut self, now: i64, runner: &R) -> Result<(), String> {
+        let _ = self.store.clear_cancel(&self.project.id);
+        self.advance(GraphInput::Cancel { now }, runner)
+    }
+
     pub fn human_decision<R: NodeRunner>(
         &mut self,
         node_id: &str,
@@ -320,12 +336,51 @@ impl Executor {
         self.state = state;
         self.chain(cmds, runner)?;
         self.sync_project();
-        self.store
-            .save_project(&self.project)
-            .map_err(|e| e.to_string())?;
-        self.save_state();
-        self.save_cache();
+        if self.persist {
+            // a cancel request that arrived after the last checkpoint is dropped here: `chain`
+            // has no dispatches left, and a leftover flag would cancel the *next* run of this
+            // project (e.g. after a graph edit cleared `state.json`)
+            let _ = self.store.clear_cancel(&self.project.id);
+            self.store
+                .save_project(&self.project)
+                .map_err(|e| e.to_string())?;
+            self.save_state();
+            self.save_cache();
+        }
         Ok(())
+    }
+
+    /// Cooperative cancellation. `project_cancel` (another command, another `Executor`) drops
+    /// `cancel.flag` into the project dir; the first checkpoint that sees it applies
+    /// `GraphInput::Cancel` to *this* executor's state, records the emitted events and clears the
+    /// flag. Returns `true` once the run is cancelled (the caller stops dispatching).
+    ///
+    /// A nested (`persist = false`) executor never touches the child project's flag: the child's
+    /// own cancel request belongs to the child's own run.
+    fn poll_cancel(&mut self) -> bool {
+        if self.state.cancelled {
+            return true;
+        }
+        if !self.persist || !self.store.cancel_requested(&self.project.id) {
+            return false;
+        }
+        let _ = self.store.clear_cancel(&self.project.id);
+        let (st, cmds) = reduce_graph(
+            &self.project.graph,
+            &self.state,
+            &GraphInput::Cancel { now: self.now },
+        );
+        self.state = st;
+        for cmd in cmds {
+            match cmd {
+                Command::EmitEvent { kind, node_id, text } => {
+                    let _ = self.record_event(&kind, node_id, text);
+                }
+                Command::Notify { level, message } => self.notifications.push((level, message)),
+                _ => {}
+            }
+        }
+        true
     }
 
     // -- command execution --------------------------------------------------
@@ -390,6 +445,13 @@ impl Executor {
             },
         };
 
+        // a cancel that landed while the node was running (checked inside `run_pool` /
+        // `run_subgraph`) already marked it `Cancelled` in `self.state` — drop the partial
+        // outcome instead of feeding it back to the reducer
+        if self.state.cancelled {
+            return Ok(());
+        }
+
         let (st, follow) = match outcome {
             Ok(value) => {
                 // F1: a partially failed pool is a degraded result — caching it would keep the
@@ -444,8 +506,20 @@ impl Executor {
                     cache_key,
                     attempt,
                 } => {
+                    // cancel checkpoint: stop right before dispatching new work (events for work
+                    // that already finished are recorded first, so the log stays truthful)
+                    if self.poll_cancel() {
+                        return Ok(());
+                    }
                     // depth-first: nested reduce results are chained inside run_node
                     self.run_node(&node_id, kind, &inputs, cache_key, attempt, runner)?;
+                    // the node itself cancelled the run (a `bot_pool` stop): the rest of this
+                    // queue (already-enqueued `node.dispatched` events, sibling `RunNode`s)
+                    // belongs to work that will never run — drop it instead of logging dispatches
+                    // after `project.cancelled`
+                    if self.state.cancelled {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -488,7 +562,7 @@ impl Executor {
                     Value::Null => String::new(),
                     other => other.to_string(),
                 };
-                if !text.trim().is_empty() {
+                if self.persist && !text.trim().is_empty() {
                     let path = self
                         .store
                         .write_artifact(&self.project.id, node_id, attempt, &text)
@@ -524,19 +598,20 @@ impl Executor {
                         candidate_count(inputs.get("candidates"))
                     )));
                 }
-                // tally by trimmed text; first-seen order decides ties
-                let mut tally: Vec<(String, u32)> = Vec::new();
+                // tally by normalised text (case / width / whitespace / punctuation insensitive);
+                // first-seen order decides ties, and the first-seen spelling is what gets shown
+                let mut tally: Vec<(String, String, u32)> = Vec::new();
                 for (_, text) in &picked {
-                    let key = text.trim().to_string();
-                    match tally.iter_mut().find(|(t, _)| *t == key) {
-                        Some((_, n)) => *n += 1,
-                        None => tally.push((key, 1)),
+                    let key = normalize_vote(text);
+                    match tally.iter_mut().find(|(k, _, _)| *k == key) {
+                        Some((_, _, n)) => *n += 1,
+                        None => tally.push((key, text.trim().to_string(), 1)),
                     }
                 }
-                let mut best = (tally[0].0.clone(), tally[0].1);
-                for (t, n) in &tally {
+                let mut best = (tally[0].1.clone(), tally[0].2);
+                for (_, rep, n) in &tally {
                     if *n > best.1 {
-                        best = (t.clone(), *n);
+                        best = (rep.clone(), *n);
                     }
                 }
                 Ok(json!({
@@ -544,7 +619,10 @@ impl Executor {
                         "winner": best.0,
                         "count": best.1,
                         "total": picked.len(),
-                        "tally": tally.iter().map(|(t, n)| json!({ "text": t, "count": n })).collect::<Vec<_>>(),
+                        "tally": tally
+                            .iter()
+                            .map(|(k, t, n)| json!({ "text": t, "key": k, "count": n }))
+                            .collect::<Vec<_>>(),
                     }
                 }))
             }
@@ -646,10 +724,14 @@ impl Executor {
                     Ok(v) => v.to_string(),
                     Err(_) => serde_json::to_string(&raw).unwrap_or_else(|_| "\"\"".into()),
                 };
-                let filled = template
-                    .replace("{{in_json}}", &in_json)
-                    .replace("{{in_str}}", &in_str)
-                    .replace("{{in}}", &raw);
+                let filled = fill_template(
+                    template,
+                    &[
+                        ("{{in_json}}", &in_json),
+                        ("{{in_str}}", &in_str),
+                        ("{{in}}", &raw),
+                    ],
+                );
                 let parsed: Value = serde_json::from_str(&filled).map_err(|e| {
                     NodeFail::config(format!(
                         "transform: template is not valid JSON after substitution: {e}"
@@ -727,10 +809,11 @@ impl Executor {
                             Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
                             other => other.to_string(),
                         };
-                        template
-                            .replace("{{item_json}}", &item_json)
-                            .replace("{{item}}", &text)
-                            .replace("{{index}}", &i.to_string())
+                        let idx = i.to_string();
+                        fill_template(
+                            &template,
+                            &[("{{item_json}}", &item_json), ("{{item}}", &text), ("{{index}}", &idx)],
+                        )
                     })
                     .collect();
                 Ok(json!({ "out": out, "count": out.len(), "truncated": truncated }))
@@ -934,6 +1017,20 @@ impl Executor {
         })?;
         let mut child = Executor::nested(self.store.clone(), child_project, self.bots.clone(), self.depth + 1);
         child.start(self.now, runner).map_err(NodeFail::retryable)?;
+        // the child ran in memory only (`persist = false`): record one line on the *parent* log
+        // so the subgraph invocation is still traceable without touching the child's files
+        self.record_event(
+            "node.subgraph",
+            Some(node_id.to_string()),
+            Some(format!(
+                "project {pid}: {} dispatch(es), completed={} failed={} cancelled={}",
+                child.state.dispatches,
+                child.state.completed,
+                child.state.failed,
+                child.state.cancelled
+            )),
+        )
+        .map_err(NodeFail::retryable)?;
         if child.state.dispatches > 0 {
             let (st, _) = reduce_graph(
                 &self.project.graph,
@@ -949,6 +1046,12 @@ impl Executor {
         if child.state.failed {
             return Err(NodeFail::retryable(format!(
                 "subgraph {node_id}: project {pid} failed ({} dispatch(es))",
+                child.state.dispatches
+            )));
+        }
+        if child.state.cancelled {
+            return Err(NodeFail::config(format!(
+                "subgraph {node_id}: project {pid} was cancelled ({} dispatch(es))",
                 child.state.dispatches
             )));
         }
@@ -1082,6 +1185,13 @@ impl Executor {
         let mut errors: Vec<String> = Vec::new();
 
         for bid in &bot_ids {
+            // cancel checkpoint: one worker is a full webview turn (minutes), so the roster is
+            // stopped between workers instead of running every remaining bot first
+            if self.poll_cancel() {
+                return Err(NodeFail::config(format!(
+                    "bot_pool {node_id}: cancelled by user"
+                )));
+            }
             let bot = self.bots.iter().find(|b| b.id == *bid).cloned();
             let bot_name = bot.as_ref().map(|b| b.name.clone()).unwrap_or_default();
             let outcome: Result<Value, String> = match bot {
@@ -1177,6 +1287,12 @@ impl Executor {
             }
         }
 
+        // a cancel that landed during the last worker: the pool is done, the run is not
+        if self.poll_cancel() {
+            return Err(NodeFail::config(format!(
+                "bot_pool {node_id}: cancelled by user"
+            )));
+        }
         if ok == 0 {
             return Err(NodeFail::retryable(format!(
                 "bot_pool {node_id}: all {failed} worker(s) failed: {}",
@@ -1325,7 +1441,7 @@ impl Executor {
             .contract
             .clone()
             .unwrap_or_else(|| parse_output_contract(&raw));
-        if !contract.raw.trim().is_empty() {
+        if self.persist && !contract.raw.trim().is_empty() {
             let path = match tag {
                 Some(t) => {
                     self.store
@@ -1368,6 +1484,11 @@ impl Executor {
         bot_id: Option<String>,
         text: Option<String>,
     ) -> Result<(), String> {
+        if !self.persist {
+            // a nested `Subgraph` executor evaluates the child graph in memory only: its events
+            // must not be appended to the child project's events.jsonl
+            return Ok(());
+        }
         self.event_writes += 1;
         if self.event_fail_at == Some(self.event_writes) {
             // test seam: fail this one append, then behave normally
@@ -1394,6 +1515,8 @@ impl Executor {
         self.project.updated_at = self.now;
         self.project.status = if self.state.failed {
             ProjectStatus::Failed
+        } else if self.state.cancelled {
+            ProjectStatus::Cancelled
         } else if self.state.completed {
             ProjectStatus::Completed
         } else if self.state.paused {
@@ -1409,12 +1532,107 @@ impl Executor {
     }
 }
 
+/// One-pass template fill: scans `template` left to right and substitutes the first matching
+/// token at each position. A substituted value is never re-scanned, so an input that itself
+/// contains `{{in}}` / `{{item}}` stays literal instead of being expanded a second time (chained
+/// `str::replace` calls expanded whatever the earlier replacement had inserted).
+fn fill_template(template: &str, tokens: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        match tokens
+            .iter()
+            .find(|(tok, _)| !tok.is_empty() && rest.starts_with(tok))
+        {
+            Some((tok, val)) => {
+                out.push_str(val);
+                rest = &rest[tok.len()..];
+            }
+            None => {
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
 fn value_to_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Comparison key for `merge_vote`: full-width ASCII folded to half-width, lowercased, whitespace
+/// runs collapsed to a single space, punctuation dropped. `"方案X"`, `" 方案x "`, `"方案X！"` and
+/// `"方案Ｘ。"` all land in the same bucket, so the vote counts agreement rather than byte-equal
+/// strings. The winner / tally still show the first-seen spelling.
+fn normalize_vote(text: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        let c = fold_width(ch);
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if c.is_ascii_punctuation() || is_cjk_punctuation(c) {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        for lc in c.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn fold_width(c: char) -> char {
+    match c as u32 {
+        0x3000 => ' ',
+        0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn is_cjk_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '；'
+            | '：'
+            | '、'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '〈'
+            | '〉'
+            | '〔'
+            | '〕'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '…'
+            | '—'
+            | '·'
+            | '～'
+    )
 }
 
 /// Reads `field` out of a JSON value: an exact top-level key wins, otherwise a dotted path

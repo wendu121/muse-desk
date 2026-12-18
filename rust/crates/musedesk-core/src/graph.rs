@@ -193,6 +193,10 @@ pub enum NodeState {
     Failed,
     Skipped,
     WaitingHuman,
+    /// Stopped by `GraphInput::Cancel` before it finished (it was idle, queued, running or
+    /// waiting for a human). Terminal: a cancelled node never becomes `Done` — a late
+    /// `NodeCompleted` / `NodeFailed` for it is ignored.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -245,6 +249,10 @@ pub struct GraphState {
     pub paused: bool,
     pub completed: bool,
     pub failed: bool,
+    /// Set by `GraphInput::Cancel`: the run was stopped by the user. Terminal — `Start`,
+    /// `Pause` and `Resume` are no-ops afterwards, and `enqueue_ready` never dispatches again.
+    #[serde(default)]
+    pub cancelled: bool,
     pub updated_at: i64,
 }
 
@@ -266,6 +274,7 @@ impl GraphState {
             paused: false,
             completed: false,
             failed: false,
+            cancelled: false,
             updated_at: 0,
         }
     }
@@ -278,6 +287,11 @@ pub enum GraphInput {
         now: i64,
     },
     Pause {
+        now: i64,
+    },
+    /// Stop the run: every node that has not settled (`Idle` / `Queued` / `Running` /
+    /// `WaitingHuman`) becomes `Cancelled` and the state becomes terminal. Idempotent.
+    Cancel {
         now: i64,
     },
     Resume {
@@ -406,7 +420,9 @@ fn resolve_inputs(graph: &Graph, st: &GraphState, node_id: &str) -> InputResolut
             None => return InputResolution::Blocked,
         };
         match up.state {
-            NodeState::Failed | NodeState::Skipped => return InputResolution::Skipped,
+            NodeState::Failed | NodeState::Skipped | NodeState::Cancelled => {
+                return InputResolution::Skipped
+            }
             NodeState::Done => {
                 let out = up.output.clone().unwrap_or(Value::Null);
                 match extract_port(&out, &e.from.port) {
@@ -424,7 +440,7 @@ fn resolve_inputs(graph: &Graph, st: &GraphState, node_id: &str) -> InputResolut
 }
 
 fn enqueue_ready(graph: &Graph, st: &mut GraphState, cmds: &mut Vec<Command>, now: i64) {
-    if st.paused || st.completed || st.failed {
+    if st.paused || st.completed || st.failed || st.cancelled {
         return;
     }
     let order = match topo_order(graph) {
@@ -512,7 +528,7 @@ fn enqueue_ready(graph: &Graph, st: &mut GraphState, cmds: &mut Vec<Command>, no
 }
 
 fn check_terminal(graph: &Graph, st: &mut GraphState, cmds: &mut Vec<Command>, now: i64) {
-    if st.completed || st.failed {
+    if st.completed || st.failed || st.cancelled {
         return;
     }
     let any_active = st.runs.values().any(|r| {
@@ -576,7 +592,7 @@ pub fn reduce_graph(graph: &Graph, state: &GraphState, input: &GraphInput) -> (G
 
     match input {
         GraphInput::Start { now } => {
-            if st.started {
+            if st.started || st.cancelled {
                 return (st, cmds);
             }
             st.started = true;
@@ -589,6 +605,9 @@ pub fn reduce_graph(graph: &Graph, state: &GraphState, input: &GraphInput) -> (G
             enqueue_ready(graph, &mut st, &mut cmds, *now);
         }
         GraphInput::Pause { now } => {
+            if st.cancelled || st.completed || st.failed {
+                return (st, cmds);
+            }
             st.paused = true;
             st.updated_at = *now;
             cmds.push(Command::EmitEvent {
@@ -597,7 +616,43 @@ pub fn reduce_graph(graph: &Graph, state: &GraphState, input: &GraphInput) -> (G
                 text: None,
             });
         }
+        GraphInput::Cancel { now } => {
+            // idempotent; a finished project has nothing left to stop
+            if st.cancelled || st.completed || st.failed {
+                return (st, cmds);
+            }
+            st.cancelled = true;
+            st.paused = false;
+            st.updated_at = *now;
+            let mut stopped = 0usize;
+            for r in st.runs.values_mut() {
+                if matches!(
+                    r.state,
+                    NodeState::Idle
+                        | NodeState::Queued
+                        | NodeState::Running
+                        | NodeState::WaitingHuman
+                ) {
+                    r.state = NodeState::Cancelled;
+                    r.finished_at = Some(*now);
+                    stopped += 1;
+                }
+            }
+            cmds.push(Command::EmitEvent {
+                kind: "project.cancelled".into(),
+                node_id: None,
+                text: Some(format!("{stopped} node(s) stopped")),
+            });
+            cmds.push(Command::Notify {
+                level: "info".into(),
+                message: "project cancelled".into(),
+            });
+        }
         GraphInput::Resume { now } => {
+            // a cancelled run is terminal: resuming it would silently re-dispatch stopped work
+            if st.cancelled {
+                return (st, cmds);
+            }
             st.paused = false;
             // A resume after budget exhaustion grants one more window: the cap never shrinks, so
             // without this a paused project could never dispatch again (it would re-trip the

@@ -803,11 +803,12 @@ function renderProject() {
   const start = $("wb-start");
   const pause = $("wb-pause");
   const resume = $("wb-resume");
+  const cancelBtn = $("wb-cancel");
 
   if (!project) {
     $("wb-title").textContent = "工作台";
     $("wb-sub").textContent = "在左侧新建或选择一个项目";
-    start.disabled = pause.disabled = resume.disabled = true;
+    start.disabled = pause.disabled = resume.disabled = cancelBtn.disabled = true;
     $("wb-edges").textContent = "";
     $("wb-events").textContent = "";
     $("wb-artifacts").textContent = "";
@@ -836,9 +837,12 @@ function renderProject() {
     (gs && gs.completed ? " · 已完成" : "");
 
   const notStarted = !gs || !gs.started;
-  start.disabled = wb.busy || !notStarted;
+  // a cancelled run is terminal: `start` on it would be a no-op, so do not offer it
+  start.disabled = wb.busy || !notStarted || st === "cancelled";
   pause.disabled = wb.busy || st !== "running";
   resume.disabled = wb.busy || st !== "paused";
+  // 取消 stays clickable while a step is in flight (`wb.busy`): that is exactly when it is needed
+  cancelBtn.disabled = st !== "running" && st !== "paused";
   $("wb-busy").classList.toggle("hidden", !wb.busy);
 
   // ---- cards first: edges anchor to the live port elements ----
@@ -1255,6 +1259,27 @@ $("wb-pause").addEventListener("click", () => {
 
 $("wb-resume").addEventListener("click", () => {
   if (wb.projectId) runStep("project_resume", { projectId: wb.projectId });
+});
+
+// 取消 bypasses runStep: runStep returns early while `wb.busy`, and a long `bot_pool` step keeps
+// the UI busy for minutes. The command only drops the cancel flag for an in-flight step; the
+// pending runStep lands the cancelled report when the executor stops.
+$("wb-cancel").addEventListener("click", async () => {
+  if (!wb.projectId) return;
+  try {
+    const report = await invoke("project_cancel", { projectId: wb.projectId });
+    if (!wb.busy && report && report.project) {
+      wb.project = report.project;
+      wb.graphState = report.state;
+      wb.projects = wb.projects.map((p) => (p.id === report.project.id ? report.project : p));
+      await loadProjectData();
+      renderProjects();
+      renderProject();
+    }
+  } catch (e) {
+    console.error(e);
+    alert(String(e));
+  }
 });
 
 $("wb-preview-close").addEventListener("click", () => {

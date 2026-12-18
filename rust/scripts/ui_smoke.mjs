@@ -96,7 +96,7 @@ const FAKE_TAURI = String.raw`
     return {
       projectId: p.id, runs: runs, dispatches: 0, maxDispatches: p.maxDispatches,
       roleSalt: "0000000000000000", started: false, paused: false, completed: false,
-      failed: false, updatedAt: 0,
+      failed: false, cancelled: false, updatedAt: 0,
     };
   }
   function ev(projectId, type, extra) {
@@ -303,6 +303,19 @@ const FAKE_TAURI = String.raw`
       const p = db.projects.find((x) => x.id === a.projectId);
       p.status = "paused";
       return report(p, db.state[a.projectId] || null, []);
+    },
+    project_cancel: (a) => {
+      const p = db.projects.find((x) => x.id === a.projectId);
+      const st = db.state[a.projectId] || makeState(p);
+      db.state[a.projectId] = st;
+      st.cancelled = true;
+      st.paused = false;
+      for (const r of Object.values(st.runs)) {
+        if (["idle", "queued", "running", "waiting_human"].indexOf(r.state) >= 0) r.state = "cancelled";
+      }
+      p.status = "cancelled";
+      ev(a.projectId, "project.cancelled");
+      return report(p, st, [{ level: "info", message: "project cancelled" }]);
     },
     project_human_decision: (a) => decide(a.projectId, a.nodeId, a.approve),
     accounts_set_visible: () => null,
@@ -697,6 +710,29 @@ const TEST_SRC = String.raw`
   await sleep(150);
   const cronNode = lastGraph().nodes.find((n) => n.id === "cron");
   ok("P7.1: trigger_schedule save persists config.cron", !!cronNode && cronNode.config.cron === "*/5 * * * *", JSON.stringify(cronNode && cronNode.config));
+
+  // ---- P8: cancel (cooperative stop)
+  $("btn-add-project").click();
+  await sleep(30);
+  $("p-name").value = "取消测试闸门";
+  $("p-brief").value = "跑起来再取消";
+  $("p-bot").value = "bot-1";
+  $("project-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await sleep(250);
+  ok("P8: cancel disabled while the project is idle", $("wb-cancel").disabled);
+  $("wb-start").click();
+  await sleep(200);
+  ok("P8: cancel enabled while the project is running", !$("wb-cancel").disabled);
+  ok("P8: one card waiting_human before cancel", document.querySelectorAll(".node-card.state-waiting_human").length === 1);
+  $("wb-cancel").click();
+  await sleep(250);
+  const cancelCall = window.__calls.filter((c) => c.cmd === "project_cancel").pop();
+  ok("P8: project_cancel invoked with the running project", !!cancelCall && cancelCall.args.projectId === "proj-3", JSON.stringify(cancelCall && cancelCall.args));
+  ok("P8: unsettled cards render state-cancelled (3)", document.querySelectorAll(".node-card.state-cancelled").length === 3, document.querySelectorAll(".node-card.state-cancelled").length);
+  ok("P8: settled card stays done", document.querySelectorAll(".node-card.state-done").length === 1, document.querySelectorAll(".node-card.state-done").length);
+  ok("P8: cancelled card badge has the cancelled style", getComputedStyle(document.querySelector(".node-card.state-cancelled .node-state")).backgroundColor === "rgb(230, 226, 234)", getComputedStyle(document.querySelector(".node-card.state-cancelled .node-state")).backgroundColor);
+  ok("P8: start/cancel/pause/resume disabled after cancel", $("wb-start").disabled && $("wb-cancel").disabled && $("wb-pause").disabled && $("wb-resume").disabled);
+  ok("P8: status line shows cancelled", $("wb-sub").textContent.indexOf("cancelled") >= 0, $("wb-sub").textContent);
 
   // ---- back to accounts tab
   document.querySelector('.tab[data-tab="accounts"]').click();

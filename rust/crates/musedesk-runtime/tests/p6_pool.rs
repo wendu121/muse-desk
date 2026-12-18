@@ -1452,3 +1452,216 @@ fn raising_the_budget_over_an_overrun_keeps_the_cap_above_dispatches() {
     assert!(exec2.state.completed);
     assert_eq!(exec2.state.dispatches, 7, "in + pool + 3 extra + merge + out");
 }
+
+// ---------------------------------------------------------------------------
+// merge_vote: normalised tally
+// ---------------------------------------------------------------------------
+
+/// `merge_vote` used to bucket on `text.trim()` alone, so "方案X" and "方案X！" were two different
+/// votes. The tally key is now normalised (full-width folded, lowercased, whitespace collapsed,
+/// punctuation dropped) while the reported winner / tally text keeps the first-seen spelling.
+#[test]
+fn merge_vote_normalises_case_width_whitespace_and_punctuation() {
+    let dir = temp_dir("vote-normalize");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let b3 = create_bot(&store, bot_draft("丙", BotRole::Worker), 1_002).unwrap();
+    let b4 = create_bot(&store, bot_draft("丁", BotRole::Worker), 1_003).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone(), b3.id.clone(), b4.id.clone()];
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeVote, json!({}), "投票：归一化计数"),
+    );
+    let runner = PoolRunner::new(
+        vec![
+            (&b1.id, Ok(&reply("用 Rust 写"))),
+            (&b2.id, Ok(&reply("  用  RUST 写！ "))),
+            (&b3.id, Ok(&reply("用 Rust 写。"))),
+            (&b4.id, Ok(&reply("用 Go 写"))),
+        ],
+        "unused",
+    );
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.completed, "{:?}", exec.state.runs["merge"]);
+    let voted = exec.state.runs["merge"].output.as_ref().unwrap()["out"].clone();
+    assert_eq!(voted["winner"], "用 Rust 写", "first-seen spelling: {voted}");
+    assert_eq!(voted["count"], 3, "{voted}");
+    assert_eq!(voted["total"], 4, "{voted}");
+    let tally = voted["tally"].as_array().unwrap();
+    assert_eq!(tally.len(), 2, "{voted}");
+    assert_eq!(tally[0]["text"], "用 Rust 写");
+    assert_eq!(tally[0]["key"], "用 rust 写");
+    assert_eq!(tally[0]["count"], 3);
+    assert_eq!(tally[1]["key"], "用 go 写");
+    assert_eq!(tally[1]["count"], 1);
+}
+
+// ---------------------------------------------------------------------------
+// cancel: cooperative stop through `cancel.flag`
+// ---------------------------------------------------------------------------
+
+/// Drops the project's cancel flag during its first dispatch — the user hitting 取消 while a
+/// `bot_pool` is mid-flight (each worker is a multi-minute webview turn).
+struct CancelOnFirstRunner {
+    store: Store,
+    project_id: String,
+    calls: RefCell<Vec<String>>,
+}
+
+impl CancelOnFirstRunner {
+    fn new(store: &Store, project_id: &str) -> Self {
+        Self {
+            store: store.clone(),
+            project_id: project_id.to_string(),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl NodeRunner for CancelOnFirstRunner {
+    fn run(&self, req: &NodeRequest) -> Result<NodeOutput, String> {
+        self.calls.borrow_mut().push(req.bot_id.clone().unwrap_or_default());
+        if self.calls.borrow().len() == 1 {
+            self.store.request_cancel(&self.project_id).unwrap();
+        }
+        Ok(NodeOutput::reply(reply("甲的方案")))
+    }
+}
+
+#[test]
+fn cancel_flag_stops_a_pool_between_workers() {
+    let dir = temp_dir("cancel-pool");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let b3 = create_bot(&store, bot_draft("丙", BotRole::Worker), 1_002).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone(), b3.id.clone()];
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeVote, json!({}), "取消测试：写一份 README"),
+    );
+
+    let runner = CancelOnFirstRunner::new(&store, &project.id);
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+
+    // the flag was seen before worker #2: only the first bot was dispatched
+    assert_eq!(runner.calls.borrow().clone(), vec![b1.id.clone()]);
+    assert!(exec.state.cancelled);
+    assert_eq!(exec.state.runs["in"].state, NodeState::Done, "finished work stays Done");
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Cancelled);
+    assert_eq!(exec.state.runs["merge"].state, NodeState::Cancelled);
+    assert_eq!(exec.state.runs["out"].state, NodeState::Cancelled);
+    // in(1) + pool(1) + the 2 extra workers charged up-front by Fanout
+    assert_eq!(exec.state.dispatches, 4);
+    assert_eq!(exec.project.status, ProjectStatus::Cancelled);
+    assert_eq!(load_project(&store, &project.id).unwrap().status, ProjectStatus::Cancelled);
+    assert!(!store.cancel_requested(&project.id), "the flag is consumed");
+    let events_path = store.project_dir(&project.id).join("events.jsonl");
+    let events = std::fs::read_to_string(&events_path).unwrap();
+    assert!(events.contains("project.cancelled"), "{events}");
+    assert_eq!(
+        events.matches("\"node.pool_worker\"").count(),
+        1,
+        "only one worker ran: {events}"
+    );
+
+    // terminal: resume / start / pause are no-ops and record nothing
+    exec.resume(4_000, &runner).unwrap();
+    exec.start(5_000, &runner).unwrap();
+    exec.pause(6_000, &runner).unwrap();
+    assert_eq!(runner.calls.borrow().len(), 1);
+    assert!(exec.state.cancelled && !exec.state.paused && !exec.state.completed);
+    assert_eq!(exec.project.status, ProjectStatus::Cancelled);
+    assert_eq!(
+        std::fs::read_to_string(&events_path).unwrap(),
+        events,
+        "a cancelled project records no further events"
+    );
+}
+
+#[test]
+fn cancel_flag_before_start_dispatches_nothing() {
+    let dir = temp_dir("cancel-pre");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let b2 = create_bot(&store, bot_draft("乙", BotRole::Worker), 1_001).unwrap();
+    let ids = vec![b1.id.clone(), b2.id.clone()];
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        pool_graph(&ids, NodeKind::MergeVote, json!({}), "取消测试：还没开始就取消"),
+    );
+    store.request_cancel(&project.id).unwrap();
+
+    let runner = PoolRunner::new(vec![], "unused");
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+
+    assert!(runner.calls().is_empty(), "no worker was dispatched: {:?}", runner.calls());
+    assert!(exec.state.cancelled);
+    assert_eq!(exec.state.runs["in"].state, NodeState::Cancelled);
+    assert_eq!(exec.state.runs["pool"].state, NodeState::Cancelled);
+    assert_eq!(exec.state.runs["merge"].state, NodeState::Cancelled);
+    assert_eq!(exec.state.runs["out"].state, NodeState::Cancelled);
+    assert_eq!(exec.project.status, ProjectStatus::Cancelled);
+    assert!(!store.cancel_requested(&project.id), "the flag is consumed");
+}
+
+/// A cancel request that lands while the *last* node runs (no checkpoint left before the queue
+/// drains) must not survive as a stale `cancel.flag`: the run finished, so the next advance of
+/// this project (after a graph edit) would otherwise be cancelled before dispatching anything.
+#[test]
+fn cancel_flag_during_the_last_node_is_dropped_when_the_project_completes() {
+    let dir = temp_dir("cancel-stale");
+    let store = Store::new(&dir);
+    let b1 = create_bot(&store, bot_draft("甲", BotRole::Worker), 1_000).unwrap();
+    let project = create_project(&store, project_draft(vec![b1.id.clone()]), 2_000).unwrap();
+    set_graph(
+        &store,
+        &project.id,
+        Graph {
+            nodes: vec![
+                node("in", NodeKind::InputText, json!({ "text": "写一份 README" })),
+                node("bot", NodeKind::BotChat, json!({ "botId": b1.id })),
+            ],
+            edges: vec![edge(("in", "out"), ("bot", "task"))],
+        },
+    );
+
+    let runner = CancelOnFirstRunner::new(&store, &project.id);
+    let mut exec = Executor::new(
+        store.clone(),
+        load_project(&store, &project.id).unwrap(),
+        list_bots(&store).unwrap(),
+    );
+    exec.start(3_000, &runner).unwrap();
+
+    assert_eq!(runner.calls.borrow().clone(), vec![b1.id.clone()]);
+    assert!(exec.state.completed, "the last node finished: {:?}", exec.state.runs["bot"]);
+    assert!(!exec.state.cancelled);
+    assert_eq!(exec.project.status, ProjectStatus::Completed);
+    assert!(
+        !store.cancel_requested(&project.id),
+        "a stale cancel.flag would cancel the next run of this project"
+    );
+}

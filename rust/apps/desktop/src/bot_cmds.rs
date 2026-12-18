@@ -30,11 +30,50 @@ use musedesk_runtime::site::is_muse_host;
 use musedesk_runtime::theater::extract_last_reply_script;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 fn workspace(state: &AppState) -> Store {
     Store::new(state.app_data_dir.join("workspace"))
+}
+
+/// Project ids whose executor step is in flight right now. A `project_start` on a `bot_pool`
+/// blocks for minutes (one webview turn per worker), so `project_cancel` must not build a second
+/// `Executor` and write `state.json` underneath it — when the id is in here, `project_cancel` only
+/// drops `cancel.flag` and the running executor applies the cancel at its next checkpoint.
+fn running_projects() -> &'static Mutex<HashSet<String>> {
+    static RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_running(project_id: &str) -> bool {
+    let set = running_projects()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set.contains(project_id)
+}
+
+struct RunningGuard(String);
+
+impl RunningGuard {
+    fn enter(project_id: &str) -> Self {
+        let mut set = running_projects()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.insert(project_id.to_string());
+        Self(project_id.to_string())
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let mut set = running_projects()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -369,6 +408,9 @@ where
     };
     let handle = app.clone();
     let report = tauri::async_runtime::spawn_blocking(move || -> Result<ProjectRunReport, String> {
+        // the guard lives on the blocking task, not on the async future: it is released exactly
+        // when the executor stops (a dropped future must not unregister a still-running step)
+        let _guard = RunningGuard::enter(&project_id);
         let project = proj_load(&store, &project_id)?;
         let bots = bots_list(&store)?;
         let mut exec = Executor::new(store, project, bots);
@@ -419,4 +461,34 @@ pub async fn project_human_decision(
         exec.human_decision(&node_id, approve, note, now, runner)
     })
     .await
+}
+
+/// Stops a run.
+///
+/// * a step is in flight (`project_start` / `project_resume` on a blocking thread): drop
+///   `cancel.flag` only — the running executor sees it at its next checkpoint (before the next
+///   `RunNode`, and between `bot_pool` workers), applies `GraphInput::Cancel` to its own state and
+///   saves `state.json`. Building a second `Executor` here would race with it.
+/// * nothing is running (e.g. the project is paused): apply `Cancel` right away.
+#[tauri::command]
+pub async fn project_cancel(
+    app: AppHandle,
+    project_id: String,
+) -> Result<ProjectRunReport, String> {
+    let store = {
+        let state = app.state::<AppState>();
+        Store::new(state.app_data_dir.join("workspace"))
+    };
+    store.request_cancel(&project_id).map_err(|e| e.to_string())?;
+    if is_running(&project_id) {
+        // the flag is the whole request; report what is on disk (the in-flight step will emit
+        // its own `project-changed` when it stops)
+        let project = proj_load(&store, &project_id)?;
+        let bots = bots_list(&store)?;
+        let exec = Executor::new(store, project, bots);
+        let report = report_of(&exec);
+        emit_report(&app, &report);
+        return Ok(report);
+    }
+    run_project_step(app, project_id, |exec, runner, now| exec.cancel(now, runner)).await
 }

@@ -103,6 +103,35 @@ impl Store {
         read_jsonl(&self.project_dir(project_id).join("tasks.jsonl"))
     }
 
+    // -- cooperative cancellation -------------------------------------------
+    //
+    // A project step runs on a blocking thread inside one Tauri command (`project_start`), while
+    // `project_cancel` is a *different* command with its own `Executor`. The cancel request
+    // therefore travels through the project directory: `request_cancel` drops `cancel.flag`, the
+    // running executor polls it before every dispatch (and between `bot_pool` workers), applies
+    // `GraphInput::Cancel` to its own in-memory state and clears the flag.
+
+    pub fn cancel_flag_path(&self, project_id: &str) -> PathBuf {
+        self.project_dir(project_id).join("cancel.flag")
+    }
+
+    pub fn request_cancel(&self, project_id: &str) -> io::Result<()> {
+        fs::create_dir_all(self.project_dir(project_id))?;
+        atomic_write(&self.cancel_flag_path(project_id), b"1")
+    }
+
+    pub fn cancel_requested(&self, project_id: &str) -> bool {
+        self.cancel_flag_path(project_id).exists()
+    }
+
+    pub fn clear_cancel(&self, project_id: &str) -> io::Result<()> {
+        match fs::remove_file(self.cancel_flag_path(project_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn write_artifact(
         &self,
         project_id: &str,

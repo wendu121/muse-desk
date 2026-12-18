@@ -14,7 +14,7 @@ rust/
     src/prompt.rs                    # assemble_prompt + layered truncation
     src/store.rs                     # bots.json + projects/<id>/ JSON store, atomic writes
     src/catalog.rs                   # P5: node palette catalog (labels, ports, default config, executability)
-    tests/graph_flow.rs              # 26 tests
+    tests/graph_flow.rs              # 29 tests
   crates/musedesk-runtime/           # P1: account model + isolation + hibernation policy (no Tauri dep)
     src/account.rs                   # Account / AccountDraft / AccountPatch, UA & proxy resolution
     src/accounts_store.rs            # accounts.json atomic store, create/update/delete
@@ -34,16 +34,16 @@ rust/
     tests/p2_parity.rs               # 23 tests (theater/handoff/broadcast/extensions/webdav)
     tests/p3_flow.rs                 # 13 tests (Bot/Project CRUD + executor flow/cache/retry/gate/budget)
     tests/p5_graph_edit.rs           # 4 tests (update_project { graph }: state reset / identical / invalid / pool graph)
-    tests/p6_pool.rs                 # 22 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window, event-write retry)
-    tests/p7_kinds.rs                # 9 tests (input_file, loop_map, trigger_schedule, subgraph, judge bot, transform escapes, dotted field)
+    tests/p6_pool.rs                 # 26 tests (bot_pool fan-out, merge_*, branch_if, transform, budget window, event-write retry, cancel)
+    tests/p7_kinds.rs                # 12 tests (input_file, loop_map, trigger_schedule, subgraph isolation, judge bot, transform escapes/one-pass, dotted field)
   scripts/gen_theater_scripts.py     # regenerates theater_scripts.rs from electron/theater.ts
-  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 124 assertions)
+  scripts/ui_smoke.mjs               # headless Chrome/Edge UI smoke test (fake __TAURI__ backend, 133 assertions)
   apps/desktop/                      # P1: Tauri 2 shell
     tauri.conf.json                  # frameless main window (1280x820, decorations:false), frontendDist: ui
     capabilities/default.json        # core:default + window start-dragging
     src/main.rs                      # commands: accounts CRUD, activate/hibernate, accounts_set_visible, stage bounds, window controls
     src/theater_cmds.rs              # P2 commands: theater_* / broadcast_prompt / handoff_conversation
-    src/bot_cmds.rs                  # P3 commands: bots/projects CRUD + graph_catalog + project_start/resume/pause/human_decision + artifacts + WebviewRunner
+    src/bot_cmds.rs                  # P3 commands: bots/projects CRUD + graph_catalog + project_start/resume/pause/cancel/human_decision + artifacts + WebviewRunner
     ui/                              # vanilla JS shell (no build step): 账号 tab + 工作台 tab (bots/projects/editable canvas)
     icons/                           # icon.ico (generated from assets/icon.png) + icon.png
 ```
@@ -251,7 +251,8 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - `重排` clears `localStorage["musedesk.layout.<projectId>"]`; `Esc` cancels linking.
 - `scripts/ui_smoke.mjs` — fake backend grows `graph_catalog` + `update_project` (mirrors
   `validate`: ids / ports / direction / types / cycle, and drops `state` on a changed graph);
-  124 assertions (52 new for P5, 21 for P7.1 inspector fields).
+  133 assertions (52 new for P5, 21 for P7.1 inspector fields, 9 for P8 cancel — the fake backend
+  also handles `project_cancel`).
 
 ### P6 — multi-bot execution (`bot_pool` fan-out, `merge.*`, `branch_if`, `transform`)
 
@@ -327,7 +328,9 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   after the node had already finished).
 - `run_pure` grows five deterministic evaluators (no runner, no LLM):
   - `merge_concat` — joins the usable candidate bodies with `\n\n` → `{ out, count }`
-  - `merge_vote` — tallies trimmed bodies, winner = highest count (first-seen wins ties) →
+  - `merge_vote` — tallies bodies on `normalize_vote(text)` (case / width / whitespace /
+    punctuation folded; `winner` and `tally[].text` keep the first-seen trimmed spelling, each
+    tally entry carries `key`), winner = highest count (first-seen wins ties) →
     `{ out: { winner, count, total, tally } }`
   - `merge_judge` — splits `criteria` on whitespace / `,`/`，`/`;`/`；`/`、`/`|`/`/` into keywords
     (keywords shorter than 2 chars are dropped — as substrings they matched almost everything),
@@ -391,7 +394,8 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   is charged `GraphInput::Fanout { extra: child.dispatches }` (a child's dispatches count against
   the parent budget). A failed child is a retryable error `subgraph <id>: project <pid> failed (…)`;
   a child that is not `Completed` (paused / waiting for a human decision) is a config error
-  `… did not complete (paused / waiting for a human decision)`. Sink output: one sink → its `out`
+  `… did not complete (paused / waiting for a human decision)`. A cancelled child is a config
+  error `subgraph <id>: project <pid> was cancelled (<n> dispatch(es))`. Sink output: one sink → its `out`
   port value; several sinks → `{ <sinkId>: <value> }`. Output `{ out, projectId, dispatches }`.
   Limits: the child does not receive the parent node's `in` ports, and the child's budget is its
   own (an overrun inside the child pauses the child, not the parent).
@@ -445,14 +449,98 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   select excluding self / cron, each asserted through to the saved graph config).
   **Total Rust tests: 107** (was 106).
 
+### P8 — execution semantics: cancel, `subgraph` isolation, normalised vote, one-pass templates
+
+- **Cancel (cooperative stop)**
+  - `graph.rs`: `NodeState::Cancelled` (`snake_case` → `cancelled`) and `GraphState.cancelled`
+    (`#[serde(default)]`). New `GraphInput::Cancel { now }` marks every node that has not settled
+    (`Idle | Queued | Running | WaitingHuman`) as `Cancelled` (`finished_at = now`), clears
+    `paused`, emits `project.cancelled` (text `<n> node(s) stopped`) + a `Notify` `info`:
+    `project cancelled`.
+  - `Cancel` is **terminal**: once `cancelled`, `Start` / `Pause` / `Resume` / `Cancel` are no-ops
+    (no events, no dispatches) and `enqueue_ready` / `check_terminal` return immediately. A
+    `NodeCompleted` / `NodeFailed` / `HumanDecision` arriving after the cancel is ignored (the node
+    is no longer `Running` / `WaitingHuman`), and `Cancel` on a `completed` / `failed` project is a
+    no-op. `domain.rs` gains `ProjectStatus::Cancelled` (`"cancelled"`); `sync_project` maps
+    `failed` → `cancelled` → `completed` → `paused` → `running` → `idle`. To run the graph again,
+    edit it (a graph change drops `state.json`) or create another project.
+  - Cross-command delivery: `project_start` runs the whole `chain` synchronously on a
+    `spawn_blocking` thread (one `bot_pool` worker is a real webview turn — minutes), while
+    `project_cancel` is a *different* command with its own `Executor`. The request therefore
+    travels through the project directory: `Store::request_cancel / cancel_requested /
+    clear_cancel / cancel_flag_path` → `projects/<id>/cancel.flag`.
+  - `executor.rs`: `poll_cancel()` returns `true` when already `cancelled`; a **nested** executor
+    (`!persist`) never reads or clears the child's flag; otherwise when it sees the flag
+    it clears it, applies `GraphInput::Cancel` to *this* executor's in-memory state and records the
+    emitted events / notifications. Checkpoints: the `Command::RunNode` arm of `chain` (right
+    before dispatching the next node — the `EmitEvent`s already queued, such as
+    `node.completed`, are written first so the log stays truthful), right after `run_node` returns
+    (so the remaining queued `node.dispatched` / sibling `RunNode` cmds are dropped), and
+    `run_pool` before every worker and once after the loop. `run_node` drops a half-finished
+    outcome when `self.state.cancelled` (the node is already `Cancelled`).
+    `Executor::cancel(now, runner)` clears the flag and applies `Cancel`; `advance` clears a
+    leftover flag after **any** persisted run (a flag dropped during the last node would otherwise
+    cancel the *next* run).
+  - Accounting: `Fanout` still charges `planned - 1` up front (F5: a mid-loop failure must not skip
+    the bookkeeping) and a cancelled node does **not** refund dispatches — a 3-worker pool
+    cancelled after worker 1 reports `dispatches = in 1 + pool 1 + extra 2 = 4`.
+  - Desktop shell: `bot_cmds.rs` keeps `running_projects()` (`Mutex<HashSet<String>>`) with a
+    `RunningGuard` entering/leaving in `run_project_step`. `project_cancel` first drops
+    `cancel.flag`; when `is_running(project_id)` it **only** drops the flag and reports the state
+    on disk (no second `Executor` writing `state.json` underneath the live one); otherwise it runs
+    `run_project_step(… exec.cancel(…)`. Registered in `main.rs`.
+  - UI: `#wb-cancel`（取消）with `disabled = st !== "running" && st !== "paused"` — deliberately
+    *not* gated on `wb.busy`, because a long pool keeps the UI busy and that is exactly when it is
+    needed. Its handler bypasses `runStep` (which returns early while busy) and adopts the returned
+    report only when idle. `style.css` adds `.state-cancelled` (badge + border).
+- **`subgraph` no longer writes into the child project** (`Executor.persist`): `new()` sets
+  `persist = true`, `nested()` sets `false`. `advance` only calls `save_project` / `save_state` /
+  `save_cache` when `persist`; `record_event_bot` returns `Ok(())` without appending to the child's
+  `events.jsonl` (and without advancing the R6 test-seam counter); `finalize_reply` and
+  `OutputFile` skip `artifacts/` writes when `!persist` (the returned values are unchanged). The
+  invocation is logged on the **parent** log instead: `node.subgraph` with
+  `project <pid>: <n> dispatch(es), completed=… failed=… cancelled=…`. The child's own
+  `project.json` / `state.json` / `cache.json` / `events.jsonl` / `artifacts/` stay byte-identical.
+  The child cache is still not shared (every subgraph run recomputes).
+- **`merge_vote` normalised tally**: the tally key is `normalize_vote(text)` — full-width ASCII
+  (U+FF01..U+FF5E) folded to half-width, U+3000 → space, lowercased, whitespace runs collapsed to
+  one space, ASCII punctuation and common CJK punctuation (`，。！？；：、（）【】《》“”‘’…—·～`)
+  dropped. `winner` and `tally[].text` keep the **first-seen** spelling (trimmed) and each tally
+  entry carries the new `key` field. So `用 Rust 写` / `  用  RUST 写！ ` / `用 Rust 写。` are one
+  bucket (count 3). No stemming / similarity — distinct wording stays distinct.
+- **One-pass templates** (`fill_template`): `transform` (`{{in_json}}` / `{{in_str}}` / `{{in}}`)
+  and `loop_map` (`{{item_json}}` / `{{item}}` / `{{index}}`) scan the template left to right and
+  substitute the first token that matches at each position; substituted values are never rescanned,
+  so an input containing `{{in}}` / `{{item}}` stays literal (chained `str::replace` expanded it a
+  second time).
+- Tests: `graph_flow` 26 → 29 (`cancel_stops_every_unsettled_node_and_is_terminal`,
+  `cancel_also_stops_a_paused_or_waiting_project`, `cancel_does_not_rewrite_a_finished_project`);
+  `p6_pool` 22 → 26 (`merge_vote_normalises_case_width_whitespace_and_punctuation`,
+  `cancel_flag_stops_a_pool_between_workers`, `cancel_flag_before_start_dispatches_nothing`,
+  `cancel_flag_during_the_last_node_is_dropped_when_the_project_completes`);
+  `p7_kinds` 9 → 12 (`subgraph_does_not_overwrite_the_child_projects_saved_state`,
+  `transform_and_loop_map_substitute_in_one_pass`,
+  `subgraph_ignores_and_preserves_the_childs_cancel_flag`). `ui_smoke` 124 → 133 (9 P8 assertions: the
+  cancel button in idle / running / cancelled, the `project_cancel` argument, 3 cancelled cards +
+  1 done card, the cancelled badge's computed style, `cancelled` in the status line).
+  **Total Rust tests: 117** (was 107).
+
 ### Next (P7+)
 
 - `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
   a real parallel mode needs per-account headless webviews or a worker pool.
 - `subgraph` port passthrough (`in` of the parent node → child input node) and shared budget;
   `loop_map` iteration over a sub-graph per item; a real cron scheduler for `trigger_schedule`.
-- `merge_vote` uses strict trimmed-equality on whole bodies (no semantic grouping); merge
-  candidates are stored whole in state/cache.
+- `merge_vote` groups by normalised text only (case / width / whitespace / punctuation); no
+  semantic similarity or embedding clustering. Merge candidates are still stored whole in
+  state/cache.
+- Cancel has no checkpoint *inside* a node: a `bot_chat` (or a `run_judge`) reply wait — up to
+  `REPLY_TIMEOUT_MS = 240s` on the webview path — runs to completion, and a `subgraph` child runs
+  to completion before the parent stops. Cancel takes effect before the next dispatch and between
+  `bot_pool` workers; those nodes are then marked `Cancelled` with their partial work dropped.
+- `state.json` has no lock (single-writer by convention: one command at a time; `project_cancel`
+  avoids writing while a step is in flight), `cache.json` / `events.jsonl` are unbounded, and there
+  is no retry backoff.
 - No end-to-end run of a multi-bot graph through the real Tauri shell (`WebviewRunner`) yet —
   all P6/P7 tests use a scripted `NodeRunner`.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.

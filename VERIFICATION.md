@@ -816,3 +816,100 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 6m 00s     EXIT=0
 - `rust/README.md` P7.1 节补 **Total Rust tests: 107**。
 
 `domain.rs` sha256 仍 `d7522138…`、`app.js` 仍 `a79b1690…`；107 tests / 124 ui_smoke 结论不变。
+
+# VERIFICATION — P8：执行语义缺口（取消 / `subgraph` 不落子项目盘 / `merge_vote` 归一 / 单遍模板）
+
+## 交付物
+
+- **`crates/musedesk-core/src/graph.rs`**
+  - `NodeState::Cancelled`（`snake_case` → `"cancelled"`）；`GraphState.cancelled: bool`（`#[serde(default)]`，`new()` 置 `false`）
+  - `GraphInput::Cancel { now }`：若 `cancelled / completed / failed` 直接 return（幂等、不覆盖已完成项目）；否则
+    `cancelled = true`、`paused = false`，把 `Idle | Queued | Running | WaitingHuman` 全部置 `Cancelled`
+    （`finished_at = now`），emit `project.cancelled`（text `<n> node(s) stopped`）+ `Notify { level: "info", message: "project cancelled" }`
+  - 终态守卫：`Start` 增 `|| st.cancelled`；`Pause` 增 `if st.cancelled || st.completed || st.failed { return }`；
+    `Resume` 增 `if st.cancelled { return }`；`enqueue_ready` / `check_terminal` 增 `|| st.cancelled`
+  - `resolve_inputs`：`Cancelled` 上游 → `InputResolution::Skipped`
+- **`crates/musedesk-core/src/domain.rs`** — `ProjectStatus::Cancelled`（`"cancelled"`）
+- **`crates/musedesk-core/src/store.rs`** — `cancel_flag_path` / `request_cancel` / `cancel_requested` / `clear_cancel`
+  （`projects/<id>/cancel.flag`，`clear_cancel` 对 `NotFound` 幂等）
+- **`crates/musedesk-runtime/src/executor.rs`**
+  - `persist: bool`（`new()` = `true`，`nested()` = `false`）；`advance` 仅 `persist` 时 `save_project` / `save_state` / `save_cache`，
+    且**每次** `persist` 运行结束都无条件 `clear_cancel`（最后一个节点内到达的 flag 不会留给下一次 run）；
+    `record_event_bot` 在 `!persist` 时 `Ok(())`（不写子项目 `events.jsonl`、不动 R6 seam 计数）；
+    `finalize_reply` 与 `OutputFile` 在 `!persist` 时不写 `artifacts/`
+  - `poll_cancel()`：已 `cancelled` → `true`；`!self.persist || !store.cancel_requested` → `false`（嵌套执行器不读不清子项目 flag）；
+    否则清 flag + 对自身 state `reduce_graph(Cancel)` + 记录 emit 的 Event/Notify → `true`
+  - 检查点：`chain` 的 `Command::RunNode` 分支（派发前 `if self.poll_cancel() { return Ok(()) }`，此前排队的
+    `EmitEvent`（如 `node.completed`）先落盘；`run_node` 返回后 `if self.state.cancelled { return Ok(()); }` 丢弃队列中剩余的
+    `node.dispatched` / 兄弟 `RunNode`）；`run_pool` 每个 worker 之前与循环之后（`Err(NodeFail::config("bot_pool <id>: cancelled by user"))`）；
+    `run_node` 在 `outcome` 之后 `if self.state.cancelled { return Ok(()) }`（丢弃半成品）
+  - `Executor::cancel(now, runner)` = `clear_cancel` + `advance(GraphInput::Cancel { now })`
+  - `sync_project`：`failed` → `cancelled` → `completed` → `paused` → `running` → `idle`
+  - `run_subgraph`：子执行器 `persist = false`；改在**父**日志记 `node.subgraph`
+    （text `project <pid>: <n> dispatch(es), completed=… failed=… cancelled=…`）；子项目 cancelled →
+    config 错 `subgraph <id>: project <pid> was cancelled (<n> dispatch(es))`
+  - `MergeVote`：tally key = `normalize_vote(text)`（全角 ASCII U+FF01..U+FF5E 折半角、U+3000 → 空格、lowercase、
+    空白折叠为单空格、去 ASCII 标点与 CJK 标点 `，。！？；：、（）【】《》“”‘’…—·～「」『』〈〉〔〕`）；`winner` / `tally[].text` 为首见原文（trim），
+    `tally[]` 增 `key` 字段
+  - `fill_template(template, tokens)`：单遍从左到右、每个位置只替换首个命中的**非空** token（`!tok.is_empty()` 守卫）；
+    `transform`（`{{in_json}}` / `{{in_str}}` / `{{in}}`）与 `loop_map`（`{{item_json}}` / `{{item}}` / `{{index}}`）改用它
+- **`apps/desktop/src/bot_cmds.rs`** — `running_projects()`（`OnceLock<Mutex<HashSet<String>>>`）+ `RunningGuard`
+  （在 `spawn_blocking` 闭包第一行 `enter`、闭包返回时 `Drop`；锁 poison 用 `unwrap_or_else(|p| p.into_inner())` 不吞错）；
+  `project_cancel`：先 `request_cancel`，`is_running` 时只回报磁盘状态
+  （不建第二个 `Executor` 写 `state.json`），否则 `run_project_step(… exec.cancel(…)`
+- **`apps/desktop/src/main.rs`** — 注册 `bot_cmds::project_cancel`
+- **`apps/desktop/ui/index.html` / `app.js` / `style.css`** — `#wb-cancel`（取消）按钮，`disabled = st !== "running" && st !== "paused"`
+  （**不看** `wb.busy`）；处理器绕过 `runStep`，只在空闲时采纳返回 report；`start.disabled = wb.busy || !notStarted || st === "cancelled"`；
+  `.node-card.state-cancelled` badge + 边框样式
+- **测试**：`graph_flow` +3（26 → 29）；`p6_pool` +4（22 → 26，含复审后 `cancel_flag_during_the_last_node_is_dropped_when_the_project_completes`）；
+  `p7_kinds` +3（9 → 12，含复审后 `subgraph_ignores_and_preserves_the_childs_cancel_flag`）；`ui_smoke` +9（124 → 133）
+- **`rust/README.md`** — 新增 `### P8` 节、目录计数（29 / 26 / 12 / 133）、`bot_cmds` 命令列表加 `project_cancel`、
+  `merge_vote` 旧描述改为归一 key、`subgraph` 补 cancelled 错误文案、`### Next` 的 `merge_vote` 条目改写 +
+  新增「取消在节点内无检查点 / `state.json` 无锁 / 无退避」条目
+
+## 实测输出
+
+```
+$ cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+…"'
+graph_flow 29 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 26 / p7_kinds 12 / runtime_flow 10
+EXIT=0   （合计 117，107 → 117）
+
+$ node rust/scripts/ui_smoke.mjs
+133 passed, 0 failed, 133 total        EXIT=0   （124 → 133，+9）
+
+$ cargo build --offline -p musedesk-desktop --config 'source.tuna.registry="sparse+…"'
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 15s     EXIT=0
+（唯一 warning 是 `C:/Users/sfkj/.cargo/config` deprecated，与代码无关）
+```
+
+## 对照实验
+
+| 断言 | 回退的改动（`executor.rs`） | 回退后实测输出 | 结论 |
+|---|---|---|---|
+| `merge_vote` 按归一 key 计数 | `let key = normalize_vote(text);` → `let key = text.trim().to_string();` | `merge_vote_normalises_case_width_whitespace_and_punctuation ... FAILED` / `panicked at p6_pool.rs:1496`（0 passed; 1 failed; 24 filtered out） | 归一计数由断言钉住 |
+| 嵌套 `subgraph` 不落子项目盘 | `nested()` 的 `persist: false,` → `persist: true,` | `subgraph_runs_the_referenced_project_and_charges_its_dispatches ... FAILED` at `p7_kinds.rs:410` + `subgraph_does_not_overwrite_the_child_projects_saved_state ... FAILED` at `p7_kinds.rs:503`（2 passed; 2 failed） | 两个 subgraph 测试都钉住不落盘 |
+| 取消在 `chain` 的 `RunNode` 前生效 | 删掉该分支的 `if self.poll_cancel() { return Ok(()); }` | `cancel_flag_before_start_dispatches_nothing ... FAILED` / `panicked at p6_pool.rs:1622`（0 passed; 1 failed） | 派发前检查点由断言钉住 |
+| 模板单遍替换 | `fill_template(…)` 换回 `template.replace("{{in_json}}",…).replace("{{in_str}}",…).replace("{{in}}",…).chain` | `transform_and_loop_map_substitute_in_one_pass ... FAILED` / `panicked at p7_kinds.rs:841`（0 passed; 1 failed） | 二次展开回归由断言钉住 |
+| 复审后：结束运行时清残留 flag | 删掉 `advance` 里 `if self.persist { let _ = self.store.clear_cancel(…); … }` 的 `clear_cancel` 行 | `cancel_flag_during_the_last_node_is_dropped_when_the_project_completes ... FAILED` / `panicked at p6_pool.rs:1663` | 残留 flag 不复用由断言钉住 |
+| 复审后：嵌套执行器不读子项目 flag | `if !self.persist || !self.store.cancel_requested(…)` → `if !self.store.cancel_requested(…)` | `subgraph_ignores_and_preserves_the_childs_cancel_flag ... FAILED` / `panicked at p7_kinds.rs:900` | 子项目 flag 隔离由断言钉住 |
+
+六次回退均只改 `executor.rs`，逐一还原后 sha256 `05f6261082c32de5…` **identical=True**；还原后复跑
+`p6_pool cancel_flag*` OK、`p7_kinds subgraph*` OK。
+
+## 未验证 / 已知缺口（P8 后）
+
+- **桌面壳的取消只做了编译验证**：`project_cancel` / `running_projects` / `#wb-cancel` 没有在真实 Tauri 窗口里手点
+  （`ui_smoke` 是 fake `__TAURI__`，`project_cancel` 由 fake backend 实现；Rust 侧没有针对 `running_projects` /
+  `RunningGuard` 的单元测试——它们不是纯函数，且 `run_project_step` 需要 `AppHandle`）。
+- **取消在节点内没有检查点**：`bot_chat` / `run_judge` 的 webview 回复等待（`REPLY_TIMEOUT_MS = 240s`）跑完才停；
+  `subgraph` 子项目跑完才停（子执行器不看父 flag，也不动子项目自己的 flag，子项目被单独取消时父节点报
+  `subgraph <id>: project <pid> was cancelled (…)`）。被取消的节点丢弃部分结果（`run_node` / `chain` 的 `state.cancelled` 分支），
+  但 `run_pool` 在取消时已为 `planned - 1` 个 worker 预付的 `Fanout` 不退还。
+- `project_cancel` 的竞态窗口：`is_running` 与 `RunningGuard::enter` 之间仍有一个极短窗口（`enter` 现在在
+  `spawn_blocking` 闭包第一行，两步都在 async 命令调度线程上，但未做压力验证）；若真落进去，两个 `Executor`
+  会各自写一次 `state.json`（后写覆盖先写）。
+- `Cancelled` 状态与 `cancel.flag` 的旧版本兼容：老 `state.json` 无 `cancelled` 字段（`#[serde(default)]` → false），
+  但老前端不认识 `cancelled` 状态（`style.css` 无对应规则时 badge 退回默认样式）。
+- 归一化的取舍：`normalize_vote` 会把 `1,000` 与 `1000`、`don't` 与 `dont` 合并；`用Rust写` 与 `用 Rust 写`
+  仍不同桶（空格只在两端/折叠后保留）。无词干提取、无相似度聚类。
+- 其余不变：真壳端到端、`state.json` 无锁、`cache.json` / `events.jsonl` 无上限、无重试退避、P2 遗留、release 包未做。

@@ -947,3 +947,126 @@ fn input_file_out_is_text_and_feeds_bot_chat_and_transform() {
         .collect();
     assert!(!tys.iter().any(|t| t == "file"), "{tys:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Cancel: stop the run
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cancel_stops_every_unsettled_node_and_is_terminal() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    assert_eq!(st1.runs["n1"].state, NodeState::Running);
+
+    let (st2, cmds) = reduce_graph(&g, &st1, &GraphInput::Cancel { now: 2 });
+    assert!(st2.cancelled && !st2.paused && !st2.completed && !st2.failed);
+    assert_eq!(st2.runs["n1"].state, NodeState::Cancelled);
+    assert_eq!(st2.runs["n2"].state, NodeState::Cancelled);
+    assert_eq!(st2.runs["n3"].state, NodeState::Cancelled);
+    assert_eq!(st2.runs["n1"].finished_at, Some(2));
+    assert_eq!(event_kinds(&cmds), vec!["project.cancelled"]);
+    assert!(run_node_ids(&cmds).is_empty());
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::Notify { level, message } if level == "info" && message.contains("cancelled"))),
+        "{cmds:?}"
+    );
+
+    // a late completion for a cancelled node is dropped (it is not Running any more)
+    let (st3, cmds) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::NodeCompleted {
+            node_id: "n1".into(),
+            output: json!({ "out": "too late" }),
+            now: 3,
+        },
+    );
+    assert_eq!(st3.runs["n1"].state, NodeState::Cancelled);
+    assert!(st3.runs["n1"].output.is_none());
+    assert!(cmds.is_empty(), "{cmds:?}");
+    assert!(!st3.completed && st3.cancelled);
+
+    // terminal: start / resume / pause / a second cancel change nothing and dispatch nothing
+    for input in [
+        GraphInput::Start { now: 4 },
+        GraphInput::Resume { now: 5 },
+        GraphInput::Pause { now: 6 },
+        GraphInput::Cancel { now: 7 },
+    ] {
+        let (st, cmds) = reduce_graph(&g, &st3, &input);
+        assert!(st.cancelled && !st.completed && !st.paused, "{input:?}");
+        assert!(cmds.is_empty(), "{input:?} -> {cmds:?}");
+        assert_eq!(st.runs["n1"].state, NodeState::Cancelled);
+        assert_eq!(st.runs["n2"].state, NodeState::Cancelled);
+    }
+}
+
+#[test]
+fn cancel_also_stops_a_paused_or_waiting_project() {
+    // paused mid-run
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, _) = reduce_graph(&g, &st1, &GraphInput::Pause { now: 2 });
+    assert!(st2.paused);
+    let (st3, cmds) = reduce_graph(&g, &st2, &GraphInput::Cancel { now: 3 });
+    assert!(st3.cancelled && !st3.paused);
+    assert_eq!(event_kinds(&cmds), vec!["project.cancelled"]);
+    assert_eq!(st3.runs["n1"].state, NodeState::Cancelled);
+
+    // waiting on a human gate
+    let g2 = Graph {
+        nodes: vec![node("h", NodeKind::HumanGate), node("out", NodeKind::OutputFile)],
+        edges: vec![edge(("h", "out"), ("out", "content"))],
+    };
+    let s0 = GraphState::new("p2", &g2, 12, "salt");
+    let (s1, cmds) = reduce_graph(&g2, &s0, &GraphInput::Start { now: 1 });
+    assert_eq!(s1.runs["h"].state, NodeState::WaitingHuman);
+    assert!(cmds.iter().any(|c| matches!(c, Command::AwaitHuman { .. })), "{cmds:?}");
+    let (s2, _) = reduce_graph(&g2, &s1, &GraphInput::Cancel { now: 2 });
+    assert_eq!(s2.runs["h"].state, NodeState::Cancelled);
+    assert_eq!(s2.runs["out"].state, NodeState::Cancelled);
+    assert!(s2.cancelled);
+    // a human decision arriving after the cancel is ignored
+    let (s3, cmds) = reduce_graph(
+        &g2,
+        &s2,
+        &GraphInput::HumanDecision {
+            node_id: "h".into(),
+            approve: true,
+            note: None,
+            now: 3,
+        },
+    );
+    assert_eq!(s3.runs["h"].state, NodeState::Cancelled);
+    assert!(cmds.is_empty(), "{cmds:?}");
+    assert!(!s3.completed);
+}
+
+#[test]
+fn cancel_does_not_rewrite_a_finished_project() {
+    let g = linear_graph();
+    let st0 = GraphState::new("p1", &g, 12, "salt");
+    let (st1, _) = reduce_graph(&g, &st0, &GraphInput::Start { now: 1 });
+    let (st2, _) = reduce_graph(
+        &g,
+        &st1,
+        &GraphInput::NodeCompleted { node_id: "n1".into(), output: json!({ "out": "a" }), now: 2 },
+    );
+    let (st3, _) = reduce_graph(
+        &g,
+        &st2,
+        &GraphInput::NodeCompleted { node_id: "n2".into(), output: json!({ "out": "b" }), now: 3 },
+    );
+    let (st4, _) = reduce_graph(
+        &g,
+        &st3,
+        &GraphInput::NodeCompleted { node_id: "n3".into(), output: json!({}), now: 4 },
+    );
+    assert!(st4.completed);
+    let (st5, cmds) = reduce_graph(&g, &st4, &GraphInput::Cancel { now: 5 });
+    assert!(st5.completed && !st5.cancelled);
+    assert!(cmds.is_empty(), "{cmds:?}");
+    assert_eq!(st5.runs["n3"].state, NodeState::Done);
+}

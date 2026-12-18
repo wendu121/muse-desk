@@ -666,6 +666,11 @@ body {
 .node-card.state-failed .node-state { background: #f8d7d8; color: #a32024; }
 .node-card.state-waiting_human .node-state { background: #f6e7c8; color: #8a5a00; }
 .node-card.state-skipped .node-state { background: var(--well); color: var(--tertiary); }
+.node-card.state-cancelled .node-state { background: #e6e2ea; color: #5b4a6b; }
+
+.node-card.state-cancelled {
+  border-color: #c3b8cf;
+}
 
 .node-card.state-waiting_human {
   border-color: #d9a441;

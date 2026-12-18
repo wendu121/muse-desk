@@ -469,6 +469,7 @@ fn main() {
             bot_cmds::project_start,
             bot_cmds::project_resume,
             bot_cmds::project_pause,
+            bot_cmds::project_cancel,
             bot_cmds::project_human_decision
         ])
         .run(tauri::generate_context!())

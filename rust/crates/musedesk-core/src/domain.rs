@@ -197,6 +197,9 @@ pub enum ProjectStatus {
     Paused,
     Completed,
     Failed,
+    /// Stopped by the user (`GraphInput::Cancel`). Terminal like `Completed` / `Failed`: a
+    /// cancelled project does not dispatch again (create a new project to run the graph again).
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

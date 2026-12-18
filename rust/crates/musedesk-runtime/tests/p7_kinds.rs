@@ -406,11 +406,109 @@ fn subgraph_runs_the_referenced_project_and_charges_its_dispatches() {
     assert_eq!(sg["dispatches"], 2, "child ran in + transform");
     // parent budget: in(1) + subgraph(1) + the child's 2 dispatches (charged via Fanout) + out(1)
     assert_eq!(exec.state.dispatches, 5);
-    // the child project really ran and persisted its completed status
-    assert_eq!(load_project(&store, &child.id).unwrap().status, ProjectStatus::Completed);
+    // the child ran in memory only: it is NOT persisted as a side effect of the subgraph node
+    assert_eq!(load_project(&store, &child.id).unwrap().status, ProjectStatus::Idle);
+    assert!(!store.project_dir(&child.id).join("state.json").exists());
+    let child_events =
+        std::fs::read_to_string(store.project_dir(&child.id).join("events.jsonl")).unwrap_or_default();
+    assert!(
+        !child_events.contains("project.started") && !child_events.contains("node.dispatched"),
+        "the nested run appended to the child's event log: {child_events}"
+    );
     // and the sink artifact carries the child's output
     let text = std::fs::read_to_string(store.project_dir(&parent.id).join("artifacts").join("out-1.md")).unwrap();
     assert!(text.contains("hello world"), "{text}");
+}
+
+fn dir_names(p: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(p)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// A `subgraph` node must not clobber the child project's own run: the nested executor is
+/// in-memory (`persist = false`), so `project.json` / `state.json` / `cache.json` /
+/// `events.jsonl` / `artifacts/` keep the bytes the child's standalone run wrote, and the
+/// subgraph invocation is logged on the *parent* event log instead.
+#[test]
+fn subgraph_does_not_overwrite_the_child_projects_saved_state() {
+    let dir = temp_dir("subgraph-state");
+    let store = Store::new(&dir);
+    let child = scratch_project(&store, 2_000);
+    set_graph(
+        &store,
+        &child.id,
+        Graph {
+            nodes: vec![
+                node("in", NodeKind::InputText, json!({ "text": "world" })),
+                node("x", NodeKind::Transform, json!({ "template": "{\"msg\":\"hello {{in}}\"}" })),
+                node("out", NodeKind::OutputFile, json!({})),
+            ],
+            edges: vec![
+                edge(("in", "out"), ("x", "in")),
+                edge(("x", "out"), ("out", "content")),
+            ],
+        },
+    );
+
+    // 1. the child runs standalone: it writes its own state.json / cache.json / events.jsonl
+    let runner = ScriptRunner::new(vec![]);
+    let mut child_exec = exec_for(&store, &child.id);
+    child_exec.start(2_500, &runner).unwrap();
+    assert!(child_exec.state.completed);
+    let cdir = store.project_dir(&child.id);
+    let snapshot = |name: &str| std::fs::read(cdir.join(name)).unwrap_or_default();
+    let artifacts_of = || -> Vec<(String, Vec<u8>)> {
+        dir_names(&cdir.join("artifacts"))
+            .into_iter()
+            .map(|n| {
+                let bytes = std::fs::read(cdir.join("artifacts").join(&n)).unwrap();
+                (n, bytes)
+            })
+            .collect()
+    };
+    let state_before = snapshot("state.json");
+    let cache_before = snapshot("cache.json");
+    let events_before = snapshot("events.jsonl");
+    let project_before = snapshot("project.json");
+    let artifacts_before = artifacts_of();
+    assert!(!state_before.is_empty() && !events_before.is_empty());
+    assert_eq!(artifacts_before.len(), 1, "the child's out node wrote one artifact");
+
+    // 2. a parent project runs the child as a subgraph node
+    let parent = scratch_project(&store, 2_100);
+    set_graph(
+        &store,
+        &parent.id,
+        Graph {
+            nodes: vec![node("sg", NodeKind::Subgraph, json!({ "projectId": child.id }))],
+            edges: vec![],
+        },
+    );
+    let mut parent_exec = exec_for(&store, &parent.id);
+    parent_exec.start(3_000, &runner).unwrap();
+    assert!(parent_exec.state.completed, "{:?}", parent_exec.state.runs["sg"]);
+    let sg = parent_exec.state.runs["sg"].output.clone().unwrap();
+    // the child's sink is its `out` (OutputFile) node, so the forwarded value is its empty output
+    assert_eq!(sg["projectId"], child.id, "{sg}");
+    assert_eq!(sg["dispatches"], 3, "child ran in + transform + out: {sg}");
+
+    // 3. every child file is byte-identical, and the invocation shows up on the parent log
+    assert_eq!(snapshot("state.json"), state_before, "child state.json was overwritten");
+    assert_eq!(snapshot("cache.json"), cache_before, "child cache.json was overwritten");
+    assert_eq!(snapshot("events.jsonl"), events_before, "child events.jsonl was appended to");
+    assert_eq!(snapshot("project.json"), project_before, "child project.json was overwritten");
+    assert_eq!(artifacts_of(), artifacts_before, "child artifacts changed");
+    let parent_events =
+        std::fs::read_to_string(store.project_dir(&parent.id).join("events.jsonl")).unwrap();
+    assert!(parent_events.contains("node.subgraph"), "{parent_events}");
+    assert!(parent_events.contains(&child.id), "{parent_events}");
 }
 
 #[test]
@@ -707,4 +805,103 @@ fn branch_if_follows_a_dotted_field_path() {
     assert!(exec.state.completed);
     let text = std::fs::read_to_string(store.project_dir(&project.id).join("artifacts").join("t-1.md")).unwrap();
     assert_eq!(text, raw);
+}
+
+/// `transform` / `loop_map` substitute in ONE pass: a value that itself contains a token
+/// (`{{in}}`, `{{item}}`, ...) is emitted literally instead of being expanded a second time.
+#[test]
+fn transform_and_loop_map_substitute_in_one_pass() {
+    let dir = temp_dir("one-pass");
+    let store = Store::new(&dir);
+    let project = scratch_project(&store, 2_000);
+    set_graph(
+        &store,
+        &project.id,
+        Graph {
+            nodes: vec![
+                node("in", NodeKind::InputText, json!({ "text": "x{{in}}y" })),
+                node(
+                    "t",
+                    NodeKind::Transform,
+                    json!({ "template": "{\"a\":\"{{in_str}}\",\"b\":\"{{in}}\"}" }),
+                ),
+                node("out", NodeKind::OutputFile, json!({})),
+            ],
+            edges: vec![
+                edge(("in", "out"), ("t", "in")),
+                edge(("t", "out"), ("out", "content")),
+            ],
+        },
+    );
+    let runner = ScriptRunner::new(vec![]);
+    let mut exec = exec_for(&store, &project.id);
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.completed, "{:?}", exec.state.runs["t"]);
+    let out = exec.state.runs["t"].output.clone().unwrap()["out"].clone();
+    assert_eq!(out["a"], "x{{in}}y", "{{in_str}} is not re-expanded: {out}");
+    assert_eq!(out["b"], "x{{in}}y", "{{in}} is not re-expanded: {out}");
+
+    // loop_map: an item containing `{{item}}` stays literal
+    let loop_proj = scratch_project(&store, 2_100);
+    set_graph(
+        &store,
+        &loop_proj.id,
+        Graph {
+            nodes: vec![
+                node("list", NodeKind::InputText, json!({ "text": "[\"a{{item}}b\", \"plain\"]" })),
+                node("x", NodeKind::Transform, json!({})),
+                node("lp", NodeKind::LoopMap, json!({ "template": "{{index}}:{{item}}" })),
+            ],
+            edges: vec![
+                edge(("list", "out"), ("x", "in")),
+                edge(("x", "out"), ("lp", "list")),
+            ],
+        },
+    );
+    let mut lexec = exec_for(&store, &loop_proj.id);
+    lexec.start(4_000, &runner).unwrap();
+    assert!(lexec.state.completed, "{:?}", lexec.state.runs["lp"]);
+    let items = lexec.state.runs["lp"].output.clone().unwrap()["out"].clone();
+    assert_eq!(items, json!(["0:a{{item}}b", "1:plain"]));
+}
+
+/// A nested `subgraph` executor (`persist = false`) must not read or clear the child project's
+/// own `cancel.flag`: that request belongs to the child's own run, not to this nested evaluation.
+#[test]
+fn subgraph_ignores_and_preserves_the_childs_cancel_flag() {
+    let dir = temp_dir("subgraph-flag");
+    let store = Store::new(&dir);
+    let child = scratch_project(&store, 2_000);
+    set_graph(
+        &store,
+        &child.id,
+        Graph {
+            nodes: vec![
+                node("in", NodeKind::InputText, json!({ "text": "world" })),
+                node("x", NodeKind::Transform, json!({ "template": "{\"msg\":\"hello {{in}}\"}" })),
+            ],
+            edges: vec![edge(("in", "out"), ("x", "in"))],
+        },
+    );
+    store.request_cancel(&child.id).unwrap();
+
+    let parent = scratch_project(&store, 2_100);
+    set_graph(
+        &store,
+        &parent.id,
+        Graph {
+            nodes: vec![node("sg", NodeKind::Subgraph, json!({ "projectId": child.id }))],
+            edges: vec![],
+        },
+    );
+    let runner = ScriptRunner::new(vec![]);
+    let mut exec = exec_for(&store, &parent.id);
+    exec.start(3_000, &runner).unwrap();
+    assert!(exec.state.completed, "{:?}", exec.state.runs["sg"]);
+    let sg = exec.state.runs["sg"].output.clone().unwrap();
+    assert_eq!(sg["out"], json!({ "msg": "hello world" }), "{sg}");
+    assert!(
+        store.cancel_requested(&child.id),
+        "the nested executor consumed the child project's cancel flag"
+    );
 }
