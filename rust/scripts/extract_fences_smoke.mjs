@@ -1,0 +1,302 @@
+// Headless DOM smoke test for the rendered-code-block fence rebuild in
+// `extract_last_reply_script` (electron/theater.ts → rust/crates/musedesk-runtime/src/theater_scripts.rs).
+//
+// muse.ai renders a ```lang fence to a `.hatch-md-code` wrapper (header label + <pre> with
+// display:block .chl-line spans); innerText drops the fence and doubles the line breaks, so the
+// generated script must rebuild ```` ```lang\n...\n``` ```` from the <pre> textContent.
+// Runs the generated template from theater_scripts.rs in headless Chrome/Edge against a fixture
+// that mirrors the live DOM (captured 2026-12-19, thread 7460a251, muse-A).
+// Usage: node rust/scripts/extract_fences_smoke.mjs
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const rsPath = join(here, "..", "crates", "musedesk-runtime", "src", "theater_scripts.rs");
+const rs = readFileSync(rsPath, "utf8");
+const m = /pub const EXTRACT_LAST_REPLY_TEMPLATE: &str = r##"([\s\S]*?)"##;/.exec(rs);
+if (!m) {
+  console.error("EXTRACT_LAST_REPLY_TEMPLATE not found in " + rsPath);
+  process.exit(1);
+}
+const extractSrc = m[1].replace("__MAX_LEN__", "32000");
+if (extractSrc.includes("__MAX_LEN__")) {
+  console.error("placeholder not substituted");
+  process.exit(1);
+}
+
+const BROWSERS = [
+  process.env.CHROME_PATH,
+  process.env.CHROME_BIN,
+  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/usr/bin/microsoft-edge",
+  "/snap/bin/chromium",
+].filter(Boolean);
+const browser = BROWSERS.find((p) => existsSync(p));
+if (!browser) {
+  console.error("no Chrome / Edge found (set CHROME_PATH to a Chromium binary)");
+  process.exit(2);
+}
+
+const chlLine = (tokens) =>
+  '<span class="chl-line" style="display: block;">' +
+  tokens.map(([cls, t]) => `<span class="chl-l1 ${cls}">${t}</span>`).join("") +
+  "\n</span>";
+const preHtml =
+  chlLine([["chl-d1", "---"], ["chl-d1", " a/a.txt"]]) +
+  chlLine([["chl-d1", "+++"], ["chl-d1", " b/a.txt"]]) +
+  chlLine([["chl-d1", "@@"], ["chl-d1", " -1 +1"], ["chl-d1", " @@"]]) +
+  chlLine([["chl-d2", "-"], ["chl-d12", "old"]]) +
+  chlLine([["chl-d2", "+"], ["chl-d4", "new"]]);
+const pres = `<pre class="chl"><code><div class="chl-group" style="contain: layout style; width: fit-content; min-width: 100%">${preHtml}</div></code></pre>`;
+const RENDERED = `<div class="hatch-chat-groupable-bubble rounded-22 bg-[var(--hatch-agent-bubble-bg)] w-full min-h-[44px] px-[15px] py-[11px]"><div class="flex flex-col gap-2"><div class="prose !text-[15px]"><div class="ur-sm mb-6 flex flex-col gap-5"><h2 dir="auto" class="mt-6 mb-2 font-semibold text-2xl">ARTIFACT</h2><ul dir="ltr"><li class="py-1">status: DONE</li><li class="py-1">files: -</li></ul><div class="hatch-md-code" data-hatch-code-block="true"><div class="hatch-md-code-header"><span>diff</span><div data-copy-exclude="true" class="hatch-md-code-actions"><span class="contents"><button aria-label="复制代码"></button></span></div></div>${pres}</div></div></div></div></div>`;
+
+const TEST_SRC = `(async () => {
+  const EXTRACT = ${JSON.stringify(extractSrc)};
+  const stage = document.getElementById("stage");
+  const run = (html) => {
+    stage.innerHTML = html;
+    return eval(EXTRACT);
+  };
+  const out = [];
+  const check = (name, pass, extra) => out.push({ name, pass, extra });
+
+  // 1) live-rendered diff block: fence rebuilt from <pre> textContent, header label dropped
+  stage.innerHTML = ${JSON.stringify(RENDERED)};
+  const rawText = stage.querySelector('[class*="hatch-agent-bubble-bg"]').innerText;
+  const diffNl = rawText.includes("--- a/a.txt\\n\\n+++ b/a.txt");
+  const got = run(${JSON.stringify(RENDERED)});
+  const wantDiff =
+    "ARTIFACT\\nstatus: DONE\\nfiles: -\\n" +
+    "\`\`\`diff\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n\`\`\`";
+  check("rendered_fixture_innerText_has_blank_lines", diffNl, JSON.stringify(rawText.slice(0, 120)));
+  check("rendered_diff_fence_restored", got === wantDiff, JSON.stringify(got));
+
+  // 2) mock-style plain bubble (raw text with literal fences) is untouched
+  const PLAIN =
+    '<div class="hatch-agent-bubble-bg" style="white-space: pre-wrap; width: 300px">' +
+    "PONG-P89\\n\\nARTIFACT\\nstatus: DONE\\nfiles: -" +
+    "</div>";
+  check("plain_bubble_untouched", run(PLAIN) === "PONG-P89\\n\\nARTIFACT\\nstatus: DONE\\nfiles: -", JSON.stringify(run(PLAIN)));
+
+  // 3) no header language -> inferred diff when the block looks like a unified diff
+  const noLang = ${JSON.stringify(RENDERED)}.replace("<span>diff</span>", "<span></span>");
+  const got3 = run(noLang);
+  check(
+    "headerless_diff_inferred",
+    typeof got3 === "string" && got3.includes("\`\`\`diff\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n\`\`\`"),
+    JSON.stringify(got3)
+  );
+
+  // 4) another language label is kept and its label line dropped
+  const pyPre =
+    '<pre class="chl"><code><div class="chl-group"><span class="chl-line" style="display: block;"><span class="chl-l1">print(1)</span>\\n</span><span class="chl-line" style="display: block;"><span class="chl-l1">print(2)</span>\\n</span></div></code></pre>';
+  const PY =
+    '<div class="hatch-chat-groupable-bubble bg-[var(--hatch-agent-bubble-bg)]" style="width: 320px">' +
+    '<div class="hatch-md-code" data-hatch-code-block="true"><div class="hatch-md-code-header"><span>python</span><button aria-label="复制代码"></button></div>' +
+    pyPre +
+    "</div></div>";
+  const got4 = run(PY);
+  check(
+    "python_fence_keeps_language",
+    got4 === "\`\`\`python\\nprint(1)\\nprint(2)\\n\`\`\`",
+    JSON.stringify(got4)
+  );
+
+  // 5) code class language-* fallback (no header)
+  const CS =
+    '<div class="hatch-chat-groupable-bubble bg-[var(--hatch-agent-bubble-bg)]" style="width: 320px">' +
+    '<pre><code class="language-diff"><div class="chl-group"><span class="chl-line" style="display: block;"><span>--- a/x</span>\\n</span><span class="chl-line" style="display: block;"><span>+++ b/x</span>\\n</span></div></code></pre>' +
+    "</div>";
+  const got5 = run(CS);
+  check(
+    "code_class_language_fallback",
+    typeof got5 === "string" && got5.includes("\`\`\`diff\\n--- a/x\\n+++ b/x\\n\`\`\`"),
+    JSON.stringify(got5)
+  );
+
+  // 6) prose containing the same text as the pre must not be rewritten (block-boundary match)
+  const preOne =
+    '<pre class="chl"><code><div class="chl-group"><span class="chl-line" style="display: block;"><span class="chl-l1">print(1)</span>\\n</span></div></code></pre>';
+  const SAME =
+    '<div class="hatch-chat-groupable-bubble bg-[var(--hatch-agent-bubble-bg)]" style="width: 320px">' +
+    '<div>call print(1) first</div>' +
+    '<div class="hatch-md-code" data-hatch-code-block="true"><div class="hatch-md-code-header"><span>python</span></div>' +
+    preOne +
+    "</div></div>";
+  const got6 = run(SAME);
+  check(
+    "same_text_in_prose_does_not_hijack",
+    got6 === "call print(1) first\\n\`\`\`python\\nprint(1)\\n\`\`\`",
+    JSON.stringify(got6)
+  );
+
+  // 7) two identical single-line <pre> blocks: cursor advances past each inserted fence
+  const TWO =
+    '<div class="hatch-agent-bubble-bg" style="width: 320px">A' +
+    '<pre class="chl"><code><div class="chl-group"><span class="chl-line" style="display: block;"><span>print(1)</span>\\n</span></div></code></pre>' +
+    "B" +
+    '<pre class="chl"><code><div class="chl-group"><span class="chl-line" style="display: block;"><span>print(1)</span>\\n</span></div></code></pre>' +
+    "C</div>";
+  const got7 = run(TWO);
+  check(
+    "two_identical_pres_are_fenced_once_each",
+    typeof got7 === "string" &&
+      got7.split("\`\`\`\\nprint(1)\\n\`\`\`").length === 3 &&
+      got7.split("\`\`\`").length === 5 &&
+      !got7.includes("\`\`\`\`"),
+    JSON.stringify(got7)
+  );
+
+  // 8) header with an extra visible span keeps the language token clean (diff, not diffcopy)
+  const EXTRA =
+    '<div class="hatch-agent-bubble-bg" style="width: 320px">' +
+    '<div class="hatch-md-code" data-hatch-code-block="true"><div class="hatch-md-code-header"><span>diff</span><span>Copy</span></div>' +
+    '<pre class="chl"><code><div class="chl-group"><span class="chl-line" style="display: block;"><span>--- a/a.txt</span>\\n</span><span class="chl-line" style="display: block;"><span>+++ b/a.txt</span>\\n</span></div></code></pre>' +
+    "</div></div>";
+  const got8 = run(EXTRA);
+  check(
+    "header_extra_span_keeps_language_clean",
+    typeof got8 === "string" &&
+      got8.includes("\`\`\`diff\\n--- a/a.txt\\n+++ b/a.txt\\n\`\`\`") &&
+      !got8.includes("diffcopy"),
+    JSON.stringify(got8)
+  );
+
+  // 9) indented first code line: no trim() eating leading spaces, header label still dropped
+  const INDENT =
+    '<div class="hatch-agent-bubble-bg" style="width: 320px">' +
+    '<div class="hatch-md-code" data-hatch-code-block="true"><div class="hatch-md-code-header"><span>python</span></div>' +
+    '<pre class="chl"><code><div class="chl-group"><span class="chl-line" style="display: block;"><span class="chl-l1">  print(1)</span>\\n</span><span class="chl-line" style="display: block;"><span class="chl-l1">print(2)</span>\\n</span></div></code></pre>' +
+    "</div></div>";
+  const got9 = run(INDENT);
+  check(
+    "indented_first_line_keeps_spaces",
+    got9 === "\`\`\`python\\n  print(1)\\nprint(2)\\n\`\`\`",
+    JSON.stringify(got9)
+  );
+
+  // 10) streaming reply: a half-written code block is left unfenced
+  const STREAMING = ${JSON.stringify(RENDERED)}.replace(
+    '<div class="prose !text-[15px]">',
+    '<div class="prose !text-[15px]" data-hatch-markdown-streaming="true">'
+  );
+  const got10 = run(STREAMING);
+  check(
+    "streaming_reply_is_left_unfenced",
+    typeof got10 === "string" && !got10.includes("\`\`\`") && got10.includes("--- a/a.txt"),
+    JSON.stringify(got10)
+  );
+
+  return out;
+})()`;
+
+const work = mkdtempSync(join(tmpdir(), "musedesk-fences-"));
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+  body { margin: 0; font-family: sans-serif; }
+  .hatch-chat-groupable-bubble { margin: 20px; padding: 12px; width: 360px; background: #eee; }
+  pre.chl { margin: 4px 0; background: #f6f6f6; white-space: pre; }
+  .hatch-md-code-header { display: flex; }
+</style></head><body><div id="stage"></div></body></html>`;
+writeFileSync(join(work, "index.html"), html);
+
+const port = 9433 + (process.pid % 200);
+const profile = join(work, "profile");
+const pageUrl = pathToFileURL(join(work, "index.html")).href;
+const child = spawn(
+  browser,
+  [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+    "--allow-file-access-from-files",
+    "--window-size=1280,900",
+    "--remote-debugging-port=" + port,
+    "--user-data-dir=" + profile,
+    pageUrl,
+  ],
+  { stdio: "ignore" }
+);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let target = null;
+for (let i = 0; i < 60 && !target; i++) {
+  await sleep(250);
+  try {
+    const list = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
+    target = list.find((t) => t.type === "page" && t.url.startsWith("file:"));
+  } catch (_) {
+    /* not up yet */
+  }
+}
+if (!target) {
+  console.error("devtools target not found");
+  child.kill();
+  process.exit(2);
+}
+
+const ws = new WebSocket(target.webSocketDebuggerUrl);
+let msgId = 0;
+const pending = new Map();
+ws.addEventListener("message", (ev) => {
+  const msg = JSON.parse(ev.data);
+  if (msg.id && pending.has(msg.id)) {
+    pending.get(msg.id)(msg);
+    pending.delete(msg.id);
+  }
+});
+const send = (method, params) =>
+  new Promise((resolve) => {
+    const id = ++msgId;
+    pending.set(id, resolve);
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+await new Promise((resolve, reject) => {
+  ws.addEventListener("open", resolve);
+  ws.addEventListener("error", reject);
+});
+await send("Runtime.enable", {});
+await sleep(500);
+
+const res = await send("Runtime.evaluate", {
+  expression: TEST_SRC,
+  awaitPromise: true,
+  returnByValue: true,
+});
+
+child.kill();
+try {
+  rmSync(work, { recursive: true, force: true });
+} catch (_) {
+  /* chrome may still hold the profile dir */
+}
+
+if (res.result && res.result.exceptionDetails) {
+  console.error("page exception:", JSON.stringify(res.result.exceptionDetails, null, 2));
+  process.exit(1);
+}
+const results = res.result && res.result.result && res.result.result.value;
+if (!Array.isArray(results)) {
+  console.error("unexpected evaluate result:", JSON.stringify(res, null, 2));
+  process.exit(1);
+}
+let failed = 0;
+for (const r of results) {
+  if (!r.pass) failed++;
+  console.log((r.pass ? "PASS " : "FAIL ") + r.name + (r.pass || !r.extra ? "" : "   [" + r.extra + "]"));
+}
+console.log(`\n${results.length - failed} passed, ${failed} failed, ${results.length} total`);
+process.exit(failed ? 1 : 0);

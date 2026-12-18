@@ -34,6 +34,92 @@ function buildExtractLastReplyScript(maxLength: number): string {
     const formatOut = (chosen) =>
       chosen.length > MAX_LEN ? chosen.slice(0, MAX_LEN) + '…' : chosen;
 
+    // muse.ai renders a fenced code block to a hatch-md-code wrapper (header language label +
+    // <pre> with display:block .chl-line spans); innerText drops the fence and doubles the line
+    // breaks. Rebuild the fence from the <pre> textContent (single newlines), replacing the
+    // pre's innerText region plus its header label line. While the reply is still streaming the
+    // text is left alone (a half-written body must not be closed into a "complete" fence).
+    const withFences = (el, text) => {
+      if (!el || !text) return text;
+      if (
+        el.getAttribute('aria-busy') === 'true' ||
+        el.closest('[aria-busy="true"]') ||
+        el.querySelector('[data-hatch-markdown-streaming="true"]')
+      ) {
+        return text;
+      }
+      let cursor = 0;
+      for (const pre of el.querySelectorAll('pre')) {
+        const code = pre.querySelector('code');
+        const body = ((code ? code.textContent : pre.textContent) || '').replace(/\n+$/, '');
+        if (!body.trim()) continue;
+        const block = pre.closest('[data-hatch-code-block], .hatch-md-code');
+        let lang = '';
+        if (block) {
+          const head = block.querySelector('.hatch-md-code-header');
+          if (head) {
+            let label = '';
+            for (const ch of head.children) {
+              if (ch.tagName === 'BUTTON') continue;
+              if (ch.tagName === 'SPAN' && (ch.textContent || '').trim()) {
+                label = ch.textContent;
+                break;
+              }
+            }
+            if (!label) label = head.textContent || '';
+            lang = label.trim().split(/\s+/)[0] || '';
+          }
+        }
+        if (!lang && code) {
+          const lm = /(?:^|\s)language-([A-Za-z0-9_+#.-]+)/.exec(String(code.className || ''));
+          if (lm) lang = lm[1];
+        }
+        lang = lang.replace(/[^A-Za-z0-9_+#.-]/g, '').toLowerCase();
+        if (!lang) {
+          const lines = body.split('\n');
+          const diffLike =
+            lines.some((ln) => ln.startsWith('--- ') || ln.startsWith('diff --git ') || ln.startsWith('@@ ')) &&
+            lines.some((ln) => ln.startsWith('+++ '));
+          if (diffLike) lang = 'diff';
+        }
+        const findAt = (ndl) => {
+          let from = cursor;
+          while (from <= text.length) {
+            const i = text.indexOf(ndl, from);
+            if (i < 0) return -1;
+            const end = i + ndl.length;
+            const beforeOk = i === 0 || text[i - 1] === '\n';
+            const afterOk = end >= text.length || text[end] === '\n';
+            if (beforeOk && afterOk) return i;
+            from = i + 1;
+          }
+          return -1;
+        };
+        const rawNeedle = (pre.innerText || '').replace(/\n+$/, '');
+        if (!rawNeedle.trim()) continue;
+        let needle = rawNeedle;
+        let origAt = findAt(needle);
+        if (origAt < 0) {
+          needle = rawNeedle.trim();
+          origAt = findAt(needle);
+        }
+        if (origAt < 0) continue;
+        let at = origAt;
+        if (lang) {
+          const before = text.slice(0, origAt);
+          if (before.endsWith('\n')) {
+            const end = before.length - 1;
+            const start = before.lastIndexOf('\n', end - 1) + 1;
+            if (before.slice(start, end).trim().toLowerCase() === lang) at = start;
+          }
+        }
+        const fenced = '```' + lang + '\n' + body + '\n```';
+        text = text.slice(0, at) + fenced + text.slice(origAt + needle.length);
+        cursor = at + fenced.length;
+      }
+      return text;
+    };
+
     // Tier 1: Exact muse.ai assistant bubble class
     const exactBubbles = Array.from(
       document.querySelectorAll('[class*="hatch-agent-bubble-bg"]')
@@ -48,15 +134,15 @@ function buildExtractLastReplyScript(maxLength: number): string {
       if (r.width < 12 || r.height < 12) continue;
       const text = (el.innerText || '').trim();
       if (isFilteredBubbleText(text)) continue;
-      tier1.push({ text, bottom: r.bottom, idx });
+      tier1.push({ el, text, bottom: r.bottom, idx });
     }
     if (tier1.length > 0) {
       const inView = tier1.filter((item) => item.bottom > 60 && item.bottom <= window.innerHeight + 80);
       if (inView.length > 0) {
         inView.sort((a, b) => b.bottom - a.bottom || b.idx - a.idx);
-        return formatOut(inView[0].text);
+        return formatOut(withFences(inView[0].el, inView[0].text));
       }
-      return formatOut(tier1[tier1.length - 1].text);
+      return formatOut(withFences(tier1[tier1.length - 1].el, tier1[tier1.length - 1].text));
     }
 
     // Tier 2: Fallback heuristic bounded by composer column
@@ -151,6 +237,7 @@ function buildExtractLastReplyScript(maxLength: number): string {
       if (containsUserBubble || wrapsSingleColoredBubble) continue;
 
       candidates.push({
+        el,
         text,
         bottom: r.bottom,
         hasBubbleBg: hasVisibleBg(el),
@@ -168,7 +255,7 @@ function buildExtractLastReplyScript(maxLength: number): string {
       return b.text.length - a.text.length;
     });
 
-    return formatOut(candidates[0].text);
+    return formatOut(withFences(candidates[0].el, candidates[0].text));
   })()`;
 }
 

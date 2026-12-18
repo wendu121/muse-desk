@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev27: p8.12-real-site-stale-reply-guard) -->
+<!-- reviewed-by: independent-subagent (rev28: p8.13-real-site-diff-fence) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1770,3 +1770,88 @@ HEAD `57bde1a`（P8.11，commit 时间 2026-12-18T21:26:20+08:00）。复审前 
 - **6（极低，构建时长算术 + 第 7 次构建 / A1·A2·B1 无留档）— 已改文档**：构建时长拆为独立命令（第 7 次 1m06s；第 8 次 `cargo build` 30.07s + `cargo test` 1m07s；第 9 次 `cargo test` 46.53s + `cargo build` 25.31s）；注明 A1/A2/B1 与第 7/8 次构建那轮只有当次 stdout 未留档、以盘面与当次输出为据；留档 `run20.muse-A.out` / `run20.muse-B.out` 现为第 9 次构建的 A3 / B2。
 
 **rev27 修复后的复验（第 9 次构建）**：`cargo test -p musedesk-desktop --offline` 5 passed（2 旧 + 3 新，46.53s）；`cargo build -p musedesk-desktop --offline` 25.31s；kill 旧壳后重启（主窗 CDP 62938，PID 39092）；`run21_mock_smoke.mjs 62938` → `proj-1a289f9cd75-0` 4976 ms 绿（`run21.out` 5 行）；真站 `run20_real_bot_chat.mjs 62938` 五跑：muse-A `proj-1a289fa3155-1` 9107 ms / `proj-1a289fa5c35-2` 7599 ms / `proj-1a289fa80be-3` 7589 ms，muse-B `proj-1a289fabe4d-4` 10695 ms / `proj-1a289faeef5-5` 7607 ms，全部 `ASSERTIONS all passed` / `EXIT 0`、`contract ["done",1,"","done"]`、`bot-1.md` = `PONG-*` + `ARTIFACT\nstatus: DONE\nfiles: -`、`out-1.md` = `PONG-*`；留档 `run20.muse-A.out`（A3）/ `run20.muse-B.out`（B2）各 8 行。两文档仍纯 CRLF（`VERIFICATION.md` 181173 B LF/CR/CRLF 1432；`rust/README.md` 77360 B 911）；本文件纯 LF（CR=0）。未 commit。
+
+
+## § rev28 — P8.13 真站 `parse_diff` 围栏还原（withFences）复审
+
+**结论：PASS with non-blocking findings**（0 阻断：`gen_theater_scripts.py` 重跑与工作区 `theater_scripts.rs` sha256 一致、`p2_parity` 23 passed / `graph_flow` 35 passed、`extract_fences_smoke.mjs` 实跑 headless Edge CDP 6 passed / 0 failed、`run21.out`/`run20.muse-A.out`/`run20.muse-B.out` 与盘面 5 个项目及 A/B3 `state.json` `runs.bot.output.diff` 非空逐项对上、`VERIFICATION.md`/`rust/README.md` 纯 CRLF、`REVIEW.md` 纯 LF。5 条非阻断：`withFences` 用 `text.indexOf(needle)` 且不跳过已替换文本，正文同文/重复 `<pre>` 会替换错处并嵌套围栏（中）、流式半截 body 总被补成闭合围栏而 `parse_diff` 接受任意非空内容，可产出非空截断 diff（中）、语言标签选择器被祖先分支遮蔽且 header 多文字会污染语言（低）、B1/B2 成因与 13230/9130 ms 无探针/留档却写成事实（低）、`needle.trim()` 吃首行缩进导致标签行判断失效（极低））
+
+### 范围
+
+HEAD `447745c`（P8.12）。复审前 `git status --short`：
+
+```
+ M VERIFICATION.md
+ M electron/theater.ts
+ M rust/README.md
+ M rust/crates/musedesk-runtime/src/theater_scripts.rs
+ M rust/crates/musedesk-runtime/tests/p2_parity.rs
+?? rust/scripts/extract_fences_smoke.mjs
+```
+
+`git diff --numstat`：`29/3 VERIFICATION.md`、`51/4 electron/theater.ts`、`40/5 rust/README.md`、`51/4 theater_scripts.rs`、`9/0 p2_parity.rs`。`git diff --check` 无输出（exit 0；两条 LF→CRLF 提示属 `core.autocrlf=true` 正常提示）。只读重跑了 `python rust/scripts/gen_theater_scripts.py`：生成内容与工作区字节完全一致（sha256 前后均 `de383873e30c06cf824b9f7cbcb8c91d508b30072d8c519214a48ca509139f7e`，25960 B），仅 `theater_scripts.rs` mtime 被重写为 00:52:15，`git diff` 无变化。另用 /tmp 独立探针在 headless Edge 里直接 eval 从 `theater_scripts.rs` 抽出的模板验证边界（未改仓库文件）。
+
+行尾 / 字节（python 二进制计数）：
+- `VERIFICATION.md` 186766 B，LF 1458 / CR 1458 / CRLF 1458（纯 CRLF）；
+- `rust/README.md` 80544 B，LF 946 / CR 946 / CRLF 946（纯 CRLF）；
+- `electron/theater.ts` 38045 B，LF 963 / CR 963 / CRLF 963（纯 CRLF，未破坏原行尾）；
+- `rust/crates/musedesk-runtime/src/theater_scripts.rs` 25960 B，LF 634 / CR 0（与 HEAD 同为 LF）；
+- `rust/crates/musedesk-runtime/tests/p2_parity.rs` 22002 B，LF 536 / CR 0（与 HEAD 同为 LF）；
+- `rust/scripts/extract_fences_smoke.mjs` 9904 B，LF 229 / CR 0（新文件，LF）；
+- `REVIEW.md` 写前 364952 B，LF 1772 / CR 0（纯 LF）。
+
+### 已核对（PASS）
+
+| 项 | 事实 | 结论 |
+|---|---|---|
+| 实现接线 | `electron/theater.ts:94` 起把 `el` 放进 `tier1` / `candidates`；`:103`、`:105`、`:218` 三处 return 均 `formatOut(withFences(el, text))`（2×Tier1 + 1×Tier2）；`p2_parity.rs:60-67` 断言模板含 `withFences`、`data-hatch-code-block`、`.hatch-md-code-header span`、`language-`、`diffLike`、fence 拼接、终点表达式，并数 `withFences(` = 3 | 与文档描述一致 |
+| 生成一致性 | 重跑 `gen_theater_scripts.py` sha256 不变；`theater_scripts.rs:273-317` 的 `withFences` 与 `theater.ts:38-81` 逐行一致（`__MAX_LEN__` 占位）；`theater_scripts.rs:339/341/454` 三处调用 | 一致（仅 mtime 变更） |
+| 模板行为（合成） | 我独立跑 `node rust/scripts/extract_fences_smoke.mjs` → `PASS` 6 条、`6 passed, 0 failed, 6 total`、exit 0；脚本确实从 `theater_scripts.rs` 正则抽 `EXTRACT_LAST_REPLY_TEMPLATE`、替换 `__MAX_LEN__→32000`、经 CDP `Runtime.evaluate` 在真实 headless Edge/Chrome 页面跑 5 个 fixture 并断言整串（含 innerText 双换行、裸气泡不变、无 header diff 推断、python 语言保留、`language-diff` class 回退） | 非空跑，断言可信 |
+| 单测 | `cargo test -p musedesk-runtime --test p2_parity --offline` → `23 passed; 0 failed`；`cargo test -p musedesk-core --test graph_flow --offline` → `35 passed; 0 failed` | 与文档数字一致 |
+| 真壳运行态 | 当前 `musedesk-desktop.exe` PID `33888` 存活，`curl http://127.0.0.1:59807/json/version` 返回 `Edg/154.0.4258.62`，主窗 CDP `59807` 与文档一致；exe mtime `00:46:50` 晚于 `theater.ts` `00:43:08`、`bot_cmds.rs` `00:24:26`、`p2_parity.rs` `00:45:14` | 与「第 10 次构建 / 主窗 59807」一致（构建次数与 1m01s 本身无日志可查） |
+| 留档行数/内容 | `verify-shell/run20.muse-A.out` 8 行 2472 B（mtime 00:47:49）、`run20.muse-B.out` 8 行 2480 B（00:49:39）、`run21.out` 5 行 500 B（00:49:54），末尾均有换行；`run21.out` `proj-1a28a0f5051-4` 4969 ms / `ASSERTIONS all passed` / `EXIT 0`，与 `state.json`（mock echo `status=unknown`、bot 124 B）一致 | 一致 |
+| 真站证据 | `proj-1a28a0d5ff2-0`（A，7609 ms）`state.json` `runs.bot.output.diff` = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new`、`status=done`、`bot-1.md` 123 B 含 ```diff、`out-1.md` 33 B 仅正文；`proj-1a28a0f051a-3`（B3，9172 ms）同样 `diff` 非空、`files=["a.txt"]`、`bot-1.md` 127 B 含 `files: a.txt` + ```diff、`out-1.md` 33 B；`proj-1a28a0dbbcd-1`（B1）`raw`=`PONG-B89…`、`diff=null`、`status=done`；`proj-1a28a0e1da4-2`（B2）`raw` 末尾为 `files: a.txt\ndiff`、`files=["a.txt"]`、`diff=null`、`status=done`；项目目录 mtime 顺序 00:47:49 → 00:48:18 → 00:48:39 → 00:49:38 → 00:49:54 与 A/B1/B2/B3/run21 次序相容 | 与文档表一致（13230/9130 ms 见发现 4） |
+| 根因证据 | `verify-shell/probe_pre_dom.json`（thread 7460a251）：`pre.innerHTML` 里 `.chl-line` 每行含 `\n`，`CODE` `textContent` 为单换行、`pre.innerText`/`lastText` 为双换行且 header `<span>diff</span>` 独立成行，与文档「`code.textContent` 单换行、`innerText` 丢围栏并加空行」一致；`probe_codeblock.json` 的 `codeText` 是 `c.innerText`（脚本 `:19`）不是 `textContent`，与 `probe_pre_dom` 不矛盾 | 一致 |
+| 文档口径 | `VERIFICATION.md:1400-1424` / `rust/README.md:845-868` 新增 Fifteenth pass；line 1334/1359 更新留档覆盖轮次；缺口列表 `VERIFICATION.md:1428` 与 README `Next` `:877-902` 把 `output.diff` 非空记为已修、流式/晚渲染列为未修；`parse_diff` 未改，本轮确实只在抽取脚本重建围栏 | 数字与盘面对上（未证实推断见发现 4） |
+
+### 非阻断发现
+
+1. **（中，`withFences` 的 `text.indexOf(needle)` 不跳过已替换区域：正文同文 / 重复 `<pre>` 会替换错位并嵌套围栏）** — `theater.ts:65-78`（生成 `theater_scripts.rs:301-314`）对每个 `<pre>` 都 `origAt = text.indexOf(needle)`，且 `text` 在前一次替换后已被改写。两种情况实测（headless Edge 直接 eval 生成模板）：
+   - 正文先出现与代码块同文的文本：气泡 `call print(1) first` + `<pre>print(1)</pre>` → `call ```\nprint(1)\n``` first\nprint(1)`（行内 `print(1)` 被换成围栏，真正的 `<pre>` 原样留下）；
+   - 两个相同单行 `<pre>`（`innerText` 等于单行 body，无双换行差异）：`A<pre>print(1)</pre>B<pre>print(1)</pre>C` → `A\n```\n```\nprint(1)\n```\n```\n\nB\nprint(1)\n\nC`——第二次迭代命中第一个刚插入的 fence body，第一块被嵌套破坏、第二块从未加围栏。
+   影响：模型回复里先文字提到代码或在正文引用 diff 行，或回复含两个相同/重叠代码块时，重写会改错位置、产生坏围栏，`parse_diff` 仍可能 `None` 或把正文行错当 diff；当前真站两跑是单块且正文无同文，未暴露。**建议**：按 `<pre>` 在 `innerText` 中的顺序维护搜索游标（或按 `el` 里 pre 前后文本定位），已插入 `fenced` 之后继续搜索并校验匹配不在已替换区间；补「正文含同文 / 两个相同单行 `<pre>`」两条 smoke fixture。
+
+2. **（中，流式半截 body 也会被补闭合围栏，`parse_diff` 会收下非空截断 diff）** — `theater_scripts.rs:281-314`（`theater.ts:45-78`）只要 `body.trim()` 非空就把 `fenced = ```lang\nbody\n``` ` 写回；`musedesk-core/src/contract.rs:134-152` 的 `parse_diff` 只要 ```diff 围栏内 `buf.trim_end()` 非空就返回 `Some`。因此流式输出在 `diff` 代码块**已进入部分行**时停顿满稳定窗口（`REPLY_POLL_MS=1500` × `REPLY_STABLE_POLLS=2`，`bot_cmds.rs:266-268`、`:385-402`，首次读到收下约 3.0 s 不变），抽取器会把未流完的 body 自动闭合，`parse_diff` 产出**非空截断 diff** 而非 `None`。文档只写了 B2 的 header-only 情形（`raw` 末尾 `diff`，`diff=None`），`VERIFICATION.md:1424` / README `:891-902` 还把「the fence itself」视为已闭合问题。影响：真站流式 diff 停顿时可能把半截补丁静默落盘为 `output.diff`，比 `None` 更难发现（页面 prose 上有 `data-hatch-markdown-streaming` 属性可作可用判据，但当前脚本不看）。**建议**：body 只在代码块/回复已稳定或 `data-hatch-markdown-streaming="false"` 时加围栏（或流式期只还原围栏不改写端点/不闭合），并对「部分 body」补 smoke + `parse_diff` 单测说明预期（None 或拒绝不完整 hunk）。
+
+3. **（低，语言标签选择器被祖先分支遮蔽；header 有额外文字会污染 lang）** — `theater_scripts.rs:286`（`theater.ts:50`）`block.querySelector('.hatch-md-code-header span, .hatch-md-code-header')` 是选择器列表，`querySelector` 按树序返回第一个匹配节点：`.hatch-md-code-header` 容器先于其子 `span` 出现，实测返回 `DIV.hatch-md-code-header`，`span` 分支实际永远走不到；`p2_parity.rs:62` 只断言模板含 `.hatch-md-code-header span` 子串，掩盖了这一点。当前 live DOM 的 header `textContent` 恰只有 `diff`（复制按钮只有 `aria-label`）所以输出正确；若 header 含可见文字（如 `<span>diff</span><span>Copy</span>`），`split(/\s+/)[0]` 得 `diffCopy`，清洗小写后变 `diffcopy`，围栏 ```diffcopy → `parse_diff` 只认 ```diff 会丢 diff（实测 fixture 输出 ` ```diffcopy `）。此外 `lang.replace(/[^A-Za-z0-9_+#.-]/g,'')` 会静默吞掉中文/符号，可能把「diff复制」拼成 `diff` 以外的串。**建议**：改为 `.hatch-md-code-header > span` 或显式排除 `.hatch-md-code-actions` / 取 header 的直接子 span 且校验 token 属 `[A-Za-z0-9_+#.-]+`；补一条 header 带额外文字的 fixture。
+
+4. **（低，B1/B2 成因是推断却写成事实，且 B1/B2 精确耗时无留档）** — `VERIFICATION.md:1424` 写「B1 中 muse-B 换号后首次发送，页面还没渲染出旧气泡，`before_bubbles` / `baseline` 为空 → 旧气泡在发送后才出现并被当成新回复」「B2 中模型流式输出代码块时 header `diff` 已出现而 body 未流完」，`:1428` 与 `rust/README.md:865-868`、`:891-898` 重复为既成事实。盘面能证明的只有：B1/B2 最终 `output.status=done`、`raw` 分别是 `PONG-B89…` 与末尾 `files: a.txt\ndiff`、`diff=None`（且 B1 未等 240s 超时，说明确实没命中 `reply_is_stale`）；没有 B1 发送前 `before_bubbles` 探针，也没有 B2 流式逐帧留档（`probe_stream*.jsonl` 是 00:34–00:37 的旧线程 T89 / 7460a251，不是 B1/B2；`probe_codeblock.json` 是 B3/A 类带 body 的块）。表里 B1 `13230 ms` / B2 `9130 ms` 在 `verify-shell/` 和 `/tmp` 都找不到对应 stdout（文档已写「B1/B2 当次 stdout 未存」，但数字本身只剩文档/终端回显）；`:1417`「最初版本…冒烟首跑得 `…+new\n```\n+new`」同样无留档。**建议**：B1/B2 因果改成「推断（未证实）」（与前轮 flake 口径一致），或补 B1 发送前快照 / B2 流式抓帧；`13230/9130 ms` 注明来自当次终端回显未留档。
+
+5. **（极低，`needle.trim()` 会吃掉首行缩进，导致标签行回退判断失效）** — `theater_scripts.rs:301` `(pre.innerText || '').replace(/\n+$/,'').trim()` 会用 `trim()` 去掉首行缩进（如 diff/代码第一行带空格或 tab），随后 `origAt = text.indexOf(needle)` 落在缩进之后；`:306-307` 因 `before` 以空格而非 `\n` 结尾，`before.endsWith('\n')` 为假，header 语言标签行不会被前移吞掉，结果文本留下 `diff` 标签行且围栏前带缩进（`diff\n  ```diff`）。`parse_diff` 用 `trim_start()` 仍能识别，影响是残留标签行/缩进与文档「header label 行被替换」不完全一致。**建议**：只去尾部换行、不动首行缩进（或定位时把首行缩进纳入 needle/替换区间），fixture 补首行缩进的代码块。
+
+### 未改 / 状态
+
+`REVIEW.md` 仅第一行 `reviewed-by` 注释改为 rev28 + 本 § 追加（python 二进制读取→decode→处理→encode 写回、纯 LF、写后复核 CR = 0）；未改 `VERIFICATION.md` / `rust/README.md` / `electron/theater.ts` / `theater_scripts.rs` / `p2_parity.rs` / 新 smoke 脚本 / 盘面，未 commit、未 stash、未 kill 或重启壳（PID 33888 保持运行）、未跑 run20/run21 driver。仅重跑 `gen_theater_scripts.py`（输出与工作区字节相同，sha256 未变，仅 mtime 被刷新）、`node rust/scripts/extract_fences_smoke.mjs`（headless 浏览器，6/6）、`cargo test -p musedesk-runtime --test p2_parity --offline`（23 passed）、`cargo test -p musedesk-core --test graph_flow --offline`（35 passed），以及 /tmp 下的只读 headless 探针（不落仓）。写后 `git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M electron/theater.ts
+ M rust/README.md
+ M rust/crates/musedesk-runtime/src/theater_scripts.rs
+ M rust/crates/musedesk-runtime/tests/p2_parity.rs
+?? rust/scripts/extract_fences_smoke.mjs
+```
+
+
+### 主线程处理（rev28 之后，commit 前）
+
+5 条（2 中 / 2 低 / 1 极低）逐条处理；1、3、5 改了实现 + 新增 5 条 headless fixture，2 改为流式门（不改 `parse_diff`），4 改文档措辞；重编第 11 次构建并在 mock 与真站两号复跑：
+
+- **1（中，`withFences` 用 `indexOf(needle)` 不跳已替换区域 → 正文同文/重复 `<pre>` 替换错位并嵌套）— 已改实现 + 2 条 fixture**：`withFences` 改为维护搜索游标 `cursor` 与 `findAt(ndl)`：从 `cursor` 起找 `text.indexOf(ndl, from)`，要求匹配前是字符串起点或 `\n`、匹配后是终点或 `\n`，命中后 `cursor = at + fenced.length`；后续 `<pre>` 不会命中刚插入的围栏。新增 `same_text_in_prose_does_not_hijack`（`call print(1) first` + `<pre>print(1)</pre>` → 只换 `<pre>`）与 `two_identical_pres_are_fenced_once_each`（两个相同单行 `<pre>` 各成一块、`\``\``\`` 计数 4、无 `\``\``\``\``）。
+- **2（中，流式半截 body 被自动闭合，`parse_diff` 收下非空截断 diff）— 已加流式门 + 1 条 fixture；「截断回复被当稳定」仍未修**：`withFences` 开头检查 `el.getAttribute('aria-busy') === 'true'` / `el.closest('[aria-busy="true"]')` / `el.querySelector('[data-hatch-markdown-streaming="true"]')`，任一成立直接返回原文（不闭合、不改写）；实测 live DOM `.prose` 带 `data-hatch-markdown-streaming="false"`、气泡容器 `aria-busy="false"`（`/tmp/probe_stream_attrs.mjs`）。新增 `streaming_reply_is_left_unfenced`（`RENDERED` 的 `.prose` 注入 `data-hatch-markdown-streaming="true"` → 输出不含围栏仍含 `--- a/a.txt`）。`parse_diff` 未改；文档已写明流式门只防「截断非空 diff」，回复在两拍稳定后被提前收下仍是缺口。
+- **3（低，header 选择器被祖先遮蔽、header 多文字污染 lang）— 已改实现 + 1 条 fixture**：改为 `block.querySelector('.hatch-md-code-header')` 后遍历 `head.children`，跳过 `BUTTON`，取第一个有文本的直接子 `SPAN`，无则退回 `head.textContent`；`p2_parity` 断言改查 `block.querySelector('.hatch-md-code-header')` 与 `ch.tagName === 'SPAN'`。新增 `header_extra_span_keeps_language_clean`（`<span>diff</span><span>Copy</span>` → `` ```diff ``、不含 `diffcopy`）。
+- **4（低，B1/B2 因果写成事实 + 13230/9130 ms 无留档）— 已改文档**：`VERIFICATION.md` 第十五轮 B1/B2 因果改为「推断（未证实）」并注明无 `before_bubbles` 探针、无流式逐帧留档；墙钟与首跑数字注明来自当次终端回显未留档；`rust/README.md` 同步改为 `inferred`；缺口段同步标注「（推断，B1/B2）」。
+- **5（极低，`needle.trim()` 吃首行缩进）— 已改实现 + 1 条 fixture**：`rawNeedle = (pre.innerText || '').replace(/\n+$/, '')` 不 trim，`findAt(rawNeedle)` 失败才退回 `rawNeedle.trim()`；新增 `indented_first_line_keeps_spaces`（首行 `  print(1)` 保留、header 标签行仍被吞）。
+
+**rev28 修复后的复验（第 11 次构建）**：`node rust/scripts/extract_fences_smoke.mjs` → **11 passed, 0 failed**（原 6 + 新 5）；`cargo test -p musedesk-runtime --test p2_parity --offline` 23 passed、`cargo test -p musedesk-core --test graph_flow --offline` 35 passed；`gen_theater_scripts.py` 重生成 `theater_scripts.rs` 27308 B（LF 674）。`cargo build -p musedesk-desktop --offline` 1m00s（kill 第 10 次 PID 33888 后），清 `DevToolsActivePort` 重启，PID 5808，主窗 CDP 52417。`run21_mock_smoke.mjs 52417` → `proj-1a28a1b608a-0` 4988 ms 绿（`run21.out` 5 行）；真站 diff prompt `run20_real_bot_chat.mjs 52417` 两跑：muse-A `proj-1a28a1b8c80-1` 22846 ms、muse-B `proj-1a28a1bff2a-2` 10638 ms，均 `ASSERTIONS all passed` / `EXIT 0`，`bot-1.md` 含 ```diff 围栏、`out-1.md` = 正文、`state.json` `runs.bot.output.diff` = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new`（muse-B `files:["a.txt"]`）；留档 `run20.muse-A.out` / `run20.muse-B.out` 各 8 行（覆盖为第 11 次构建两跑）。`VERIFICATION.md` 189174 B 纯 CRLF、`rust/README.md` 纯 CRLF、本文件纯 LF（CR=0）；未 commit。

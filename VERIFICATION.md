@@ -1333,7 +1333,7 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 
 ### 第十二轮（P8.10）：真实 muse.ai 站点的 `bot_chat` 冒烟（两个手登真号各一次）
 
-驱动 `verify-shell/run20_real_bot_chat.mjs <port> <prompt> <account>`（当时为真壳第 4 次构建、主窗 CDP 55555；`run20.*.out` 每次复跑覆盖，当前留档为第十四轮第 9 次构建的绿跑）：`activate_account(muse-X)` → `create_bot`（`real-bot-A` / `real-bot-B`，`accountId` 为对应真号）→ `create_project`（`input_text` → `bot_chat` → `output_file`，`maxDispatches: 12`）→ `project_start`（不 await，每 500ms 轮询 `window.__r20`，上限 560s > 2×`REPLY_TIMEOUT_MS`）→ 读 `get_project` / `project_graph_state` / `project_events` / `project_artifacts` / `project_artifact_text`。驱动断言：`completed` / `dispatches 3` / `events 10` / `in`·`bot`·`out` 三 run 均 `done` 且 `attempt 1` / artifacts 含 `bot-1.md` 与 `out-1.md` / 两份 `.md` trim 后非空；`elapsed`、回复文本与 `runs.*.output.status`（契约解析结果）只记录不断言。每跑写 `run20.<account>.out`（先清空，每行即时 append；第十二轮为 7 行，第十三轮驱动加 `contract:` 行后 8 行，当前留档是第十四轮第 9 次构建复跑）。
+驱动 `verify-shell/run20_real_bot_chat.mjs <port> <prompt> <account>`（当时为真壳第 4 次构建、主窗 CDP 55555；`run20.*.out` 每次复跑覆盖，当前留档为第十五轮第 10 次构建的绿跑）：`activate_account(muse-X)` → `create_bot`（`real-bot-A` / `real-bot-B`，`accountId` 为对应真号）→ `create_project`（`input_text` → `bot_chat` → `output_file`，`maxDispatches: 12`）→ `project_start`（不 await，每 500ms 轮询 `window.__r20`，上限 560s > 2×`REPLY_TIMEOUT_MS`）→ 读 `get_project` / `project_graph_state` / `project_events` / `project_artifacts` / `project_artifact_text`。驱动断言：`completed` / `dispatches 3` / `events 10` / `in`·`bot`·`out` 三 run 均 `done` 且 `attempt 1` / artifacts 含 `bot-1.md` 与 `out-1.md` / 两份 `.md` trim 后非空；`elapsed`、回复文本与 `runs.*.output.status`（契约解析结果）只记录不断言。每跑写 `run20.<account>.out`（先清空，每行即时 append；第十二轮为 7 行，第十三轮驱动加 `contract:` 行后 8 行，当前留档是第十五轮第 10 次构建复跑）。
 
 | 跑 | 账号 | bot | 项目 | prompt | `project_start` 墙钟 | 结果 |
 |---|---|---|---|---|---|---|
@@ -1356,7 +1356,7 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 
 测试（`crates/musedesk-core/tests/graph_flow.rs`，+6）：`parses_rendered_contract_without_markdown_markers`、`bare_artifact_inside_a_sentence_is_not_a_marker`、`real_marker_wins_over_a_bare_artifact_line_in_the_body`、`bare_artifact_heading_without_contract_fields_is_not_a_marker`、`last_bare_artifact_with_fields_wins`、`crlf_rendered_contract_parses`。只有第一条在旧实现上会失败（回归）；后五条是边界/优先级守卫。`cargo test -p musedesk-core --offline` 35 passed（原 29 + 6）；`cargo test -p musedesk-runtime --offline` 89 passed。
 
-真壳复验（两次构建；`run20_real_bot_chat.mjs` 留档 `run20.muse-A.out` / `run20.muse-B.out`，各 8 行含 `contract:` 行，**留档随后被第十四轮复跑覆盖（当前为第 9 次构建）**）：
+真壳复验（两次构建；`run20_real_bot_chat.mjs` 留档 `run20.muse-A.out` / `run20.muse-B.out`，各 8 行含 `contract:` 行，**留档随后被第十四/十五轮复跑覆盖（当前为第 10 次构建）**）：
 
 | 构建 | 账号 | 项目 | elapsed | `contract:`（bot 第 4 项 = `output.status`） | 备注 |
 |---|---|---|---|---|---|
@@ -1397,9 +1397,40 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 
 已知未修：①`parse_diff` 仍只认 ```diff 围栏，真站渲染丢围栏 → `output.diff` 真站为 `None`；②守卫按文本比：新回复若与**某个旧气泡**去空白后逐字相同，会被误判陈旧直到 `REPLY_TIMEOUT_MS`（240s）超时——真站未跑这种重复回复场景（mock 固定回复场景第八轮已暴露同类 baseline 文本比较问题，靠 `{seq}` 绕开）。
 
+### 第十五轮（P8.13）：真站 `parse_diff` —— 还原渲染丢掉的 ```diff 围栏
+
+第十四轮缺口①：`parse_diff` 只认 `l.trim_start().starts_with("```diff")` 到 `l2.trim() == "```"` 的围栏，而真站渲染后抽取文本里没有围栏，`output.diff` 为 `None`。本轮探针（`verify-shell/probe_pre_dom.json` / `probe_codeblock.mjs`）确认 muse.ai 的代码块 DOM：`<div class="hatch-md-code" data-hatch-code-block="true">` → `<div class="hatch-md-code-header"><span>diff</span>…<button aria-label="复制代码">` → `<pre class="chl"><code><div class="chl-group"><span class="chl-line" style="display: block;">…`；抽取脚本读 `innerText`，首行只剩语言标签 `diff`（不是围栏），行间变双换行；`pre.querySelector('code').textContent` 仍是原始单换行正文。
+
+修（`electron/theater.ts` 的 `buildExtractLastReplyScript`；`theater_scripts.rs` 由 `python rust/scripts/gen_theater_scripts.py` 重生成；rev28 复审后补边界）：
+- 新增 `withFences(el, text)`，在 Tier1 两处 return 与 Tier2 return 前调用（`formatOut(withFences(el, text))`）。流式门：气泡自身/最近祖先 `aria-busy="true"` 或气泡内 `[data-hatch-markdown-streaming="true"]` 时直接返回原文（live DOM 的 `.prose` 上有 `data-hatch-markdown-streaming="false"`、气泡容器有 `aria-busy="false"`，`/tmp/probe_stream_attrs.mjs` 当次输出；半截 body 不再被自动闭合为围栏）。
+- 对每个 `<pre>`：`body` 取 `code.textContent`（否则 `pre.textContent`）并去尾部空行，空即跳过；语言取 `pre.closest('[data-hatch-code-block], .hatch-md-code')` 内 `.hatch-md-code-header` 的**直接子 `SPAN`** 文本（跳过 `BUTTON`，无则退回 header 整体 textContent，不再用会被祖先分支遮蔽的 `.hatch-md-code-header span` 组合选择器），否则 `code.className` 里的 `language-xxx`，清洗并小写；仍无语言时若正文同时含 `--- ` / `+++ ` 及 `diff --git ` / `@@ ` 之一则推断为 `diff`（无头围栏也补上）。
+- 定位（rev28 发现 1/5 修正）：`rawNeedle = pre.innerText` 去尾部换行（**不 `trim()` 首行缩进**；找不到才退回 `rawNeedle.trim()`）；`findAt` 从游标 `cursor` 起找 `text.indexOf(needle, from)` 并要求匹配前后是字符串边界或 `\n`（正文同文 `print(1)` 不再被误换）；命中后若前一整行等于语言标签则替换起点 `at` 前移到标签行；终点固定 `origAt + needle.length`；替换为 ` ```lang\nbody\n``` `，`cursor = at + fenced.length`（后续 `<pre>` 不会命中刚插入的围栏，两个相同单行 `<pre>` 各成一块）。
+- 修了一处替换终点 bug：最初版本把 `at`（前移到标签行后的起点）与 `at + needle.length` 当终点，残留标签长度（冒烟首跑 `rendered_diff_fence_restored` 得 `…+new\n```\n+new`、`python_fence_keeps_language` 得 `…```rint(2)`，数字来自当次终端回显未留档）；改为 `origAt + needle.length`。
+- `p2_parity.rs::extract_last_reply_script_clamps_and_substitutes` 断言模板含 `const withFences = (el, text) => {`、`data-hatch-code-block`、`block.querySelector('.hatch-md-code-header')`、`ch.tagName === 'SPAN'`、`data-hatch-markdown-streaming="true"`、`aria-busy`、`let cursor = 0;`、`const findAt = (ndl) => {`、`text[i - 1] === '\\n'`、`cursor = at + fenced.length;`、`language-`、`diffLike`、`` '```' + lang + '\n' + body + '\n```' ``、`text.slice(0, at) + fenced + text.slice(origAt + needle.length)`，并数 `withFences(` 3 处。
+
+测试：`rust/scripts/extract_fences_smoke.mjs`（从 `theater_scripts.rs` 正则抽模板、`__MAX_LEN__→32000`，用合成 `chl-line` fixture 在 headless Chrome/Edge 里跑 `Runtime.evaluate`）→ **11 passed, 0 failed**：原 6 条（`rendered_fixture_innerText_has_blank_lines` / `rendered_diff_fence_restored` / `plain_bubble_untouched` / `headerless_diff_inferred` / `python_fence_keeps_language` / `code_class_language_fallback`）+ rev28 后新增 5 条（`same_text_in_prose_does_not_hijack` / `two_identical_pres_are_fenced_once_each` / `header_extra_span_keeps_language_clean` / `indented_first_line_keeps_spaces` / `streaming_reply_is_left_unfenced`）。`cargo test -p musedesk-runtime -p musedesk-core --offline` 全绿（`p2_parity` 23 passed、`graph_flow` 35 passed 等）。
+
+真壳复验一（第 10 次构建，`taskkill //F //IM musedesk-desktop.exe` 杀第 9 次 PID 39092 后 `cargo build -p musedesk-desktop --offline` 1m01s，主窗 CDP 59807）：
+- mock 回归 `node run21_mock_smoke.mjs 59807` → `proj-1a28a0f5051-4` 4969 ms，`ASSERTIONS all passed` / `EXIT 0`。
+- 真站 `node run20_real_bot_chat.mjs 59807 '<prompt>' <account>`，prompt 改为带正文 + 契约 + ```diff 块（`改好了，把 old 改成 new。\n\n## ARTIFACT\n- status: DONE\n- files: -\n\n```diff\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n``` `）：
+
+| 跑 | 账号 | 项目 | 墙钟 | 结果 |
+|---|---|---|---|---|
+| A | muse-A | `proj-1a28a0d5ff2-0` | 7609 ms | 绿：`bot-1.md` 含 ```diff 围栏、`out-1.md` = 正文、`state.json` `runs.bot.output.diff` = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new` |
+| B1 | muse-B | `proj-1a28a0dbbcd-1` | 13230 ms | 驱动绿但拿了旧气泡 `PONG-B89`，`diff = None` |
+| B2 | muse-B | `proj-1a28a0e1da4-2` | 9130 ms | 驱动绿但回复截断 `改好了…\nARTIFACT\nstatus: DONE\nfiles: a.txt\ndiff`（代码块 body 未入），`diff = None` |
+| B3 | muse-B | `proj-1a28a0f051a-3` | 9172 ms | 绿：`bot-1.md` 含 ```diff 围栏、`out-1.md` = 正文、`state.json` `runs.bot.output.diff` 同上（`files:["a.txt"]` 是模型自己写的 `files: a.txt`） |
+
+  第 10 次构建的留档随后被第 11 次构建复跑覆盖；B1/B2 与 A/B3 的墙钟来自当次终端回显（`run20.*.out` 只有最后一条，未分别留档）。
+
+真壳复验二（第 11 次构建 = rev28 修完游标/流式门/header 选择器/缩进后重编：`cargo build -p musedesk-desktop --offline` 1m00s，kill PID 33888 后重启，主窗 CDP 52417，PID 5808）：
+- mock `node run21_mock_smoke.mjs 52417` → `proj-1a28a1b608a-0` 4988 ms，`ASSERTIONS all passed` / `EXIT 0`（`run21.out` 5 行）。
+- 真站两跑（同一条 diff prompt）：muse-A `proj-1a28a1b8c80-1` 22846 ms、muse-B `proj-1a28a1bff2a-2` 10638 ms，均 `ASSERTIONS all passed` / `EXIT 0`，`bot-1.md` 含 ```diff 围栏、`out-1.md` = 正文、`state.json` `runs.bot.output.diff` = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new`（muse-B `files:["a.txt"]`）。留档 `run20.muse-A.out` / `run20.muse-B.out` 各 8 行，现对应第 11 次构建这两跑。
+- 本轮观察（B1/B2 因果为**推断（未证实）**，无发送前 `before_bubbles` 探针、无流式逐帧留档）：B1 推断为 muse-B 换号后首次发送时页面还没渲染出旧气泡，`before_bubbles` / `baseline` 为空 → 旧气泡在发送后才出现并被当成新回复（P8.12 守卫只能拦「发送前已存在」的气泡）；B2 推断为模型流式输出代码块时 header `diff` 已出现而 body 未流完，截断文本连续两次 1.5s 轮询相同即被收下（`REPLY_STABLE_POLLS=2`），代码块 body 从未进抽取文本。两项目盘面均为 `completed`、`output.status=done`、`diff=None`。第 11 次构建的流式门只保证流式中的 body 不被闭合围栏（不再产出截断的非空 diff），「截断文本被当稳定回复收下」本身仍未修。
+
 ### 未验证 / 已知缺口（真壳后）
 
-- 真壳的产品流程（`bot_chat` / `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消）对本地 mock 页（`127.0.0.1:8765`）跑过全套；真实 muse.ai 站点在第十一轮用两个手登真号（`muse-A` wendy / `muse-B` haha）验证了舞台嵌入几何与登录态，第十二轮两个真号各跑了一次 `bot_chat` 冒烟，第十三轮修真站契约解析（渲染后裸 `ARTIFACT` 行）后在两个构建、两个号上得到 `output.status = done`、`out-1.md` 只含正文；第十四轮加发送前气泡快照守卫（`before_bubbles` + `reply_is_stale`，裁剪与空白类对齐 extractor）后第 9 次构建在 muse-A 三跑、muse-B 两跑全绿、未再假回复（见第十四轮）；**真站仍有一处未修**：`parse_diff` 认 ```diff 围栏但真站渲染丢围栏，`output.diff` 在真站会是 `None`；且气泡守卫按文本比，新回复与旧气泡逐字相同会被判陈旧直到 240s 超时；真实站上的 `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消仍未跑，`open_new_side_chat` 是否真开出新旁聊面板未断言；`open_new_side_chat` 对非 muse host 跳过，
+- 真壳的产品流程（`bot_chat` / `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消）对本地 mock 页（`127.0.0.1:8765`）跑过全套；真实 muse.ai 站点在第十一轮用两个手登真号（`muse-A` wendy / `muse-B` haha）验证了舞台嵌入几何与登录态，第十二轮两个真号各跑了一次 `bot_chat` 冒烟，第十三轮修真站契约解析（渲染后裸 `ARTIFACT` 行）后在两个构建、两个号上得到 `output.status = done`、`out-1.md` 只含正文；第十四轮加发送前气泡快照守卫（`before_bubbles` + `reply_is_stale`，裁剪与空白类对齐 extractor）后第 9 次构建在 muse-A 三跑、muse-B 两跑全绿、未再假回复（见第十四轮）；第十五轮让抽取脚本从 `<pre>` 还原 ```diff 围栏后，第 10 次构建（`proj-1a28a0d5ff2-0` / `proj-1a28a0f051a-3`）与第 11 次构建（`proj-1a28a1b8c80-1` / `proj-1a28a1bff2a-2`）各在两个真号上跑出 `output.diff` 非空（见第十五轮）；**真站仍未修**：换号后首次发送时旧气泡尚未渲染 → `before_bubbles` 为空可被当新回复（推断，B1）；流式代码块在 body 未流完时停顿 ≥3s 的截断文本会被当成稳定回复收下（推断，B2，`diff=None`；第 11 次构建的流式门只保证此时不补闭合围栏）；气泡守卫按文本比，新回复与旧气泡逐字相同会被判陈旧直到 240s 超时；真实站上的 `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消仍未跑，`open_new_side_chat` 是否真开出新旁聊面板未断言；`open_new_side_chat` 对非 muse host 跳过，
   真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测与第十二轮的 `bot_chat` 回复抽取层面验证过。
 - 除 `window.prompt`（「驳回」按钮，第六轮）外，`app.js` 里的 JS 对话框都没在真壳走过：5 处 `alert(`（`runStep` 等
   `catch` 里的 `alert(String(e))`，:155 / :203 / :1052 / :1073 / :1283）与 5 处 `window.confirm(`（删账号 :101 / 删 Bot :198 /

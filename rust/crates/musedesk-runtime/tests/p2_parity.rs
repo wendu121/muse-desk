@@ -56,6 +56,22 @@ fn extract_last_reply_script_clamps_and_substitutes() {
     let s = extract_last_reply_script(50);
     assert!(s.contains("const MAX_LEN = 200;"));
     assert!(s.contains("hatch-agent-bubble-bg"));
+    // rendered <pre> code blocks lose their fence in innerText; the extractor rebuilds them
+    assert!(s.contains("const withFences = (el, text) => {"));
+    assert!(s.contains("data-hatch-code-block"));
+    assert!(s.contains("block.querySelector('.hatch-md-code-header')"));
+    assert!(s.contains("ch.tagName === 'SPAN'"));
+    assert!(s.contains("data-hatch-markdown-streaming=\"true\""));
+    assert!(s.contains("aria-busy"));
+    assert!(s.contains("let cursor = 0;"));
+    assert!(s.contains("const findAt = (ndl) => {"));
+    assert!(s.contains("text[i - 1] === '\\n'"));
+    assert!(s.contains("cursor = at + fenced.length;"));
+    assert!(s.contains("language-"));
+    assert!(s.contains("diffLike"));
+    assert!(s.contains("'```' + lang + '\\n' + body + '\\n```'"));
+    assert!(s.contains("text.slice(0, at) + fenced + text.slice(origAt + needle.length)"));
+    assert_eq!(s.matches("withFences(").count(), 3); // tier 1 (2 returns) + tier 2 return
 
     let s2 = extract_last_reply_script(9_000);
     assert!(s2.contains("const MAX_LEN = 9000;"));
