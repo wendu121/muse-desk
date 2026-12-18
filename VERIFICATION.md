@@ -1297,9 +1297,43 @@ Phase1 `elapsed` 在 2500–7500ms；mock 该窗口恰好 +3 行、tag 集合 {A
 （`project_start` 返回结果的 `ok/status` 也逐一断言；mock `events.jsonl` 用行切片比对，不依赖旧行。）
 时钟口径：`ts` 是 mock 页面在 `fetch` 发出前的 `Date.now()`（renderer 时钟，不是服务端到达时刻）；`elapsed` 是 Node 驱动墙钟，含 invoke 往返与 ≤150ms 轮询粒度，不含建项目与 P0 预热。
 
+### 第十一轮（P8.9）：账号 webview 的舞台嵌入修复（单窗口可见 / client 对齐 / settle 重贴）
+
+真账号登录后用户反馈内置窗口位置不准。用 `verify-shell/winrect.py`（ctypes `EnumWindows` + `GetWindowRect` + `IsWindowVisible`）实测：
+主窗 OS 矩形 `(369,101,1296,829)`、`muse-B` `(645,157,1008,761)` 与 stage 屏幕位置 `(653,158,992,752)` 对齐；
+但切到 B 后 `muse-A` 仍 `visible=true` 且停在旧主窗位置 `(548,173,1008,761)`——主窗被挪过（`(272,117)`→`(369,101)` 量级）后 A 没跟。
+用 `movewin.py`（`SetWindowPos`）把主窗挪 `+151,+59` 复查：B 跟到 `(796,216)`，A 仍 `(548,173)`；两窗都可见，A 相对 B 左 248px / 顶 43px（挪动前 A 停在旧主窗位置，与 B 的错位约 97px / 16px——那是挪动前的读数，挪动后被拉大到 248 / 43）。
+
+修（`rust/apps/desktop/src/main.rs`、`theater_cmds.rs`，仅桌面壳；runtime 只改 `view_spec.rs` 参数名与注释）：
+- `hide_other_account_windows(keep)`（`pub(crate)`）：`activate_account` 在 `show()` / `set_focus()` 之前、以及 `theater_cmds.rs::activate_window`（`bot_chat` / `broadcast_prompt` / `handoff_conversation` 路径）在 `show()` 之前，把其它 `acct-*` 窗口 `hide()`——舞台同一时刻只显示活跃账号。
+- `accounts_set_visible(true)`：只 `show()` 当前 active 并 `set_focus()`，其它一律 `hide()`（切回「账号」tab 也不会带出旧窗口）。
+- `apply_stage_to_windows`：`stage_set_bounds` 不再只重贴 active，而是遍历 `app.webview_windows()` 里所有 `acct-*` 窗口重贴（含隐藏窗口）。
+- `screen_rect` 改用主窗 `inner_position()`（client 原点，physical）代入 `stage_screen_rect`：最大化时主窗的 DWM 隐形边框（8/8）与普通 owned 窗（8/1）不同，原 `outer_position()` 公式在最大化时把账号窗口放到 `(276,49)`，比舞台高 7px。`view_spec.rs::stage_screen_rect` 参数改名 `main_client_physical`、注释同步。
+- `apply_rect` 改用 `PhysicalPosition` / `PhysicalSize`：目标 client 屏坐标减去该窗口自己的 `inner_position - outer_position` 偏移后 `set_position`（移动外框），`set_size` 设内尺寸。
+- `settle_stage(app, gen)`：`stage_set_bounds` 立即贴一次，再在**间隔** `120 / 360 / 720 ms`（累计 +120 / +480 / +1200 ms）后读最新 `inner.stage` 重贴。起因：第 2 次构建后 S6「最大化→还原」时隐藏的 `muse-A` 停在过渡帧（一跑位置对尺寸旧 `(604,163,1632,964)`，另一跑位置旧尺寸对 `(276,56,1076,803)`），手动 `reportStage()` 才纠正；Windows 最大化/还原的 `WM_SIZE` 落定晚几帧。
+- `static LAYOUT_GEN: AtomicU64`：每次 `stage_set_bounds` `fetch_add(1)` 得 `gen`，`settle_stage` 每轮 sleep 后若代际变了立即返回，避免拖动时 60Hz 调用堆积重贴任务。
+
+验证脚本 `verify-shell/run19_embed_layout.mjs`（→ `run19.out`，11 行；第 3 次构建的首绿另存 `run19.run3.out`，第 4 次构建复跑另存 `run19.rerun.out`）：真账号 `muse-A`(`acct-1a28888b5ad-0`) / `muse-B`(`acct-1a28888b60a-1`) 交替激活；
+断言账号页 `screenX/Y === 主窗 screenX/Y + stage.x/y`、`innerW/H === stage.w/h`、OS 级 `IsWindowVisible` 的账号窗口集合只含 active，隐藏窗口也断言同步。表中 `main` 字段是主窗页面经 CDP 读到的 `screenX/Y/innerWidth/innerHeight`（实测，不是由 OS 矩形推算）；`stage` 是 `#stage.getBoundingClientRect()` 取整；账号窗口的坐标是账号页 `screenX/Y` 与 `innerWidth/Height`。
+
+| 步 | 操作 | 终跑（第 4 次构建，含 rev24 修复；S8 标题取复跑） |
+|---|---|---|
+| S1 | 激活 muse-A | main `(328,107,1280,820)`、stage `(276,56,992,752)`、A `(604,163,992,752)`、可见 `["muse-A"]` |
+| S2 | 激活 muse-B | B `(604,163,992,752)`；A `(604,163,992,752)` 且 `IsWindowVisible=false`；可见 `["muse-B"]` |
+| S3 | 移动主窗（OS `+57,-23`） | 主窗 OS `(377,83,1296,829)`；B 与隐藏的 A 都到 `(661,140,992,752)` |
+| S4 | 主窗改 `1380×880` | 主窗 inner `1280x820→1364x871`、stage `992x752→1076x803`；B/A 均 `(661,140,1076,803)` |
+| S5 | 最大化 | main `(0,0,1920,1032)`、stage `(276,56,1632,964)`；B/A 均 `(276,56,1632,964)`（client 对齐，不再高 7px） |
+| S6 | 还原 | main `(385,84,1364,871)`、stage `(276,56,1076,803)`；B/A 均 `(661,140,1076,803)`（settle 生效） |
+| S7 | 复位主窗 OS `(320,106,1296,829)` | stage `(276,56,992,752)`；B/A 均 `(604,163,992,752)`；可见 `["muse-B"]` |
+| S8 | 真号登录态 | A `聊天 — wendy` / B `聊天 — haha`（首跑 A 标题为 `Muse`），均 `https://muse.ai/`、`ta:true` |
+
+四跑（前两跑 stdout 未留档，只有当时结论记录）：① 第 1 次构建：4 条断言失败，起因三处——S4 断言误写 `+100/+60`（实际 `+84/+51`）、S5 最大化高 7px、S8 隐藏页标题偶发 `Muse`（断言放宽为 title 或 body 含「聊天」）；② 第 2 次构建（client 原点 + 边框补偿）：S5 通过，剩 S6a 隐藏窗过渡帧；③ 第 3 次构建（+ settle）：两跑全绿 `ASSERTIONS all passed` / `EXIT 0`（`run19.run3.out` 与 `run19.out`）；④ 第 4 次构建（rev24 修复：`theater_cmds` 隐藏他窗、`LAYOUT_GEN` 去抖、`view_spec` 注释）：`run19.out` 与 `run19.rerun.out` 两跑全绿（S1–S8 几何与第 3 次构建一致）。`cargo test -p musedesk-runtime --offline` 89 passed（23+13+4+26+13+10）；`cargo build -p musedesk-desktop --offline` ok。
+
+壳内真账号：`muse-A`（`acct-1a28888b5ad-0`，wendy）、`muse-B`（`acct-1a28888b60a-1`，haha），用户手登真实 `muse.ai`；各自独立 `%APPDATA%/com.musedesk.rust/accounts/<id>/EBWebView`，三次重编 + 重启后登录态保持。真实站 `bot_chat` 冒烟尚未跑。
+
 ### 未验证 / 已知缺口（真壳后）
 
-- 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
+- 真壳的产品流程（`bot_chat` / `bot_pool` / `merge_judge` / `subgraph` / 并发 / 取消）只对本地 mock 页（`127.0.0.1:8765`）跑过；真实 muse.ai 站点只在第十一轮用两个手登真号（`muse-A` wendy / `muse-B` haha）验证了舞台嵌入几何与登录态，`bot_chat` 等真实站冒烟尚未跑；`open_new_side_chat` 对非 muse host 跳过，
   真实站点的侧栏新建 / 滚动 / 回复选择器只在 runtime 的脚本单测层面验证过。
 - 除 `window.prompt`（「驳回」按钮，第六轮）外，`app.js` 里的 JS 对话框都没在真壳走过：5 处 `alert(`（`runStep` 等
   `catch` 里的 `alert(String(e))`，:155 / :203 / :1052 / :1073 / :1283）与 5 处 `window.confirm(`（删账号 :101 / 删 Bot :198 /

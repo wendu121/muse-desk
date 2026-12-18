@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev23: p8.8e-three-accounts) -->
+<!-- reviewed-by: independent-subagent (rev24: p8.9-account-window-embedding) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1474,3 +1474,81 @@ HEAD `45f0f56`（P8.8d，2026-12-18 17:22:00 +0800）。`git status --short`：`
 
 （此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md`，未改仓外脚本、未改源码、未重跑 `run18`。）
 
+
+## § rev24 — P8.9 账号窗口嵌入修复（run19）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；主修复成立：`screen_rect` 改用主窗 client 原点（`inner_position`）+ `apply_rect` 按窗自身 `inner_position - outer_position` 补偿后 `set_position(PhysicalPosition)` / `set_size(PhysicalSize)`，普通与最大化两态账号窗口都精确贴上 stage（S1–S7，含隐藏窗），`hide_other_account_windows` / `accounts_set_visible` / `apply_stage_to_windows` / `settle_stage` 编译与锁/竞态自洽；非阻断：遗漏 `theater_cmds::activate_window`（`bot_chat`/广播/接力仍多窗同显且跑完不隐藏）；`settle_stage` 实为**间隔** 120/360/720ms（累计 120/480/1200）；VERIFICATION 的 97/16 几何归属错位；三次构建失败叙述无留档且「4 条失败 / 实际 outer +84/+51 / 隐藏页标题」与现存断言/首绿输出不符；表「终跑（第 3 次构建）」S8 取复跑值未标首绿差异；`accounts_set_visible(true)` 新增 `set_focus()` 未入文档；`Moved`/每次 `stage_set_bounds` 都 spawn settle 无去抖；`apply_stage_to_windows` 吞每窗错误 + 旧 settle 读-贴窄竞态；`view_spec.rs` 仍写 outer=client 的旧注释）
+
+### 范围
+
+HEAD `b827499`（P8.8e）。`git status --short`：` M VERIFICATION.md`、` M rust/README.md`、` M rust/apps/desktop/src/main.rs`；`git diff --numstat`：`34/1 VERIFICATION.md`、`33/4 rust/README.md`、`74/19 rust/apps/desktop/src/main.rs`；`git diff --check` 无输出（exit 0）。`VERIFICATION.md` 165180 B、CRLF 1365 / LF 1365 / CR 1365；`rust/README.md` 67236 B、CRLF 798 / LF 798 / CR 798（两文档纯 CRLF 保持）；`REVIEW.md` 改前 290824 B、LF 1476、CR 0。产品源码仅 `rust/apps/desktop/src/main.rs`：`use std::time::{Duration, SystemTime, UNIX_EPOCH}`、tauri import 换 `PhysicalPosition`/`PhysicalSize` 去掉 `LogicalPosition`/`LogicalSize`（全 `rust/apps/desktop/src` 无残留引用）；`theater_cmds.rs` / `bot_cmds.rs` / `rust/crates` 零 diff。`rust/target/debug/musedesk-desktop.exe` mtime `2026-12-18 18:17:22` 晚于 `main.rs` `18:16:20` → 已重编；壳进程 `musedesk-desktop.exe` PID 28552 存活。仓外 `verify-shell/`：`run19_embed_layout.mjs` 18:11（11574 B，279 行）、`run19.run3.out` 18:18:24（1530 B，11 行）、`run19.out` 18:18:35（1523 B，11 行）、`winrect.py` 18:09（756 B）、`movewin.py` 18:09（1630 B）。
+
+**独立执行清单**（只读：除 `REVIEW.md` 外未改任何文件、未 commit、未重跑壳 / run19 / cargo，未改文档 / 源码 / 测试 / 盘面）：
+
+- `git status --short` / `git log -3` / `git diff --numstat` / `git diff --check` / 三文件 `git diff` 全文；三文件字节与 CRLF/LF/CR 计数；`stat` exe / main.rs / theater_cmds.rs。
+- 通读 `main.rs` 全 532 行、`theater_cmds.rs` 全 350 行、`bot_cmds.rs:255-340`；`grep` 全桌面 crate 的 `show/hide/set_focus/activate_window/ensure_account_window/webview_windows/get_webview_window/set_position/set_size/inner_position/outer_position/LogicalPosition/LogicalSize/PhysicalPosition/PhysicalSize`。
+- `rust/crates/musedesk-runtime/src/view_spec.rs:57-80`（`stage_screen_rect` 公式 / 注释）与 `tests/runtime_flow.rs:206-214`；`grep -c '#\[test\]'` 逐文件。
+- 通读 `run19_embed_layout.mjs` 279 行、`run19.out` / `run19.run3.out` 各 11 行逐行编号，`winrect.py` / `movewin.py` 全文；`stat` 两 out 的 mtime。
+- `%APPDATA%/com.musedesk.rust/accounts.json`（账号 id / name / url / active）与 `accounts/<id>/EBWebView/DevToolsActivePort`；只读 `python winrect.py MuseDesk muse-A muse-B` 当前窗口态。
+- 两文档 `grep`（`97px` / `120 / 360` / `4 条失败` / `实际 outer` / `终跑` / `120/360/720` / `4 assertions` / `only the active account`）。
+
+### 已核对（PASS）
+
+| 项 | 事实 | 结论 |
+|---|---|---|
+| 编译 / API（`cargo build` 成功为已知事实，复审未重跑） | tauri 2.13.1：`PhysicalPosition<i32>` / `PhysicalSize<u32>` 可进 `set_position` / `set_size`；`inner_position()` / `outer_position()` 均返回 `PhysicalPosition<i32>`；`app.webview_windows()`（`Manager`）返回 `HashMap<String, WebviewWindow>`；`apps/desktop/Cargo.toml` 的 `tokio` 含 `time` 特性；`settle_stage` 里 `app.state::<AppState>()` 的 `State` 与 `MutexGuard` 都在 `.await` 前的块内用完，`tauri::async_runtime::spawn(settle_stage(handle))` 的 future 为 `Send + 'static`；`apply_stage_to_windows` / `settle_stage` 返回 / 忽略类型一致；`LogicalPosition` / `LogicalSize` 无残留引用 | PASS（exe mtime 晚于 main.rs） |
+| 几何数学（client-to-client） | 实测边框（run19 S1）：账号窗 `aOs [596,162,1008,761]` ↔ 页 client `(604,163,992,752)` → 左 8 / 上 1 / 下 8（16×9，即 `inner - outer = (8,1)`）；普通主窗同样 (8,1)，旧 `outer_position()` 公式在普通态恰好抵消（S1–S4 旧值也对）；最大化主窗 client `(0,0)`、`inner 1920x1032` → 其 outer 为 `(-8,-8)`（DWM 隐形边框 8/8），旧公式 `(-8,-8)+(276,56)=(268,48)` 外层 → 账号 client `(268+8, 48+1)=(276,49)`，比 stage `(276,56)` 高 7px，与文档「(276,49) 高 7px」严丝合缝；新公式 `inner (0,0)+(276,56)` 目标 client `(276,56)`，`apply_rect` 减账号窗自身 `(8,1)` 得 outer `(268,55)` → client `(276,56)`，S5 实测 B/A client `(276,56,1632,964)` 一致 | PASS（修法在普通/最大化两态都成立） |
+| 锁 / 竞态 | 读 `inner.stage` 都是短临界区（`main.rs:413-416`、`394-401`），不跨 `.await` 持锁；`stage_set_bounds` 先放锁再做窗口调用；`settle_stage` 每次 `sleep` 后重新 `lock()` 取最新 `inner.stage` 并重新 `screen_rect`（取主窗当前 `inner_position`），多次 `stage_set_bounds` 的新 stage 覆盖旧值；无死锁路径 | PASS（残留窄竞态见发现 8） |
+| 逻辑边界 | `accounts_set_visible(false)` 仍把所有 `acct-*` 窗口 `hide()`（与旧版一致，无回归）；`visible=true` 只 show active、其余 hide（旧版对非 active 不动 → 残留可见，本次修掉）；`activate_account` 顺序 `apply_rect`（:260）→ `hide_other_account_windows`（:261）→ `show`（:262）→ `set_focus`（:263），`hide_other` 用 `account_label(keep)` 比较、不含自身；`apply_stage_to_windows` 遍历所有 `acct-*` 含隐藏窗，`screen_rect` 在 `main` 缺失时 `?` 向上 Err；隐藏窗上 `outer_position` / `inner_position`（GetWindowRect / ClientToScreen）仍有效，且每窗错误 `let _` 容忍抖动 | PASS（除发现 1/8） |
+| 回归面 | `theater_cmds.rs:8` 仍 `use crate::{apply_rect, ensure_account_window, screen_rect, AppState}`，三函数签名 / `LogicalRect` 类型未变，`theater_cmds.rs:96` 调用点不受影响；`bot_cmds.rs` 无几何调用；runtime 零 diff（`stage_screen_rect` 公式与 3 条单测不动） | PASS（无编译 / 语义回归） |
+| 调用点清点 | 全桌面 crate 没有别处直接对账号窗口 `set_position` / `set_size`；`WebviewWindowBuilder` 的 `.position(rect.x, rect.y)`（outer 语义）/ `.inner_size(rect.width, rect.height)`（inner 语义）只在 `ensure_account_window`（`main.rs:120-127`），两个调用者（`main.rs:259-260`、`theater_cmds.rs:95-96`）都在 `show()` 前紧跟 `apply_rect` → **不存在未经 `apply_rect` 就被 show 的窗口**；builder 的 `.position` 拿 client 值只是隐藏初值偏差 (dx,dy)，show 前被 `apply_rect` 纠正（仅起「起隐藏初值」作用） | PASS（builder 语义成立；缺 `hide_other` 见发现 1） |
+| run19 输出 ↔ 文档表 | `run19.out` 11 行：S1 `main [328,107,1280,820]`、`stage [276,56,992,752]`、`acctA [604,163,992,752]`、`visible ["muse-A"]`、`aOs [596,162,1008,761]`；S2 `acctB/acctA [604,163,992,752]`、`aVisible false`、`visible ["muse-B"]`；S3 `mainOs [377,83,1296,829]`、B/A `[661,140,992,752]`；S4 `mainOs [377,83,1380,880]`、`stage [276,56,1076,803]`、B/A `[661,140,1076,803]`；S5 `main [0,0,1920,1032]`、`stage [276,56,1632,964]`、B/A `[276,56,1632,964]`；S6 `main [385,84,1364,871]`、`stage [276,56,1076,803]`、B/A `[661,140,1076,803]`；S7 `mainOs [320,106,1296,829]`、`stage [276,56,992,752]`、B/A `[604,163,992,752]`、`visible ["muse-B"]`；S8 `https://muse.ai/` / `ta:true`；末两行 `ASSERTIONS all passed` / `EXIT 0` — 与 `VERIFICATION.md:1320-1327` 表 S1–S7 逐项一致（S8、S4 inner 见发现 5） | 一致 |
+| 两 out 先后 | `run19.run3.out` 18:18:24（首绿保存）先于 `run19.out` 18:18:35（复跑，脚本 `:15` 开跑即清空重写）；两文件前 8 行逐字相同，仅第 9 行 S8 不同（首绿标题 `Muse`/`Muse`，复跑 `聊天 — wendy`/`聊天 — haha`），都靠 `ta:true` + body 含「聊天」过（driver `:262` title 或 body） | 一致（归属正确） |
+| 真账号盘面 | `accounts.json`：`muse-A`=`acct-1a28888b5ad-0`、`muse-B`=`acct-1a28888b60a-1`、`url https://muse.ai`、`activeAccountId acct-1a28888b60a-1`（S8 末态）；`accounts/<id>/EBWebView/DevToolsActivePort` 各自存在（63261 / 50527，两端口均 LISTENING）；只读 `winrect.py` 现测：`muse-B (596,162,1008,761) visible=true`、`muse-A (596,162,1008,761) visible=false`、`MuseDesk (320,106,1296,829) visible=true` — 与 S7 终态（B 叠 stage、A 同 rect 隐藏）一致 | 一致 |
+| 测试计数 | `grep -c '#\[test\]'`：`p2_parity` 23 + `p3_flow` 13 + `p5_graph_edit` 4 + `p6_pool` 26 + `p7_kinds` 13 + `runtime_flow` 10 = **89**，与 `VERIFICATION.md:1329`「89 passed（23+13+4+26+13+10）」一致（未重跑 cargo，89 passed 为已知事实） | 一致 |
+| 文档范围 / 缺口更新 | VERIFICATION `:1300-1332` 新节 + `:1335` 缺口第一条（真壳产品流程只对 mock；真站只验了嵌入几何与登录态、`bot_chat` 等真实站冒烟未跑）；README `:108-116` Stage geometry（client to client / 所有 `acct-*` 含隐藏 / 只 active 可见 / settle）、`:725-746` Eleventh pass、`:755-756` Next 首条（真号已登、真站 `bot_chat` 冒烟待跑）— 与交办 6 点一致 | PASS（数值细节见发现 2–5） |
+
+### 非阻断发现
+
+1. **（低–中，遗漏调用点 / 文档过度声明）`theater_cmds.rs:86-100 activate_window` 仍会多窗同显** — `activate_window` 只 `ensure_account_window`（:95）→ `apply_rect`（:96）→ `win.show()`（:97）→ `win.set_focus()`（:98），不调用 `hide_other_account_windows`（它仍是 `main.rs:162` 的私有 `fn`，非 `pub(crate)`），也不改 `active_account_id`；调用者 `theater_cmds.rs:263`（`broadcast_prompt` 逐目标 activate）、`theater_cmds.rs:323`（`handoff_conversation`）与 `bot_cmds.rs:299`（`bot_chat` 真实项目步骤）每激活一个账号就多 show 一个窗口、跑完不隐藏 → 多账号项目 / 广播 / 接力后多个 `acct-*` 窗仍叠在舞台上（正是 P8.9 要消除的症状），`accounts_set_visible(true)` 只按 `active` show、能把这批非 active 再 hide，但 `activate_window` 显示后到下次切 tab 前一直可见。因此 `VERIFICATION.md:1308`「舞台同一时刻只显示活跃账号」与 `rust/README.md:113-114`「only the active account window is visible (`activate_account` and `accounts_set_visible(true)` hide the rest)」在 `bot_chat` / 广播 / 接力路径不成立。修：`hide_other_account_windows` 改 `pub(crate)`，在 `theater_cmds.rs:96` 后、`:97` 前调用（`bot_chat`/广播是否算「活跃」需产品口径，但单窗不变量应统一）。run19 只走 UI `activate` + tab，未覆盖此路径，故不阻断本次提交。
+
+2. **（低，文档口径）`settle_stage` 的 120/360/720ms 是间隔而非累计时刻** — `main.rs:391-404` 是 `for ms in [120u64, 360, 720] { tokio::time::sleep(...).await; ... }` 三次连续 sleep，重贴时刻 = 调用后 **+120 / +480 / +1200 ms**；`VERIFICATION.md:1313`「再在 `120 / 360 / 720 ms` 后」与 `rust/README.md:115`、`:737`「at / after 120/360/720 ms」读起来像累计 +120/+360/+720ms。修：文档写「间隔 120/360/720ms（累计 120/480/1200ms）」，或代码改 `[120, 240, 360]` 让累计=文档。
+
+3. **（低，实测数值归属错位）`VERIFICATION.md:1305` 的 97px / 16px 是挪动前的差值** — 挪 `+151,+59` 后 `B (796,216,1008,761)`、`A (548,173,1008,761)`：A 相对 B 露出的是**左侧 248px（796-548）与顶部 43px（216-173）**，底部不露出（A 底 173+761=934 < B 底 216+761=977）。97 / 16 是挪动前 `B (645,157)` vs `A (548,173)` 的差值（645-548=97；A 底 934 − B 底 918 = 16），与 `:1304`「(272,117)→(369,101) 量级」（Δx=+97、Δy=−16）和 `rust/README.md:729`「main had moved ~97px/16px」同一组数。修：把 97/16 移回挪动前那句，挪后改写为「左侧 248px / 顶部 43px」。
+
+4. **（低，无留档 + 数字与现存证据不符）`VERIFICATION.md:1329` 三跑叙述** — 仓库与仓外都没有第 1、2 次构建的任何 `run19` 输出（`run19_embed_layout.mjs:15` 开跑清空 `run19.out`；现存只有 `run19.run3.out` 与复跑 `run19.out` 两份全绿）。（a）「4 条失败」：按现 driver（`run19_embed_layout.mjs:203-204` S4 两项、`221-222` S5/S5a 位置、`262` S8 标题）至少 5 条，与「4 条」对不上；（b）「实际 outer `+84/+51`」：断言比的是 `mainGeom` 的 `innerWidth/Height` 与 `stage` 宽高（`:203-204`），+84/+51 是 inner 增量（恰与 outer 增量同幅：outer `1296×829→1380×880`、inner `1280×820→1364×871`），不是 outer 实测；（c）「S8 隐藏页标题偶发变 `Muse`」：现存首绿 `run19.run3.out:9` 是 **A、B 两页**标题都 `Muse`（不只隐藏页 A），靠 body 含「聊天」过。修：（a）不写条数或标「现场读数、无留档」；（b）改「实际 inner（与 outer 同幅）+84/+51」；（c）改「标题偶发回落 `Muse`（A/B 均出现过）」。
+
+5. **（低，表取值混用 / 推导值未注）`VERIFICATION.md:1318,1323,1327`** — 表头「终跑（第 3 次构建）」下 S8 写 `聊天 — wendy` / `聊天 — haha`，取自**复跑** `run19.out:9`；而 `:1315` 把「第 3 次构建首绿」另存为 `run19.run3.out`，其 `:9` 的 S8 是 `Muse`/`Muse`。另 S4 行「inner `1280x820→1364x871`」的 1364×871 不在 `run19.out:5`（该行只打 `mainOs`/`stage`/`acctB`/`acctA`，无 main inner），是由 OS `1380×880` 扣边框 16×9 推得，并由 S6 `run19.out:7` `main [385,84,1364,871]` 佐证。修：表头标「终跑（第 3 次构建复跑，`run19.out`）」，并注 `run19.run3.out` 的 S8 标题为 `Muse`；S4 inner 注「由 OS 扣边框推得，S6 复现」。
+
+6. **（极低，文档漏记行为变化）`main.rs:375-377`** — `accounts_set_visible(true)` 对 active 窗口新增 `win.set_focus()`（:377）；`VERIFICATION.md:1309` 只写「只 `show()` 当前 active，其它一律 `hide()`」、`rust/README.md:113-114` 只写 hide the rest，均未提这行新增焦点转移（切回「账号」tab 会把焦点从主窗拿走）。修：文档补「active 同时 `set_focus()`」，或去掉该调用只 show。
+
+7. **（极低，性能 / 无去抖）`main.rs:417-419`** — `stage_set_bounds` 每次调用都 `spawn(settle_stage)`，无代际 / 合并 / 取消；且 `stage` 是相对 client 的矩形，**主窗拖动时 `WindowEvent::Moved`（`main.rs:479-486`）也触发 `stage-relayout` → `reportStage()` → 同值 `stage_set_bounds`**（`app.js:1386`、`1397-1399`、`1083-1092`）：60Hz 拖动约 70 个并发任务存活（1.2s 窗口）× 每任务 3 轮 × 全部 `acct-*` 窗 × 每窗 4 次同步查询 + 2 次设置（`main.rs:85-96`）。功能上收敛（每轮重读最新 `stage` 与当前 `inner_position`），但拖动 / 连续 resize 有额外开销；后续可只保留最新 settle（原子代际 / 记录句柄）或同值 `stage` 合并。
+
+8. **（极低，错误吞掉 + 窄竞态）`main.rs:150-157, 391-404`** — `apply_stage_to_windows` 对每窗 `let _ = apply_rect(&win, rect)`（:154）吞掉错误，`stage_set_bounds` 现在只在 `screen_rect`（main 缺失）时返 Err，单窗重贴失败无声（靠 settle 重试）；另多线程 tokio 下存在窄竞态：旧 settle 读到 `inner.stage = S_old` 后、到 `apply_rect` 前若新的 `stage_set_bounds(S_new)` 已写完并贴完，旧 settle 会把窗口贴回 `S_old`，直到新 settle +120ms 纠正（短暂闪动，最终收敛；「读 stage + apply」这一对无锁保护）。修：`Inner` 可加单调 `stage_ver`，apply 前重检；或接受 ≤120ms 瞬时回退。
+
+9. **（极低，旧注释未同步）`rust/crates/musedesk-runtime/src/view_spec.rs:57-63`** — `stage_screen_rect` 注释仍写「The main window is frameless (`decorations(false)`), so its outer physical origin equals its client origin」，参数名仍是 `main_outer_physical`；P8.9 实测（最大化主窗 outer (-8,-8) vs client (0,0)，DWM 隐形边框 8/8）恰好证伪这句，现在 `main.rs:77` 传的是 `inner_position()`。runtime 未改（符合交办），建议仅改注释 / 参数名（`main_client_physical`）避免误导后续调用者；`tests/runtime_flow.rs:206-214` 的公式值不受影响。
+
+### 未改 / 状态
+
+`REVIEW.md` 仅第一行 `reviewed-by` 注释改为 rev24 + 本 § 追加（python 二进制写、纯 LF、写后复核 CR = 0）；未改 `VERIFICATION.md` / `rust/README.md` / `main.rs` / 任何源码 / 测试 / 仓外脚本 / 盘面，未 commit、未重跑壳 / run19 / cargo。`git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M rust/README.md
+ M rust/apps/desktop/src/main.rs
+```
+
+### 主线程处理（rev24 之后，commit 前）
+
+- **1（低–中，theater 路径多窗同显）— 已代码修**：`hide_other_account_windows` 改 `pub(crate)`，`theater_cmds.rs::activate_window`（`bot_chat` / `broadcast_prompt` / `handoff_conversation` 共用）在 `apply_rect` 之后、`win.show()` 之前调用它；`cargo check` / `cargo build -p musedesk-desktop --offline` 通过。该路径本身未在真壳单独驱动（run19 只走 `activate_account` 与 `accounts_set_visible`），属代码级修复。
+- **7（极低，settle 无去抖）— 已代码修**：新增 `static LAYOUT_GEN: AtomicU64`，`stage_set_bounds` 每次 `fetch_add(1)` 得 `gen` 并传给 `settle_stage(app, gen)`；每轮 sleep 后若 `LAYOUT_GEN != gen` 立即 return，拖动时只保留最新代际的重贴循环。
+- **9（极低，`view_spec.rs` 旧注释）— 已代码修**：`stage_screen_rect` 参数改名 `main_client_physical`，注释改为「client origin；最大化主窗外框 (-8,-8) ≠ client (0,0)，DWM 隐形边框 8/8 与普通 owned 窗 8/1 不同」；函数体未变，`tests/runtime_flow.rs` 不受影响（`cargo test -p musedesk-runtime --offline` 89 passed）。
+- **2（低，settle 间隔 vs 累计）— 已文档修**：`VERIFICATION.md` 与 `rust/README.md` 均改为「间隔 120 / 360 / 720 ms（累计 +120 / +480 / +1200 ms）」。
+- **3（低，97px/16px 归位错）— 已文档修**：两处都标明 97px/16px 是**挪动前**的错位读数，挪动 `+151,+59` 后 A 相对 B 左 248px / 顶 43px。
+- **4（低，三跑叙述）— 已文档修**：改为「四跑」，前两跑注明 stdout 未留档；第 1 次构建写「4 条断言失败，起因三处（S4 误写 `+100/+60` 实际 `+84/+51`、S5 7px、S8 标题偶发 `Muse`）」，不再给与断言数不符的分解；第 3 次构建两跑绿、第 4 次构建（本次 rev24 修复后）两跑绿 `run19.out` / `run19.rerun.out`。
+- **5（低，S8 复跑值 / 1364×871 推得）— 已文档修 + 一处更正**：表头改「第 4 次构建（含 rev24 修复）」，S8 行标 `聊天 — wendy` / `聊天 — haha` 并注首跑 A 标题为 `Muse`；`run19.rerun.out` 已留档。更正：S4 的 `1364×871` 并非由 OS 矩形扣边框推得——`run19_embed_layout.mjs` 的 S4 用 `mainGeom()`（主窗 CDP 读 `innerWidth/innerHeight`）断言 `m3.iw === m2.iw + 84` 等（:203-204），只是 S4 的 log 行没打 main、S6 log 行打了出来（`main [385,84,1364,871]`）；文档已注明 `main` 字段为 CDP 实测。
+- **6（极低，`set_focus()` 漏记）— 已文档修**：两处均补「只 `show()` 当前 active 并 `set_focus()`」。
+- **8（极低，错误吞 + 窄竞态）— 保留**：`apply_stage_to_windows` 仍 `let _ = apply_rect(...)`（靠 settle 重试）；旧 settle 读到旧 `stage` 的窄竞态已被 `LAYOUT_GEN` 缓解（代际变则 return），但「读 stage + apply」这一对仍无锁，接受 ≤120ms 瞬时回退，后续可加 `stage_ver`。
+
+验证（rev24 修复后）：`cargo build -p musedesk-desktop --offline` ok（4m12s）；关掉旧壳 → 后台重启（`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox"`，主窗 CDP 55555，muse-B 62030）→ `node run19_embed_layout.mjs 55555` 两跑 `ASSERTIONS all passed` / `EXIT 0`（11 行，`run19.out` / `run19.rerun.out`），S1–S7 几何与第 3 次构建逐字一致。`VERIFICATION.md` / `rust/README.md` 仍 CRLF；本文件仍 LF（CR=0）。

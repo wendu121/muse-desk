@@ -54,13 +54,16 @@ impl LogicalRect {
     }
 }
 
-/// Converts a stage rect (logical px, relative to the main window's client origin)
-/// into a screen-space logical rect usable by `WebviewWindow::set_position/set_size`.
+/// Converts a stage rect (logical px, relative to the main window's **client** origin)
+/// into the screen-space logical rect of that same client area.
 ///
-/// The main window is frameless (`decorations(false)`), so its outer physical origin
-/// equals its client origin; dividing by `scale_factor` yields logical screen coords.
+/// Pass the main window's *client* origin in physical px (`inner_position()` — not
+/// `outer_position()`: a maximized frameless window has DWM invisible borders (8/8) that a normal
+/// owned window (8/1) does not, so outer-origin arithmetic lifts the account webview ~7 px).
+/// Dividing by `scale_factor` yields logical screen coords; the shell then compensates the target
+/// window's own `inner_position - outer_position` offset when calling `set_position`.
 pub fn stage_screen_rect(
-    main_outer_physical: (i32, i32),
+    main_client_physical: (i32, i32),
     scale_factor: f64,
     stage: LogicalRect,
 ) -> LogicalRect {
@@ -69,8 +72,8 @@ pub fn stage_screen_rect(
     } else {
         1.0
     };
-    let ox = main_outer_physical.0 as f64 / scale;
-    let oy = main_outer_physical.1 as f64 / scale;
+    let ox = main_client_physical.0 as f64 / scale;
+    let oy = main_client_physical.1 as f64 / scale;
     LogicalRect {
         x: (ox + stage.x).round(),
         y: (oy + stage.y).round(),

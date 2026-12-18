@@ -5,7 +5,7 @@
 //! callback value is a JSON *string* containing JSON. `eval_value` unwraps both layers and maps
 //! a timeout to `Err("theater eval timed out")`.
 
-use crate::{apply_rect, ensure_account_window, screen_rect, AppState};
+use crate::{apply_rect, ensure_account_window, hide_other_account_windows, screen_rect, AppState};
 use musedesk_runtime::account::Account;
 use musedesk_runtime::broadcast::{
     plan_broadcast, BroadcastOptions, BroadcastResult, BroadcastTargetResult,
@@ -94,6 +94,7 @@ pub(crate) async fn activate_window(
     };
     let win = ensure_account_window(app, &state.app_data_dir, account, stage)?;
     apply_rect(&win, screen_rect(app, stage)?)?;
+    hide_other_account_windows(app, &account.id);
     win.show().map_err(|e| e.to_string())?;
     let _ = win.set_focus();
     Ok(win)

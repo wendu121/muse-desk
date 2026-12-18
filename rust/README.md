@@ -106,10 +106,19 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   - optional `.proxy_url(...)` (`http://` or `socks5://`)
   - frameless, `skip_taskbar`, owned by the main window (`parent(&main)`), hidden until activated
 - **Stage geometry**: main window is frameless (`decorations:false`); the frontend reports the
-  stage rect via `ResizeObserver` → `stage_set_bounds`; Rust converts the logical stage rect to a
-  screen logical rect using main window `outer_position()` + `scale_factor()` and repositions/resizes
-  the active account window. `WindowEvent::Moved/Resized` emits `stage-relayout` so the account
-  window follows the main window.
+  stage rect via `ResizeObserver` → `stage_set_bounds`; Rust aligns **client to client**: main
+  `inner_position()` + stage × `scale_factor()` gives the target client screen rect, `apply_rect`
+  shifts the outer position by the window's own `inner_position - outer_position` offset and sets
+  the inner size (`PhysicalPosition` / `PhysicalSize`). Every existing `acct-*` window is re-glued
+  (hidden ones too) and only the active account window is visible: `activate_account`,
+  `accounts_set_visible(true)` (which also calls `set_focus()` on the active window) and the
+  theater path (`theater_cmds.rs::activate_window`, used by `bot_chat` / `broadcast_prompt` /
+  `handoff_conversation`) all call `hide_other_account_windows`. `WindowEvent::Moved/Resized` emits
+  `stage-relayout`, and `stage_set_bounds` re-applies the latest stage after **intervals** of
+  120 / 360 / 720 ms (cumulative +120 / +480 / +1200 ms, `settle_stage`) so a maximize/restore
+  transition cannot leave a hidden window on a transitional rect; a `LAYOUT_GEN: AtomicU64`
+  generation counter bumped on every `stage_set_bounds` cancels the stale retry loops (no pile-up
+  while dragging at 60 Hz).
 - **Commands**: `get_state`, `create_account`, `update_account`, `delete_account`,
   `activate_account`, `hibernate_account`, `hibernate_inactive`, `stage_set_bounds`,
   `window_minimize`, `window_toggle_maximize`, `window_close`.
@@ -718,6 +727,34 @@ wait on each other; the same-account lock was measured in the fifth pass. Clocks
 mock page's `Date.now()` just before `fetch` (renderer clock, not server arrival); `elapsed` is
 the Node driver's wall clock including invoke round-trips and ≤150 ms poll granularity.
 
+Eleventh pass (P8.9 — account webview embedding fix; made after the user logged two real
+muse.ai accounts into the shell and reported the built-in window was misplaced). Measured with
+`verify-shell/winrect.py` (ctypes `EnumWindows` / `GetWindowRect` / `IsWindowVisible`): the active
+`muse-B` window lined up with the stage, but the previously active `muse-A` window stayed
+`IsWindowVisible=true` at the old main-window offset (main had moved ~97px/16px) because
+`stage_set_bounds` only re-glued the active window and `activate_account` never hid the old one.
+Fixes in `rust/apps/desktop/src/main.rs` and `theater_cmds.rs` (desktop shell only; runtime only
+got a `view_spec.rs` param rename/comment): `activate_account` and the theater path
+(`theater_cmds.rs::activate_window`) hide every other `acct-*` window before showing/focusing
+(`hide_other_account_windows`, now `pub(crate)`); `accounts_set_visible(true)` shows the active
+window only and calls `set_focus()`; `stage_set_bounds` re-glues **all** existing `acct-*` windows
+(`apply_stage_to_windows`); `screen_rect` uses the main window's `inner_position()` (client
+origin) so a maximized owner (DWM borders 8/8 vs 8/1) no longer puts the window 7px high, and
+`apply_rect` compensates each window's own `inner_position - outer_position` offset with
+`PhysicalPosition`/`PhysicalSize`; `settle_stage` re-applies the latest stage after intervals of
+120/360/720 ms (cumulative +120/+480/+1200 ms) because a hidden window could keep a transitional
+rect across a maximize/restore frame, and `LAYOUT_GEN: AtomicU64` cancels stale retry loops.
+Driver `verify-shell/run19_embed_layout.mjs` → `run19.out` (11 lines, `ASSERTIONS all passed` /
+`EXIT 0`; first green kept as `run19.run3.out`, last re-run as `run19.rerun.out`): S1 activate
+muse-A, S2 activate muse-B (A hidden), S3 move main +57/-23, S4 resize 1380×880 (stage 1076×803),
+S5 maximize (stage 1632×964, window (276,56) — no 7px lift), S6 restore, S7 restore main, S8 both
+real accounts still on `https://muse.ai/` chat (`聊天 — wendy` / `聊天 — haha`) with a composer.
+Run 1 (first build, stdout not archived) failed 4 assertions (bad S4 arithmetic, the 7px maximize
+offset, title flip on hidden page); run 2 (client origin + offset) failed only S6 (hidden
+transitional frame); run 3 (settle) green twice; run 4 (rev24 fixes: theater hide, `LAYOUT_GEN`,
+`view_spec` comment) green twice (`run19.out`, `run19.rerun.out`), geometry identical to run 3.
+`cargo test -p musedesk-runtime --offline` 89 passed; debug exe rebuilt.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -725,6 +762,8 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
 
 ### Next (P7+)
 
+- Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site
+  `bot_chat` smoke (open side chat, reply selectors, scroll) is still to be run.
 - `bot_pool` parallel dispatch: currently sequential per worker (focus + reply-DOM contention);
   a real parallel mode needs per-account headless webviews (or a worker pool) — and note the shell
   now serialises webview turns **per account** (`account_turn_lock`, P8.5), so parallel workers

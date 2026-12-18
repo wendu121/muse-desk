@@ -10,10 +10,11 @@ use musedesk_runtime::view_spec::{account_label, stage_screen_rect, view_spec, L
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
@@ -64,21 +65,35 @@ pub(crate) fn lock_err() -> String {
     "state mutex poisoned".to_string()
 }
 
-/// Screen-space logical rect for the stage area, derived from the frameless main window's
-/// physical outer origin and scale factor.
+/// Screen-space logical rect of the stage measured from the main window's **client** origin
+/// (`inner_position`), not its outer frame. A maximized main window has different invisible DWM
+/// borders than a normal owned window (8 px vs 1 px on top), so an outer-origin formula put the
+/// account webview 7 px above the stage when maximized; client-to-client lines up in both states.
 pub(crate) fn screen_rect(app: &AppHandle, stage: LogicalRect) -> Result<LogicalRect, String> {
     let main = app
         .get_webview_window("main")
         .ok_or_else(|| "main window is missing".to_string())?;
-    let outer = main.outer_position().map_err(|e| e.to_string())?;
+    let inner = main.inner_position().map_err(|e| e.to_string())?;
     let scale = main.scale_factor().map_err(|e| e.to_string())?;
-    Ok(stage_screen_rect((outer.x, outer.y), scale, stage))
+    Ok(stage_screen_rect((inner.x, inner.y), scale, stage))
 }
 
+/// Places `win` so that its client area lands exactly on `rect` (a screen rect in logical px, as
+/// returned by `screen_rect`). Tauri's `set_position` moves the *outer* frame and `set_size` sets
+/// the inner size, so the outer position is shifted by the window's own client offset
+/// (`inner_position - outer_position`); works for normal and maximized owners alike.
 pub(crate) fn apply_rect(win: &WebviewWindow, rect: LogicalRect) -> Result<(), String> {
-    win.set_position(LogicalPosition::new(rect.x, rect.y))
+    let scale = win.scale_factor().map_err(|e| e.to_string())?;
+    let tx = (rect.x * scale).round() as i32;
+    let ty = (rect.y * scale).round() as i32;
+    let tw = (rect.width * scale).round().max(0.0) as u32;
+    let th = (rect.height * scale).round().max(0.0) as u32;
+    let outer = win.outer_position().map_err(|e| e.to_string())?;
+    let inner = win.inner_position().map_err(|e| e.to_string())?;
+    let (dx, dy) = (inner.x - outer.x, inner.y - outer.y);
+    win.set_position(PhysicalPosition::new(tx - dx, ty - dy))
         .map_err(|e| e.to_string())?;
-    win.set_size(LogicalSize::new(rect.width, rect.height))
+    win.set_size(PhysicalSize::new(tw, th))
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -128,6 +143,32 @@ pub(crate) fn ensure_account_window(
 
 fn emit_snapshot(app: &AppHandle, snap: &StateSnapshot) {
     let _ = app.emit("state-changed", snap);
+}
+
+/// Glues every existing account webview window (visible or not) to the stage screen rect. Called
+/// whenever the stage rect changes, so a non-active window left open behind the active one cannot
+/// keep a stale position and poke out of the stage after the main window moves / resizes.
+fn apply_stage_to_windows(app: &AppHandle, stage: LogicalRect) -> Result<(), String> {
+    let rect = screen_rect(app, stage)?;
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("acct-") {
+            let _ = apply_rect(&win, rect);
+        }
+    }
+    Ok(())
+}
+
+/// Hides all account windows except `keep` — the stage shows one account at a time; leaving older
+/// windows shown stacks OS windows over the stage and lets a stale one peek out around the edges.
+/// Used by both `activate_account` (user clicks an account) and `theater_cmds::activate_window`
+/// (a bot step drives an account webview).
+pub(crate) fn hide_other_account_windows(app: &AppHandle, keep: &str) {
+    let keep_label = account_label(keep);
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("acct-") && label != keep_label {
+            let _ = win.hide();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +261,7 @@ async fn activate_account(
 
     let win = ensure_account_window(&app, &state.app_data_dir, &account, stage)?;
     apply_rect(&win, screen_rect(&app, stage)?)?;
+    hide_other_account_windows(&app, &id);
     win.show().map_err(|e| e.to_string())?;
     let _ = win.set_focus();
 
@@ -333,16 +375,43 @@ fn accounts_set_visible(
     };
     for id in ids {
         if let Some(win) = app.get_webview_window(&account_label(&id)) {
-            if visible {
-                if Some(id.as_str()) == active.as_deref() {
-                    let _ = win.show();
-                }
+            if visible && Some(id.as_str()) == active.as_deref() {
+                let _ = win.show();
+                let _ = win.set_focus();
             } else {
                 let _ = win.hide();
             }
         }
     }
     Ok(())
+}
+
+/// Generation of the latest `stage_set_bounds`; an older `settle_stage` task bails out as soon as
+/// a newer call arrives (dragging the window fires Moved → reportStage at ~60 Hz — without this
+/// every frame would leave its own 3-tick retry task behind).
+static LAYOUT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Re-applies the latest stage rect a couple of frames later: during a maximize / restore
+/// transition Windows settles the main window a few frames after `WM_SIZE`, and one account
+/// window (usually a hidden one) could keep a transitional position or size from that frame.
+/// Retries (120 / 360 / 720 ms *intervals*, i.e. +120 / +480 / +1200 ms) read the latest stored
+/// stage + the main window's current client origin, and stop early once `gen` is stale.
+async fn settle_stage(app: AppHandle, gen: u64) {
+    for ms in [120u64, 360, 720] {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        if LAYOUT_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let stage = {
+            let st = app.state::<AppState>();
+            let inner = match st.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            inner.stage
+        };
+        let _ = apply_stage_to_windows(&app, stage);
+    }
 }
 
 /// Called by the frontend whenever the stage area (in main-window logical px) changes.
@@ -352,16 +421,14 @@ async fn stage_set_bounds(
     state: State<'_, AppState>,
     rect: LogicalRect,
 ) -> Result<(), String> {
-    let (active, stage) = {
+    {
         let mut inner = state.inner.lock().map_err(|_| lock_err())?;
         inner.stage = rect;
-        (inner.book.settings.active_account_id.clone(), rect)
-    };
-    if let Some(active_id) = active {
-        if let Some(win) = app.get_webview_window(&account_label(&active_id)) {
-            apply_rect(&win, screen_rect(&app, stage)?)?;
-        }
     }
+    apply_stage_to_windows(&app, rect)?;
+    let gen = LAYOUT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(settle_stage(handle, gen));
     Ok(())
 }
 
