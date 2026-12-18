@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev21: p8.8c-run16-scenario-e) -->
+<!-- reviewed-by: independent-subagent (rev22: p8.8d-subgraph-skipped-nested) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1311,3 +1311,84 @@ HEAD `c6582e5`（P8.8b，2026-12-18 17:01:59 +0800）。`git status --short`：`
 - 三处只改文档措辞/计数，未重跑 `run16`、未改源码与仓外脚本。
 
 （此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md`。）
+
+## § rev22 — P8.8d subgraph Skipped-null 聚合 + 两层嵌套（run17）复审
+
+**结论：PASS with non-blocking findings**（0 阻断；3 条低 + 3 条极低：`rust/README.md` 第九轮段 `subgraph{grad}` 笔误；S3 未断言 `events 9` 与 `node.skipped f` 且 `f.output == null` 用宽松 `==`；首跑无留档 stdout 而文档称首跑与复跑都 `ASSERTIONS all passed`；`verifyFinal` 的 `sg.out` 比对依赖键序；`VERIFICATION.md` 的 child1 `1622B` 是 S3 前快照、S3 后落盘还漏提 `cache.json`；脚本顶层 `connect()` 在 try/finally 之外）
+
+### 范围
+
+HEAD `eec3b9e`（P8.8c，2026-12-18 17:12:46 +0800；run17 在 17:16 跑，晚于该 commit）。`git status --short`：` M VERIFICATION.md`、` M rust/README.md`；`git diff --numstat`：`21/1 VERIFICATION.md`、`20/6 rust/README.md`；`git diff --check` 无输出（exit 0）。两文件纯 CRLF、无行尾漂移：`VERIFICATION.md` 155854 B、CRLF 1306 / LF 1306 / CR 1306；`rust/README.md` 62875 B、CRLF 751 / LF 751 / CR 751。产品源码 / 测试零 diff；`rust/target/debug/musedesk-desktop.exe` mtime `2026-12-18 15:42:09.245821700 +0800`、Length 15130624 → **未重编**属实。仓外 `verify-shell/`：`run17_subgraph_skipped.mjs` 17:16:20（14628 B，251 行）、`run17.out` 17:16:25（4153 B，13 行）；`cdp_client.mjs` 15:51:48、`mock_muse.py` 16:38:20、`events.jsonl` 17:07:29（仍是 run16 第 5 跑的 128 行：run17 图里没有 bot 节点，没碰 mock）。
+
+**独立执行清单**（未重跑 run17、未改产品源码 / 测试 / 文档 / 盘面）：
+
+- `git status --short` / `git diff --numstat` / `git diff --check` / 两文档 diff 全文；Python 统计字节与 CR/LF/CR 计数；`REVIEW.md` 首尾字节（首行注释 + 单 LF 结尾）。
+- 通读 `run17_subgraph_skipped.mjs` 全文（251 行）与 `run17.out` 逐行（13 行；逐行字符数 186/60/993/64/1010/85/83/85/64/701/782/21/6）。
+- 盘面 10 个目录（终跑 `-1e/-1f/-20/-21/-22` + 首跑 `-19/-1a/-1b/-1c/-1d`）：`project.json`（name / status / dispatches / 字节数）、`state.json` 的 `runs`、`events.jsonl` 逐行类型序列、`artifacts/` 名单与字节内容、目录与文件 mtime。
+- 源码：`executor.rs:141-155`（`depth` / `MAX_SUBGRAPH_DEPTH=3`）、`:374-377` 与 `:487-528`（`chain` 队列 + 深度优先）、`:978-1094`（`run_subgraph` 全文）、`:700-740`（transform 的 `{{in_json}}`）、`graph.rs:402-413`（`extract_port`）、`:416-442`（`resolve_inputs`）、`:443-500`（`enqueue_ready` 的 Skipped 落定）、`:556-580`（`check_terminal` 的 `Done | Skipped`）、`:683-708`（`Fanout` / `NodeCompleted`）。
+- `p7_kinds.rs` 的 `#[test]` 计数 = 13（与「13 passed」数一致；复审未重跑 `cargo test`，避免动 `target/`）。
+- 环境：PID 37356 / StartTime 16:46:18 / 路径；TCP 63857 → PID 1240；`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort` = `63857\n/devtools/browser/3c38d437-…`；exe mtime。
+- 两文档 `grep`（`Skipped sink` / `两层嵌套` / `没跑过` / `unit-only` / `Not covered` / `subgraph`）比对旧表述。
+- 时间线：两次跑的 `now` —— 首跑 `1797585369206` = 17:16:09.206、终跑 `1797585384028` = 17:16:24.028；脚本 mtime 17:16:20 夹在中间 → 首跑先于「加 S3」的脚本改动，复跑 17:16:25 落 `run17.out`。
+
+### 盘面 / 证据逐项核对（PASS）
+
+| 项 | 盘上 / 日志事实 | 与文档 |
+|---|---|---|
+| S1 终跑 parent1 `proj-1a288703269-1f` | `completed`、dispatches 6、10 events（`project.started` / in 2 / sg 3 / out 3 / `project.completed`）、`runs` in+sg+out 全 `done`/attempt 1、`sg.output = {"dispatches":3,"out":{"f":null,"t":{"k":"t","v":"multi"}},"projectId":"proj-1a28870325d-1e"}`、`artifacts/` 仅 `out-1.md`（36 B = `{"f":null,"t":{"k":"t","v":"multi"}}`）、`node.subgraph` 文本 `project proj-1a28870325d-1e: 3 dispatch(es), completed=true failed=false cancelled=false` | 一致（0.3s / 261 ms 对 run17.out 第 2 行） |
+| S1 child1 `-1e`（S1/S2 期间 → S3 之后） | S1/S2 期间目录只有 `artifacts/` + `project.json` 1622 B（run17.out 第 6 行 `e621a58069398f81:1622`，`unchanged=true`）；S3 后 `completed`/3 dispatches、`project.json` 1636 B、多出 `state.json` / `events.jsonl` / `cache.json` | 一致（尺寸措辞见发现 5） |
+| S1 首跑 `-19` child1 / `-1a` parent1 | `-19`：`idle`、0 dispatches、1622 B、仅 `artifacts/` + `project.json`、无 `state.json`；`-1a`：`completed`、6、10 events、`sg.output` 指向 `-19`、`out-1.md` 36 B、`node.subgraph` 文本 `project proj-1a2886ff87a-19: 3 dispatch(es)…` | 一致（项目 id 对号） |
+| S2 终跑 parent2 `-22` | `completed`、dispatches 8、10 events、`sg.output = {"dispatches":5,"out":{"kk":"c","v":{"k":"g","v":"gg-deep"}},"projectId":"proj-1a28870327e-21"}`、`out-1.md` 38 B = `{"kk":"c","v":{"k":"g","v":"gg-deep"}}`、`node.subgraph` 文本 `project proj-1a28870327e-21: 5 dispatch(es)…` | 一致（0.3s / 263 ms 对第 4 行） |
+| S2 grand `-20` / child2 `-21` | 两者均 `idle`、0 dispatches、只有 `artifacts/` + `project.json`，928 B / 1271 B（run17.out 第 7/8 行 sha16 `13289f3122f609b9:928` / `6994efae5990ca1c:1271`、`unchanged=true`）；无 `state.json` / `events.jsonl` | 一致 |
+| S2 首跑 `-1b`/`-1c`/`-1d` | `-1b` idle 928 B、`-1c` idle 1271 B、`-1d` `completed`/8/10 events/`sg.output` 指向 `-1c`/`out-1.md` 38 B | 一致 |
+| S3 child1 `-1e`（重跑同目录） | `completed`、3 dispatches、9 events（`project.started` / in 2 / br 2 / t 2 / `project.completed` / `node.skipped:f`）；`runs`：`br` done `{"true":"multi"}`、`in` done `{"out":"multi"}`、`t` done `{"out":{"k":"t","v":"multi"}}`、`f` `skipped`/attempt **0**/output **null**；`artifacts/` 空 | 一致（`node.skipped f` 在 `project.completed` 之后，与文档「观察（未断言）」一致） |
+| `run17.out` | 13 行；第 11 行 `SUMMARY`（S1/S2/S3 + ids）；第 12 行 `ASSERTIONS all passed`；第 13 行 `EXIT 0`；无 `FATAL` / `FAILURES` | 一致 |
+| 对照：第八轮 C `proj-1a28867a9af-15` | 13 行，`… node.failed judge` → `node.skipped out` → `project.failed` | 与 VERIFICATION「第八轮 C 里 `node.skipped` 在 `project.failed` 之前」一致 |
+| 环境 | PID **37356** `musedesk-desktop`（StartTime 2026-12-18 16:46:18，路径 `rust\target\debug\musedesk-desktop.exe`）；TCP 63857 → PID 1240；`DevToolsActivePort` 首行 **63857**；exe mtime 15:42:09 | 一致（壳是 rev21 那一个，未重启、未重编） |
+
+### 逐项核对
+
+1. **工作区与 diff 范围（PASS；笔误见发现 1）** — 只有 `VERIFICATION.md`（+21/-1）与 `rust/README.md`（+20/-6）有改动，产品源码 / 测试零 diff；`git diff --check` 干净；两文件纯 CRLF（CRLF==LF==CR），无整文件行尾重写。diff 内容与要求逐段一致：VERIFICATION 在「第八轮」段（第 1253 行止）之后、「未验证 / 已知缺口（真壳后）」（第 1275 行）之前新增「### 第九轮（P8.8d）…」标题 + 3 行说明 + S1/S2/S3 三行表 + 3 段说明（`null` ↔ S3 互证、目录快照与 `persist=false`、断言覆盖清单、事件序观察、transform sink 不落产物），并把缺口 bullet 的 `subgraph` 句改写成「已跑通单 sink / 多 sink / Skipped sink（第九轮 S1）/ 两层嵌套（第九轮 S2，2→5→8），深度上限拒绝分支仍只在单测」；README 在 Eighth pass 段后新增 "Ninth pass (P8.8d …)" 一段（6 行原文），Next 缺口段把「Still not run in a real shell window」收窄为「three accounts at once / focus switch / `MAX_SUBGRAPH_DEPTH` rejection branch」，并把 Skipped-null 与两层嵌套挂到第七轮 / 第九轮已跑面。
+
+2. **脚本断言逻辑 / 退出码（PASS；见发现 2/4/6）** — `verifyFinal`（156-173 行）逐项对 `exp`：`errs` 空（`Array.isArray && length===0`）、`status`、`dispatches`、`events.length`、`exp.runs` 各节点 `state`、`runs.sg.output.out`（`JSON.stringify` 相等）、`.projectId`、`.dispatches`、`node.subgraph` 事件文本（`project <sgProjectId>: <sgDispatches> dispatch(es), completed=true failed=false cancelled=false`，`find` 取首条、`text` 被 `slice(0,160)` 截断但实文 ~90 字符，够）、`project.completed` + `node.completed` 存在、`artifacts` 仅 1 项且以 `out-1.md:` 开头、`texts["out-1.md"]` 精确等于期望串。实际 `sg.output.out` 的键序来自 `serde_json` 默认字典序（`f` < `t`），JS 字面量恰好同序，故相等成立（脆弱性见发现 4）。S1/S2 两个 `exp` 的 `sgOut` / `sgProjectId` / `sgDispatches` / `outText` 与盘面和 `run17.out` 完全对得上；S3（220-227 行）断言 `status=completed`、`dispatches=3`、`in/br/t` 均 `done`、`f.state="skipped"`、`f.attempt===0 && f.output==null`、无 `node.dispatched f`（未断言 `events.length===9` 与 `node.skipped f` 存在，见发现 2）。快照时机正确：`snapsBefore` 在 `createGraphs()` 之后、S1 之前（179-181 行），`snapsAfter` 在 S2 之后、S3 之前（206-208 行）——S3 会把 child1 写盘并改 `project.json`，放在 S3 前才能比出 `unchanged=true`；`snapDir` 递归按 `readdirSync().sort()`、文件算 `sha256[:16]:size`、目录记 `"dir"`，两侧序列化结果可比。`createGraphs()`（89-154 行）一次 `evaluate` 里建 5 个项目并返回 ids；graph 文本核对：child1 `br{field:"", equals:"multi"}`、t/f 模板 `{"k":"t","v":"{{in}}"}` / `{"k":"f","v":"{{in}}"}`（落盘 `project.json` 里 `\\"` 反转义正确，S3 `t.output.out = {"k":"t","v":"multi"}` 可证）、child2 `cy` 模板 `{"kk":"c","v": {{in_json}}}`、三处 `subgraph` 节点 `config.projectId` 指向正确 id（`sg.output.projectId` 与 `node.subgraph` 文本吻合）；`maxDispatches: 24`，父 8 < 24 不触预算。无 TDZ / 未初始化变量：`cdp`、`ev` 在 51-52 行、`failures`/`check`/`snapDir`/`runParent`/`createGraphs`/`verifyFinal`/`main` 均为顶层声明后再调用，`ids`/`f1`/`f2`/`f3`/`snaps*` 都是 `main()` 内 `const`，`exp` 为字面量对象；`runParent` 的 `final` 里用 `parentId` 参数注入 JSON，不依赖外层作用域。异常 / 退出码：顶层 `try { await main() } catch { log("FATAL", stack); failures.push("fatal: …") } finally { … }`；`finally` 有失败打 `FAILURES` 并 `process.exitCode = 1`，无失败打 `ASSERTIONS all passed`，随后总是打 `EXIT <0|1>` 并 `cdp.close()`；日志开头 `writeFileSync(outPath, "")` 清空、每行 `process.stdout.write` + `appendFileSync`。本次 `run17.out` 末两行 `ASSERTIONS all passed` / `EXIT 0` 与 `finally` 路径一致。`verifyFinal` 的失败只 `push` 不中断，S3 断言同理，因此三场景都跑完（盘上 5 个终跑项目可证）。
+
+3. **盘面 10 目录（PASS）** — 见上表：终跑 5 个目录 `project.json.name` 为 `子项目-分支skipped-1797585384028` / `父项目-子图skipped-sink-…` / `孙项目-两层嵌套-…` / `子项目-两层嵌套-…` / `父项目-两层嵌套-…`，首跑 5 个为同一组名字加 `-1797585369206`；`status` / `dispatches` / `state.json.runs` / `events.jsonl` 行数与类型序列 / `artifacts` 名单与字节内容、`out-1.md` 36 B 与 38 B 全部与 `run17.out` 及两文档逐项相等。首跑与终跑结果同构（S1 6 dispatches / S2 8 dispatches / 子目录 `idle`），说明首跑 S1、S2 的结果与复跑一致；首跑 child1 `-19` 一直保持 `idle` + 1622 B + 无 `state.json`，反证首跑没跑过 S3；终跑 child1 `-1e` 在 S3 后才变 `completed` + 1636 B + 三个新文件。
+
+4. **源码语义与计数（PASS）** — `run_subgraph`（`executor.rs:985-1093`）：自身 id 检查（`pid == self.project.id` → config 错）→ `depth` 检查（`self.depth >= MAX_SUBGRAPH_DEPTH` → config 错，`MAX_SUBGRAPH_DEPTH = 3` 在 `:155`，父 depth 0 / child2 depth 1 / grand depth 2，S2 未到边界，与文档「拒绝分支仍只在单测」一致）→ `Executor::nested(…, self.depth + 1)` + `child.start(self.now, runner)`（`persist=false`，所以 child1/grand/child2 目录不被写）→ 在**父**日志 `record_event("node.subgraph", …)`，文案逐字是 `project {pid}: {dispatches} dispatch(es), completed={completed} failed={failed} cancelled={cancelled}`，与盘上文本一致 → `child.state.dispatches > 0` 时 `GraphInput::Fanout { extra: child.state.dispatches }`，reducer `:683-688` 做 `st.dispatches = st.dispatches.saturating_add(*extra)`，所以父计数 = 自身 in 1 + sg 1（派发 sg 时已计）+ Fanout 3 + out 1 = 6，parent2 = 1+1+5+1 = 8，child2 = 1+1+2+1 = 5，grand = 1+1 = 2，与「层级 2→5→8」和 `sg.output.dispatches`（3 / 5）对得上。失败 / 取消 / 未完成三分支走 `NodeFail`（retryable / config），本次均未触发。`sinks` = 无出边节点（`!edges.any(e.from.node == n.id)`），child1 有 `t`、`f` 两个 sink → 走聚合分支 `{sinkId: sink_value(sinkId)}`；`sink_value` 取 `runs[id].output`（`None` → `Value::Null`），对象含 `out` 键时再取 `out`：`t` 的 `{"out":{"k":"t","v":"multi"}}` → `{"k":"t","v":"multi"}`，`f` 的 `output = None` → `null`，聚合结果 `{"f":null,"t":{"k":"t","v":"multi"}}`（`serde_json::Map` 字典序，故 `f` 在前）与盘上 `sg.output.out` 及 `out-1.md` 一致；child2 单 sink `cy` → `{"kk":"c","v":{"k":"g","v":"gg-deep"}}`，`{{in_json}}` 由 transform 求值器 `:718-730` 把孙图输出（已是 `{"k":"g","v":"gg-deep"}` 对象）当 JSON 值嵌入。`check_terminal`（`graph.rs:556-580`）对 sink 的落定条件是 `Done | Skipped`，所以 S3 里 `f` Skipped 也算落定、项目能 `project.completed`。`extract_port`（`graph.rs:402-413`）：对象取 `map.get(port)`，非对象且 `port == "out"` 时透传原值；`resolve_inputs`（`:416-442`）在上游 `Failed | Skipped | Cancelled` 或 `Done` 但端口取不到时返回 `Skipped`，`enqueue_ready`（`:461-469`）把该节点置 `Skipped`、`finished_at = now`（**不动 `attempt`**，故 `attempt` 保持 0）并发 `node.skipped`；`br` 输出只有 `{"true":"multi"}`，`f` 的入边源端口是 `false` → `extract_port` 返回 `None` → `f` 整支 Skipped。S3 事件序 `… node.completed t → project.completed → node.skipped f` 由 `chain`（`:488-528`）的 FIFO 队列 + `run_node` 内嵌套递归解释：`br` 完成那一轮 `cmds` 依次是 `node.completed br`、`node.dispatched t`、`RunNode t`、`node.skipped f`；`RunNode t` 出队时深度优先跑完 `t` 的 reduce，把 `node.completed t` 与 `project.completed` 先记掉（此时 `f` 已是 `Skipped`，`check_terminal` 不会早停），队列里剩下的 `node.skipped f` 最后才落盘。
+
+5. **环境（PASS）** — 见上表：PID 37356 / StartTime 16:46:18 / 命令行即该 exe；CDP 63857（OwningProcess 1240）与 `DevToolsActivePort` 首行一致；exe `LastWriteTime` 15:42:09.2458217、Length 15130624，晚于 run17 的 17:16 仍是同一时刻 → 未重编。壳进程自 rev21（16:46:18 启动）以来未重启，与「未重编」互证。
+
+6. **文档自洽 / 旧表述（PASS，2 条文档类发现）** — `VERIFICATION.md` 第九轮段与 `rust/README.md` Ninth pass 段的数字全部与盘面 / `run17.out` 对号：dispatches 6 / 8、层级 2→5→8、events 10（S1/S2）/ 9（S3）、`run17.out` 13 行、`out-1.md` 36 B / 38 B、`project.json` 1622 B / 928 B / 1271 B、0.3s、`node.subgraph` 文本、`sg.output` 三键。旧表述检索：`VERIFICATION.md` 里已无「仍缺：多 sink 里某个 sink 是 `Skipped`」「嵌套两层真壳没跑过」，缺口 bullet 第 1293 行改成了已跑面 + 深度上限单测；`rust/README.md` 的 `Still not run in a real shell window` 已不再包含 nested / Skipped-null，只留三账号并发、真站焦点切换、`MAX_SUBGRAPH_DEPTH` 拒绝分支；`unit-only` 仅剩 README:599 的 P8.4 历史段，且已改成过去时并注明第八轮真壳补跑（rev21 nit 2 的修法仍在）；`Skipped sink` 仅出现在 README:349（描述 `check_terminal` 的旧语义，非缺口）与 689（本轮新增描述）。行尾 / 字节数无异常。唯一笔误在 README:696（见发现 1）。
+
+### 非阻断发现
+
+1. **（低，文档笔误）`rust/README.md:696` 写成 `csg(subgraph{grad})`** — 应为 `grand`（同段上一行 `grandchild`、`VERIFICATION.md:1265` 写的是 `csg(subgraph{grand})`，脚本 `createGraphs` 也是 `grand`）。修：`grad` → `grand`。
+
+2. **（低，断言覆盖）S3 缺两条文档/交办里已写明的断言** — 脚本 220-227 行没有 `check(f3.events.length === 9, …)`，也没有 `some(e => e[0] === "node.skipped" && e[1] === "f")`；`f.output == null` 用宽松 `==`（`undefined` 也会通过，弱于「output 为 null」）。盘上 `-1e` 实为 9 行且 `node.skipped:f` 在第 9 行、`f.output = null`，`VERIFICATION.md:1266` 的「9 events / 有 `node.skipped f`」是盘面事实而非脚本断言（第 1271 行的断言覆盖清单没把这两条算进去，措辞准确）。修：S3 加 `check(f3.events.length === 9, …)` 与 `check(f3.events.some(e => e[0] === "node.skipped" && e[1] === "f"), …)`，并把 `== null` 换成 `=== null`。
+
+3. **（低，证据留档）首跑没有留档日志，文档却称首跑与复跑都 `ASSERTIONS all passed` / `EXIT 0`** — 脚本第 23 行开跑即 `fs.writeFileSync(outPath, "")` 截断，所以现在只剩复跑的 13 行 `run17.out`；首跑（17:16:09.206 创建 `-19..-1d`）的 stdout / 退出码未落盘，`VERIFICATION.md:1259-1260` 的「首跑 … 与 … 复跑（下表 id）都 `ASSERTIONS all passed` / `EXIT 0`」中首跑那一半只能由盘上 `-19..-1d` 的结果（S1 6 dispatches、S2 8 dispatches、子目录 `idle`）间接印证，不能直接证实。修：脚本支持 `RUN17_OUT` 环境变量（或复跑前把 `run17.out` 改名 `run17.first.out`）保留首跑日志；文档退回为「首跑只留盘面项目 `-19..-1d`，其 `run17.out` 被复跑覆盖」。
+
+4. **（极低，断言脆弱）`verifyFinal` 用 `JSON.stringify(sg.out) === JSON.stringify(exp.sgOut)` 比对，依赖键序** — 实际值来自 `serde_json::Map`（默认 BTreeMap，键按字典序：`f`/`t`、`kk`/`v`、`k`/`v`），正好与脚本里的字面量顺序一致才通过；若 sink id 的字典序与字面量顺序不同（如 sink `a`、`m` 写成 `{m:…, a:…}`）就会误报失败。修：比较前按键递归排序，或改用 `node:assert` 的 `deepStrictEqual`。
+
+5. **（极低，文档措辞）`VERIFICATION.md:1269-1270` 的「child1 只有 `artifacts/` 与 `project.json` 1622B … S3 之后 child1 目录才落 `state.json` / `events.jsonl`」是 S3 前快照口径** — S3 之后盘上 child1（`-1e`）的 `project.json` 已是 1636 B（`status` `idle`→`completed`、`dispatches` 0→3、`completedAt` 1797585384916），且新落盘的是三个文件（`state.json` / `events.jsonl` / **`cache.json`**），原文漏了 `cache.json`。盘上首跑 child1 `-19` 仍是 1622 B / `idle`，可作 1622 的对照。修：补一句「1622B 为 S3 前尺寸，S3 后 1636B；S3 后新增 `state.json` / `events.jsonl` / `cache.json`」。
+
+6. **（极低，脚本健壮性）`const cdp = await connect(port)` 在第 51 行顶层，不在 `try/finally` 内** — 若 CDP 端口连不上，脚本以未捕获的 top-level rejection 退出（进程 exit 1，stderr 有堆栈），但 `run17.out` 已被第 23 行截断为空、既无 `FATAL` 也无 `EXIT 1` 行。修：把 `connect` 挪进 `try`（`let cdp = null;` 提到外层，`finally` 里 `cdp?.close()`），或先写一行 `FATAL connect failed` 再退出。
+
+无阻断问题；本轮只改了 `REVIEW.md`（第一行 reviewed-by 注释 + 本节追加），未 commit、未重跑 `run17`、未改其他文件（未触碰任何源码 / 测试 / `VERIFICATION.md` / `rust/README.md` / 仓外脚本 / 盘面，未 checkout/stash、未重启进程）；改完后 `git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M rust/README.md
+```
+
+### 主线程处理（rev22 之后，commit 前）
+
+- **nit 1（已修）** — `rust/README.md` 的 `csg(subgraph{grad})` → `csg(subgraph{grand})`。
+- **nit 2（已修 + 复跑）** — `run17_subgraph_skipped.mjs` 的 S3 补 `events.length === 9`、`node.skipped f` 存在、`f.output === null` 严格比较（原宽松 `==`）；然后**第 3 跑**复测：`proj-1a28874ccc0-23`(child1) / `…4cccc-24`(parent1) / `…4ccd9-25`(grand) / `…4cce5-26`(child2) / `…4ccf3-27`(parent2) → `ASSERTIONS all passed` / `EXIT 0`（`run17.out` 13 行）。VERIFICATION 第九轮改为三跑记录、表内 id 换成第 3 跑。
+- **nit 3（已修）** — VERIFICATION 写明第 1 跑 stdout 未单独留档（`run17.out` 开跑即清空），首跑绿由当时 `RC=0` 与盘面 `-19..-1d` 印证；第 2 跑（`-1e..-22`）为 S3 首跑、`run17.out` 13 行；第 3 跑（`-23..-27`）为 S3 断言加严后的最终跑。
+- **nit 4（保留）** — `verifyFinal` 用 `JSON.stringify(sg.out)` 比对依赖键序；`serde_json` 默认 `Map` 为 `BTreeMap`，键序按字典序确定（本轮 `f` 在 `t` 前、`kk` 在 `v` 前），不改。
+- **nit 5（已修）** — VERIFICATION 注明 child1 `project.json` 1622→1636B（S3 后），新落盘 `state.json` / `events.jsonl` / `cache.json` 三个文件。
+- **nit 6（保留）** — 顶层 `await connect(port)` 仍在 try/finally 之外；连不上时 Node 以未捕获 rejection 退出（非 0），只是 `run17.out` 为空、无 `EXIT` 行；脚本是仓外一次性验证件，不改。
+
+（此段由主线程在复审后追加；只改了 `REVIEW.md` 这一段 + 上文列出的 `VERIFICATION.md` / `rust/README.md` / 仓外 `verify-shell/run17_subgraph_skipped.mjs`。）

@@ -686,6 +686,21 @@ bot-does-not-exist`, 4 dispatches, 13 events, `out` skipped, only the two `pool-
 (no `judge-*.md` / `out-*.md`). The seven-scenario run (`proj-1a28866fef5-12` … `proj-1a28867f6dd-18`)
 was green: `ASSERTIONS all passed` / `EXIT 0` (`run16.out` 26 lines); mock 113 → 128 (+15).
 
+Ninth pass (P8.8d — `subgraph` edges: a `Skipped` sink lands as `null`, and two-level nesting; no
+source change, no rebuild, `cargo test -p musedesk-runtime --test p7_kinds` 13 passed). Driver:
+`verify-shell/run17_subgraph_skipped.mjs` → `run17.out` (13 lines, `ASSERTIONS all passed` /
+`EXIT 0`). S1: child `in("multi") → branch_if{equals:"multi"} → t / f` (both sinks) inside
+`parent in → sg → out` → parent `completed`, 6 dispatches (in 1 + sg 1 + Fanout 3 + out 1), 10
+events, `sg.output = {dispatches:3, out:{f:null, t:{k:"t",v:"multi"}}, projectId:<child>}`,
+`out-1.md` = `{"f":null,"t":{"k":"t","v":"multi"}}`. S2 nesting: grandchild `in → gx(transform)`
+(2 dispatches) → child `in → csg(subgraph{grand}) → cy(transform {"kk":"c","v": {{in_json}}})`
+(5 = in 1 + csg 1 + Fanout 2 + cy 1) → parent (8 = in 1 + sg 1 + Fanout 5 + out 1),
+`out-1.md` = `{"kk":"c","v":{"k":"g","v":"gg-deep"}}`. S3 re-runs the S1 child standalone:
+`completed`, 3 dispatches, `f.state="skipped"` (attempt 0, output null), `node.skipped f` present
+and no `node.dispatched f` (so the `null` is the skipped-branch value, not a failure). Child /
+grandchild dirs are byte-identical before and after the parent runs (`project.json` stays `idle`);
+`node.subgraph` event text `project <id>: N dispatch(es), completed=true failed=false cancelled=false`.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -714,12 +729,11 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   unbounded, and there is no retry backoff.
 - Real-shell coverage is still a local mock page (`verify-shell/mock_muse.py`): the real muse.ai DOM
   (`open_new_side_chat`, reply selectors, scrolling) is only exercised by the runtime script tests.
-  Still not run in a real shell window: a multi-sink `subgraph` child where one sink is a `Skipped`
-  branch (the aggregate map would carry `null`); a two-level nesting (parent → child → grandchild);
-  three accounts at once; the focus switch on
-  the real site. `merge_judge` edges (unparseable / single candidate / disabled judge / unknown
-  `judgeBotId` / 11 candidates, scenario E included) were run in the eighth pass, the multi-sink
-  `subgraph` in the seventh, the 驳回 button in
+  Still not run in a real shell window: three accounts at once; the focus switch on
+  the real site; the `MAX_SUBGRAPH_DEPTH` rejection branch. `merge_judge` edges (unparseable /
+  single candidate / disabled judge / unknown `judgeBotId` / 11 candidates, scenario E included)
+  were run in the eighth pass; the multi-sink `subgraph` in the seventh (Skipped-branch `null`
+  aggregate and parent → child → grandchild nesting in the ninth); the 驳回 button in
   the sixth (CDP Page domain, `window.prompt` filled and dismissed); the other JS dialogs in `app.js`
   (5 `alert(`, 5 `window.confirm(`) were not driven in the shell — the CDP dialog handler would
   auto-accept them.

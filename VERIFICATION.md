@@ -1252,6 +1252,29 @@ C 的 `finally` 恢复后 `J.enabled === true`。任一项失败收集到 `failu
   events 13 行（`project.started` / in 2 / pool 6 / `node.dispatched` / `node.failed` / `node.skipped` / `project.failed`）、artifacts 仅 2 份 `pool-bot-*`；
   mock 该跑 +15（A 48→53 / B 27→30 / J 5→6 / K 14→16 / L 5→6 / M 4→5 / N 10→12），`events.jsonl` 113 → 128 行。
 
+### 第九轮（P8.8d）：`subgraph` 多 sink 含 `Skipped` 分支（聚合 `null`）+ 两层嵌套（父 → 子 → 孙）
+
+脚本 `verify-shell/run17_subgraph_skipped.mjs`（stdout → `run17.out`，带断言与退出码）。只改仓外 `verify-shell/`，**未改产品源码、未重编**。
+三个场景：S1 skipped-sink、S2 nested-two-level、S3 把 S1 的子项目单独再跑一遍（直证 `f` 是 Skipped）。
+三跑（均真壳 UI 点击 `#wb-start` → 轮询 `wb.busy/status` → 盘面断言）：
+- 第 1 跑（未含 S3）：`proj-1a2886ff87a-19` child1 / `…6ff88c-1a` parent1 / `…6ff89c-1b` grand / `…6ff8ab-1c` child2 / `…6ff8bd-1d` parent2 → `ASSERTIONS all passed`、`RC=0`；stdout 未单独留档（`run17.out` 开跑即被清空），盘面 5 个目录与下表同构（`-19` 仍 `idle`、1622B）。
+- 第 2 跑（加 S3；S3 断言当时未含 events 行数 / `node.skipped f`）：`proj-1a28870325d-1e` child1 / `…703269-1f` parent1 / `…703274-20` grand / `…70327e-21` child2 / `…703287-22` parent2 → `ASSERTIONS all passed` / `EXIT 0`，`run17.out` 13 行。
+- 第 3 跑（S3 断言加严：`events.length===9`、有 `node.skipped f`、`f.output===null` 严格比较；下表 id）→ `ASSERTIONS all passed` / `EXIT 0`，`run17.out` 13 行、末两行 `ASSERTIONS all passed` / `EXIT 0`。
+
+| 场景 | 项目 | 结果 |
+|---|---|---|
+| S1 skipped-sink：child1 `in("multi") → br(branch_if{field:"", equals:"multi"}) → true→t(transform `{"k":"t","v":"{{in}}"}`) / false→f(同形)`，t/f 都是 sink；parent1 `in → sg(subgraph{child1}) → out` | child1 `proj-1a28874ccc0-23`；parent1 `proj-1a28874cccc-24` | parent1 `completed`、0.3s、dispatches **6**（in 1 + sg 1 + Fanout 3 + out 1）、10 events；`sg.output` = `{"dispatches":3,"out":{"f":null,"t":{"k":"t","v":"multi"}},"projectId":"proj-1a28874ccc0-23"}`；`out-1.md` = `{"f":null,"t":{"k":"t","v":"multi"}}`（36B）；`node.subgraph` text = `project proj-1a28874ccc0-23: 3 dispatch(es), completed=true failed=false cancelled=false` |
+| S2 两层嵌套：grand `in("gg-deep") → gx(transform)`；child2 `in("child-go") → csg(subgraph{grand}) → cy(transform `{"kk":"c","v": {{in_json}}}`)`；parent2 `in → sg(subgraph{child2}) → out` | grand `proj-1a28874ccd9-25`；child2 `proj-1a28874cce5-26`；parent2 `proj-1a28874ccf3-27` | parent2 `completed`、0.3s、dispatches **8**（in 1 + sg 1 + Fanout 5 + out 1）、10 events；层级账单：grand **2**（in 1 + gx 1）→ child2 **5**（in 1 + csg 1 + Fanout 2 + cy 1）→ parent2 **8**；`sg.output` = `{"dispatches":5,"out":{"kk":"c","v":{"k":"g","v":"gg-deep"}},"projectId":"proj-1a28874cce5-26"}`；`out-1.md` = `{"kk":"c","v":{"k":"g","v":"gg-deep"}}`（38B）；`node.subgraph` text = `project proj-1a28874cce5-26: 5 dispatch(es), completed=true failed=false cancelled=false` |
+| S3 child1 单独跑（证明 `null` 来自 Skipped 而不是失败/缺失） | child1 `proj-1a28874ccc0-23` | `completed`、3 dispatches（in 1 + br 1 + t 1；`f` 不派发）、9 events；runs：`in` done、`br` done（output `{"true":"multi"}`）、`t` done（`{"out":{"k":"t","v":"multi"}}`）、**`f` skipped**（attempt 0、output null）；events 有 `node.skipped f`、**无 `node.dispatched f`**；artifacts 空（transform sink 不落产物） |
+
+S1 的 `null` 与 S3 的 `f.state="skipped"` 互相印证；S2 的 `{{in_json}}` 把子图对象（`{"k":"g","v":"gg-deep"}`）当 JSON 值嵌进外层模板。
+子 / 孙项目目录在 S1/S2 跑前跑后 `sha256` 一致（child1 只有 `artifacts/` 与 `project.json` 1622B，grand `project.json` 928B、child2 1271B），`project.json` 的 `status` 仍 `idle`
+（child 在内存里跑，`persist=false`）；S3 之后 child1 目录才落 `state.json` / `events.jsonl` / `cache.json`，`project.json` 1622→1636B。
+断言覆盖：`status` / `dispatches` / `events` 行数 / 各节点 state / `sg.output` 的 `out`+`projectId`+`dispatches` 精确值 /
+`out-1.md` 精确文本 / `node.subgraph` 文本 / `project.completed`+`node.completed` / artifacts 仅 `out-1.md` / `errs` 空 / 三目录未变且 `idle` / S3 的 `f` skipped、attempt 0、`output===null`、9 events、有 `node.skipped f`、无 `node.dispatched f`。
+观察（未断言）：S3 的 `events.jsonl` 里 `node.skipped f` 记在 `project.completed` 之后（行序：… `project.completed` → `node.skipped f`）；第八轮 C 里 `node.skipped` 在 `project.failed` 之前。
+另：`gx`/`t`/`f` 这类 transform sink 不写 `artifacts/`，故 S3 的 `artifacts` 为空数组。
+
 ### 未验证 / 已知缺口（真壳后）
 
 - 真壳只对本地 mock 页（`127.0.0.1:8765`）跑过，没对真实 muse.ai 站点跑；`open_new_side_chat` 对非 muse host 跳过，
@@ -1270,7 +1293,7 @@ C 的 `finally` 恢复后 `J.enabled === true`。任一项失败收集到 `failu
   P8.3 `RunningGuard::try_enter`）：没有 `pause.flag` 那种跨命令投递，步中暂停不会排队到下一个检查点。UI 在
   `wb.busy` 时本来就禁用 pause/resume，所以按钮路径不受影响；错误只会出现在程序化调用或竞态下（`runStep` 的
   `catch` 会 `alert`）。
-- `subgraph` 真壳已跑通单 sink（第一轮 `proj-1a287d222c3-4`）与多 sink（第七轮 `proj-1a2882ba1b0-d`，`{<sinkId>: <sink 的 out>}` 聚合、子项目目录不变）。仍缺：多 sink 里某个 sink 是 `Skipped`（例如 `branch_if` 未选中分支当 sink）时聚合对象里是 `null` 的情形；嵌套两层（父 → 子 → 孙）真壳没跑过（深度上限只在单测 `subgraph_mutual_recursion_stops_at_the_depth_limit` 覆盖）。
+- `subgraph` 真壳已跑通单 sink（第一轮 `proj-1a287d222c3-4`）、多 sink（第七轮 `proj-1a2882ba1b0-d`，`{<sinkId>: <sink 的 out>}` 聚合、子项目目录不变）、多 sink 里一个 sink 是 `Skipped`（第九轮 S1：`branch_if` 未选中分支 → 聚合里 `f:null`，S3 单独跑子项目直证 `f.state="skipped"`）与两层嵌套（第九轮 S2：父 → 子 → 孙，dispatches 2 → 5 → 8）。深度上限（`MAX_SUBGRAPH_DEPTH=3`）的拒绝分支仍只在单测 `subgraph_mutual_recursion_stops_at_the_depth_limit` 覆盖。
 - 单次阻塞步内的时间戳是冻结的：`bot_cmds.rs` 的 `run_project_step` 只取一次 `now_ms()`，`executor.rs` 全程复用
   `self.now`，所以同一步里 `events.ts` / `startedAt` / `finishedAt` / `completedAt` 都等于步开始时刻
   （实测：gate 项目 `completedAt=1797576216405`，而 mock 收到 A 的请求在 `…216464`；`merge_judge` 项目
