@@ -1252,6 +1252,44 @@ run's two sends (`send=3`) — the `first`
 mode now deletes and recreates its account each run. The resend still has not fired on the real
 site.
 
+Twenty-seventh pass (P8.25 — the resend tail absorbs the other send's late reply). A turn that
+resent the prompt can still be answered twice (the site queues both sends); if the earlier send's
+answer lands after the turn returned, the next turn's wait window reads it as its own fresh reply.
+`run_prompt_in_webview` now holds a resent turn for one more stall window: `REPLY_RESEND_TAIL_MS =
+30_000`, helper `resend_tail_done(other_settled, past_tail)`, state `settled` / `settled_id` /
+`tail_deadline` / `tail_candidate` / `tail_id` / `tail_stable` (bot_cmds.rs:826-831). A turn with no
+resend returns on the spot (`resend_ok + resend_failed == 0`, :901-903); a resent one stores the
+settled answer and arms the tail (:906-909). The tail branch heads the if/else chain (:876-895):
+`fresh_other = current_id != settled_id && !reply_is_stale(...)` (:881-882), the late bubble needs
+the same `need_stable` equal polls (:883-889), and `resend_tail_done(tail_stable >= need_stable, now
+>= tail_deadline)` returns the *settled* answer (:890-895) — the late bubble was only watched until
+it was in the DOM, so the next turn's pre-send snapshot stamps it stale. After the loop a cleared
+`candidate` (a streaming tick during the tail) is restored from `settled` (:936-942) before the
+timeout branch. Unit test `resend_tail_absorbs_the_other_sends_late_reply` (:1726-1781) pins the
+constant, the helper's three states, the plain/hold/arm order, the single `settled = Some(current);`,
+the chain order (`i_guard < i_chain < i_settle`), the `fresh_other` pair, the two-equal-poll block,
+the `resend_tail_done` call + settled return and the restore block; the older needles stay valid
+(`candidate = current; ... }` still closes the chain, `saw_streaming = true;` once, `stall_at` never
+reassigned). Counterfactuals: E1 (no tail, settle returns at once) fails `bot_cmds.rs:1731:137`;
+E2 (`>= REPLY_STABLE_POLLS` instead of `need_stable`) fails `:1763:9` `the tail returns the settled
+answer, never the late bubble`; E3 (no restore block) fails `:1771:12` on `unwrap()`; restored ->
+desktop 16 passed, runtime 1/23/13/4/26/13/10/0, smoke 26/26, `git diff --check` clean. Outside the
+repo the mock gained `?latefirst=<ms>` (send #1 answers after `<ms>` with `FIRST-LATE#1`, every
+other send 200 ms later with `SECOND-FAST#<n>`) and `verify-shell/run27_resend_tail.mjs` runs two
+projects back to back on one account. Build 30 (47.34 s, PID 3404, CDP 60612,
+`MUSEDESK_TEST_MUSE_HOSTS=127.0.0.1:8799`): the first run used `latefirst=36000` and settled on
+`FIRST-LATE#1` in 71.68 s (the late reply collided with the resend reply's own settle at ~36 s, so
+the tail had nothing left to wait for and burned its full window; kept as
+`run27.b30.late36.out`); with `latefirst=40000` two runs are green — `run27.b30.out` turn 1 45.52 s
+`SECOND-FAST#2`, turn 2 5.63 s `SECOND-FAST#3`, sends 3, gaps `[31201, 13450]`, and
+`run27.b30.rerun.out` 45.55 s / 5.64 s, gaps `[31189, 13490]`. The counterfactual is a rebuilt shell
+without the tail running the same script (`run27.b30.notail.late40.out`): turn 1 37.91 s, gap
+`[31231, 5796]`, turn 2 `out` = `FIRST-LATE#1` — the late reply lands in the next turn. Regression
+`run26 first` on build 30 (`run26.b30.first.out`) 69.52 s (the +30 s tail left only 484 ms under the
+old 70 s bound), so that assertion is now [55 s, 90 s]. Still open: the tail is 30 s from the settle
+instant, an in-place rewrite of the settled bubble keeps the same element id (not `fresh_other`), and
+the resend itself has still never fired on the real site.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1341,8 +1379,16 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   resend is now exercised live on the mock: build 29 (`MUSEDESK_TEST_MUSE_HOSTS=127.0.0.1:8799`)
   `run26` `first` 38.73 s (two sends 31.22 s apart, `NOREPLY-REPLY`, attempt 1), `timeout`
   483.36 s (four sends, bot failed attempt 2 with `；停滞补发 1 次`), `negative` (8798) one send no
-  resend; live muse-A `proj-1a28dab9dc4-9` 21.01 s `PONG-C29A`. Still unrun on the real site: the
-  resend itself.
+  resend; live muse-A `proj-1a28dab9dc4-9` 21.01 s `PONG-C29A`. The Twenty-seventh pass adds the
+  resend tail (`REPLY_RESEND_TAIL_MS = 30 s`, `resend_tail_done`): a resent turn holds its settled
+  answer and watches one more stall window for the other send's fresh bubble (different element id,
+  `need_stable` equal polls), then returns the settled answer, so the late bubble is already in the
+  DOM when the next turn snapshots. Mock `?latefirst=<ms>` + `run27_resend_tail.mjs` (two projects on
+  one account): build 30 `latefirst=40000` turn 1 45.52 s `SECOND-FAST#2` / turn 2 5.63 s
+  `SECOND-FAST#3` (gaps 31201 / 13450), rerun 45.55 s / 5.64 s; the no-tail rebuild of the same
+  script gives turn 2 `FIRST-LATE#1` (37.91 s, gap 5796 ms); `latefirst=36000` settled on the late
+  reply in 71.68 s; `run26 first` 69.52 s (bound now [55 s, 90 s]). Still unrun on the real site:
+  the resend itself.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble

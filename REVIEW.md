@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev41: p8.24-stall-resend-live) -->
+<!-- reviewed-by: independent-subagent (rev42: p8.25-resend-tail) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2486,3 +2486,76 @@ rev41 判 PASS（高 0 / 中 0 / 低 6）。源码 / 构建零改动（`site.rs`
 - **低 6（缺口长行未收录 first 晚到回复 / 删号重建 / timeout 8 分钟）** — 已补：`VERIFICATION.md` 缺口长行第二十六轮段末尾加上「first 补发后第二次发送的回复被当本回合回复收下、第一次回复晚到（如 35 s）未测；`run26` first 依赖删号重建、timeout 约 8 分钟不宜频跑」，轮次段「其余缺口见下」同步改成指向长行已收录这两条。
 
 文档行尾复查：`VERIFICATION.md` 纯 CRLF（CR=LF=1828）、`rust/README.md` 纯 CRLF（CR=LF=1412）、`REVIEW.md` 纯 LF、结尾恰好一个 `\n`。本轮未改源码 / 未重编，构建仍是第 29 次构建（48.09 s、墙钟 48.32 s，PID 28116，CDP 62982）。
+
+## § rev42
+
+结论：**PASS**（高 0 / 中 0 / 低 8）。P8.25 的补发尾吸收逻辑与声明一致：三个文件的改动面、行尾、`git diff --check`、desktop 16 passed、runtime 1/23/13/4/26/13/10/0、smoke 26 全部实测复现；E1 / E2 / E3 三条对照实验我自己重跑，panic 行号与文案逐字对上；仓外留档（build 30 五份 `.out` + `builds.log` + `events.jsonl`）逐项对得上数字，且 `events.jsonl` 独立佐证三跑的 gap。尾分支与 `candidate` / `stable` / `stall_resend_due` / `tail_deadline` 的交互未发现打架（不会触发第二次补发、不会把已结算回合变成 240 s 超时）；只有 8 条不阻塞的低（守卫探针失败被当「另一条」、`tail_stable` 不重置、快照失败时尾吸收空转、补发失败也 arm 尾窗口、文档一处行数算错、三处行号小偏、仓外脚本注释数字、`run26` 上界与 budget 零余量）。
+
+### 逐条核对
+
+- **`git status --short`**：实测只有 ` M VERIFICATION.md`、` M rust/README.md`、` M rust/apps/desktop/src/bot_cmds.rs` 三个文件，与声明一致（本轮跑测试后仍只有这三个 + 我改的 `REVIEW.md`）。
+- **`git diff --numstat`**：`47 1 VERIFICATION.md` / `48 2 rust/README.md` / `120 3 rust/apps/desktop/src/bot_cmds.rs`——源码 `+120 −3` 与声明一致。但 `git show HEAD:rust/apps/desktop/src/bot_cmds.rs | wc -l` = **1666**（rev41 也记的是 LF=1666），1666 + 120 − 3 = 1783，所以文档「1673 → 1783 行」的起点写错（见低 5）。
+- **行尾（python 逐字节）**：`VERIFICATION.md` CR=1874 / LF=1874 / 裸 LF=0（纯 CRLF）；`rust/README.md` CR=1458 / LF=1458 / 裸 LF=0（纯 CRLF）；`rust/apps/desktop/src/bot_cmds.rs` CR=0 / LF=1783 / CRLF=0（纯 LF）；`REVIEW.md` 改前 CR=0 / LF=2488 且结尾恰好一个 `\n`。全部与声明一致。
+- **`git diff --check`**：无输出、exit 0（只有 git 自己的 LF→CRLF 提示，`core.autocrlf=true` 的既有配置）。
+- **`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline`**：实测 **16 passed**（0 failed），含新单测 `resend_tail_absorbs_the_other_sends_late_reply` 与既有 `cold_start_wait_and_stall_resend_are_wired_into_the_turn`。
+- **`cargo test --manifest-path rust/Cargo.toml -p musedesk-runtime --offline`**：实测 1 / 23 / 13 / 4 / 26 / 13 / 10 / doc-tests 0，全部 0 failed，与声明 1/23/13/4/26/13/10/0 一致。
+- **`node rust/scripts/extract_fences_smoke.mjs`**：实测 `26 passed, 0 failed, 26 total`，exit 0。
+- **`cargo check --manifest-path rust/Cargo.toml -p musedesk-desktop --offline`**：`Finished dev profile` 无任何 rustc 警告（只有 `~/.cargo/config` 弃用提示），与声明一致。
+- **E1（去掉尾吸收，结算即返回）**：我把 `:901-909`（9 行）替换成单行 `return Ok(NodeOutput::reply(current));`（行数 −8）→ 实测 `panicked at apps\desktop\src\bot_cmds.rs:1731:137: called \`Option::unwrap()\` on a \`None\` value`，与声明逐字一致（`i_settle` 的 `find(...).unwrap()` 落空，行号因删 8 行从 1739 变 1731）。
+- **E2（`tail_stable >= need_stable` → `>= REPLY_STABLE_POLLS`）**：实测 `panicked at apps\desktop\src\bot_cmds.rs:1763:9: the tail returns the settled answer, never the late bubble`，与声明一致。
+- **E3（去掉结算兜底恢复块，含 2 行注释共 7 行）**：实测 `panicked at apps\desktop\src\bot_cmds.rs:1771:12: called \`Option::unwrap()\` on a \`None\` value`，与声明一致（`i_restore` 落空）。
+- **恢复**：三次实验后都从 `E:/第二电脑/Muse desk/verify-shell/bot_cmds.p8.25.bak` 还原；`sha256sum` 前后同为 `97a8755c7269e4c5e52e3296b3d7a9933f1d626fa9ae6a281016147df993dbf6`，`cmp` 一致；再跑 `cargo test -p musedesk-desktop --offline` 实测 **16 passed**，`bot_cmds.rs` CR=0 / LF=1783（纯 LF）。
+- **留档 `run27.b30.out`**：`elapsedMs 45520`、`p1 proj-1a28ddfa900-0` / `p2 proj-1a28ddfa90a-1`、turn1 `out = SECOND-FAST#2`、`dispatches 3` / `events 10` / `bot`·`in`·`out` 三节点 `["done",1]`、turn2 `5632 ms` / `out = SECOND-FAST#3`、`sends count 3` / `gaps [31201, 13450]`、`ASSERTIONS all passed` / `EXIT 0`——逐项与文档一致。
+- **留档 `run27.b30.rerun.out`**：`45550 / 5638 ms`、`gaps [31189, 13490]`、`out SECOND-FAST#2 / SECOND-FAST#3`、`proj-1a28de0907f-2` / `proj-1a28de09088-3`、全绿 ✓。
+- **留档 `run27.b30.notail.late40.out`**：`turn1 37905 ms` / `out SECOND-FAST#2`、`turn2 7180 ms` / `out FIRST-LATE#1`、`gaps [31231, 5796]`、4 条 FAILURES（`t1-elapsed` / `gap-tail` / `t2-out` / `t2-out-late`）、`EXIT 1`——与文档一致，且证明无尾吸收时晚到回复确实落进下一回合。
+- **留档 `run27.b30.late36.out`**：`turn1 71684 ms`、`out FIRST-LATE#1`、`gaps [31204, 39516]`、4 条 FAILURES、`EXIT 1`、`proj-1a28dda5b17-0` / `proj-1a28dda5b2c-1`——与文档一致（36 s 撞上补发回复自己的结算点 → 结算在晚到那条上 → 尾窗口等满 30 s，算术对得上：settle ~40 s + 30 s + 1.5 s 拍距 ≈ 71.7 s）。
+- **留档 `run26.b30.first.out`**：`elapsedMs 69516`、`gaps [31211]`、`sends count 2`、`out NOREPLY-REPLY`、`bot ["done",1,…]`（attempt 1）、`proj-1a28de175ba-4`、`ASSERTIONS all passed` / `EXIT 0` ✓；`70000 − 69516 = 484 ms` 的「只剩 484 ms 余量」算得对。
+- **`events.jsonl` 独立佐证**：`LATE` 三跑的 send ts 差值——`1797676501965 / 1797676533196 / 1797676538992` = 31231 / 5796（无尾吸收）；`1797676577182 / 1797676608383 / 1797676621833` = 31201 / 13450（b30）；`1797676636245 / 1797676667434 / 1797676680924` = 31189 / 13490（rerun）；`latefirst=36000` 的 `1797676229874 / 1797676261078 / 1797676300594` 差值 31204 / 39516 与 `.out` 的 `gaps` 全等。另：无尾吸收那跑 turn1 的 `at 1797676538037` 比 send #3（`1797676538992`）早 955 ms，有尾吸收那跑 turn1 的 `at 1797676620976` 比 send #3（`1797676621833`）早 857 ms，说明两跑都是「回合返回后才发下一回合」，串台与否只取决于晚到气泡落地的时刻，与文档叙述一致。
+- **`builds.log` build 30 行**：`47.34 s (重编 16.93 s / 无尾吸收对照 34.52 s)`、`PID 3404`、`CDP 60612`、五个数字串与文档逐项一致；build 30 首行 47.34 s 与「首次 47.34 s」一致。
+- **文档位置**：`VERIFICATION.md:1796` 第二十七轮段、`:1842` `### 未验证 / 已知缺口（真壳后）`（新段在它之前）；缺口长行末尾在 `停滞补发真站仍未触发，` 之后接上第二十七轮段并以「非 muse 不补发/不开尾窗口无端到端跑。」收尾，与 `rust/README.md:1255` 的 Twenty-seventh pass（在 `:1293` Launch note 之前）和 `:1382` 的 Next (P7+) 段尾追加一致。
+- **源码逐行**：常量 `:306`、`REPLY_STALL_RESEND_MS` 注释 `:294-297`、`resend_tail_done` `:726-728`、状态 `:826-831`、尾分支 `:876-895`（`:896` 是 `} else if`）、`fresh_other` `:881-882`、两拍稳定 `:883-889`、`resend_tail_done(...)` 返回 `:890-895`、结算块 `:898-910`（plain return `:901-903`、hold `:906-907`、arm `:908-909`）、恢复块 `:936-942`、超时分支 `:943-944`、单测 `:1726-1781`——除低 6 的三处小偏外全部对得上。
+- **逻辑审视（题目点名的六处）**：
+  - `stall_resend_due` 的 `candidate.is_empty()` 实参在尾阶段不会误触发第二次补发：尾阶段 `resend_ok + resend_failed` 恒 ≥ 1，`attempts < REPLY_STALL_MAX_RESENDS(1)` 为假；即便流式臂把 `candidate` 清空也一样（`:916-922`）。
+  - `Ok(true)` 流式臂清 `candidate` 后的行为：循环结束后 `:938-942` 用 `settled.take()` 兜回，`candidate` 非空时直接走 `Ok(NodeOutput::reply(candidate))`（`:984`），两种路径都返回已结算答案，不会落到 240 s 超时。
+  - `tail_deadline` 与总 `deadline` 的关系：`tail_deadline` 初始等于 `deadline`，arm 后是 `now + 30 s`，理论上可超过 `deadline`（结算落在最后 30 s 时）；此时循环在 `:835` 按 `deadline` 退出，`candidate` 仍持有已结算文本（或由恢复块补回），返回 `Ok(reply(settled))`，不会超时——行为正确，但文档没写这层截断（可并入下轮文档）。
+  - 就地改写同 id 的盲区：`current_id == settled_id` → `fresh_other` 恒假 → 尾窗口等满 30 s 返回已结算文本，与「未改 / 仍缺」第 2 条一致。
+  - 尾窗口按「结算时刻 + 30 s」而非「补发时刻」：与文档一致，且 `latefirst=36000` 实测正是这一语义的代价（多等满 30 s）。
+  - `settled.clone()` 不是每拍开销：它在 `if resend_tail_done(...) { return ... }` 里，只在返回那一拍求值一次；`unwrap_or_default()` 在该分支内不可达（`settled` 进循环后只会被赋值、不会被 take，`take()` 在循环之后）。改成 `settled.take()` 可省一次 ≤32 KB 的拷贝，纯属口味。
+
+### 高 / 中 / 低（新发现）
+
+高：无
+中：无
+低：
+
+1. **尾分支把「守卫探针失败」当成「另一条消息的气泡」**（`bot_cmds.rs:881-882`）— `current_id` 在 `guard == None` 时是空串（`:875`），`settled_id` 非空时 `current_id != settled_id` 为真；`reply_is_stale` 对 `guard == None` 走文本回落（`:569-578`），而已结算气泡的文本既不是 `baseline`、也不在 `bubbles.keys` 里 → 判「不 stale」→ `fresh_other = true`。触发条件：尾窗口里 `read_bubble_guard` 连续 3 个整拍（4.5 s）返回 `None`（eval 4 s 超时或解析失败）而 `last_reply` 仍成功 → 尾窗口以「已结算气泡自己」为 other 提前结束（`tail_stable` 到 2），真晚到回复漏吸收，下一回合仍可能吃它。改法一行：`!current_id.is_empty() && current_id != settled_id && …`。
+2. **`tail_stable` 在 `fresh_other == false` 与流式臂都不重置**（`bot_cmds.rs:883-889`、`:839-852`）— 主路径 `stable` 在 stale 时清零（`:897`）、在 `Ok(true)` 臂连 `candidate` 一起清（`:848-850`）；尾路径只在换候选时清零，stale / 空读 / 流式拍都不清。于是「两拍相等」不要求连续（`Y` / 空读 / `Y` 也算 2），流式中的晚到气泡也可能靠旧计数提前收口。单测提示语 `the late bubble needs the same two-equal-poll settle as the main path`（`:1763`）因此略夸大。建议补一个 `else { tail_stable = 0; }` 并在 `Ok(true)` 臂清 `tail_candidate`/`tail_stable`（同时把断言文案改成「连续」）。
+3. **预发送快照失败（`bubbles.ok == false`）时尾吸收整体退化为空转 30 s**（`bot_cmds.rs:870-875` + `:826-831`）— 此时 `guard` 恒 `None` → `settled_id` 与 `current_id` 恒为空串 → `current_id != settled_id` 恒假 → `fresh_other` 永远为假，尾窗口只能等满 30 s 且什么也吸收不了。这正是「空快照重拍」那条已知缺口的延伸，文档「未改 / 仍缺」没写，建议补一句。
+4. **补发失败（`resend_failed == 1`）也 arm 尾窗口**（`bot_cmds.rs:901-909`）— 判据是 `resend_ok + resend_failed == 0` 才不 arm，但 `inject_message` 失败意味着压根没有第二发，不可能有「另一条」的晚到回复，尾窗口纯加 30 s 延迟。要么改判据为 `resend_ok == 0`，要么在文档写明这是有意的（失败也留窗口以防注入半成功）。
+5. **文档行数算错**（`VERIFICATION.md:1802`）— 「`+120 −3`，1673 → 1783 行」：HEAD 是 **1666** 行（`git show HEAD:rust/apps/desktop/src/bot_cmds.rs | wc -l` = 1666，rev41 也记的是 LF=1666），1666 + 117 = 1783。改成「1666 → 1783 行」。
+6. **三处行号小偏**（`VERIFICATION.md:1804` / `:1810` / `:1816`，`rust/README.md:1260` / `:1267` 同）— 常量写成 `:299-306`，实际注释从 `:300` 起（`:299` 是 `REPLY_STALL_MAX_RESENDS`）；尾分支写成 `:876-896`，实际分支体 `:876-895`（`:896` 是 `} else if`）；单测写成 `:1726-1779`，实际到 `:1781`（最后一条断言在 `:1780`、闭合在 `:1781`）。不影响阅读，顺手改。
+7. **仓外 `run27_resend_tail.mjs` 头部注释与参数对不上**（`verify-shell/run27_resend_tail.mjs:4` 与 `:18`）— 第 4 行写「第 1 次发送的回包 42 s 后才到（FIRST-LATE#1）」，但 URL 是 `latefirst=40000`（40 s，不是 42 s）；第 18 行写「没有尾吸收时回合 1 在 ~36 s 就返回，send #3 会落在 ~37.5 s」，而第 8 行同一件事写的是「~38 s 就返回、~38.5 s」。只影响注释，断言与实测（37905 ms / 5796 ms）不受影响。
+8. **`run26` first 的 elapsed 上界与脚本自己的等待 budget 相等，零余量**（`verify-shell/run26_stall_resend.mjs:118` 与 `:165`）— `budget = 90_000`，断言 `elapsed < 90_000`：真慢到 90 s 时 `res` 先变 `null`，报的是 `res null`（`[first-start]` 类）而不是 elapsed 断言失败，诊断会偏；旧版 70 s 上界对 90 s budget 有 20 s 余量。建议 budget 抬到 100 s 或断言上界收到 85 s。
+
+### 其它核查结果（相符，无问题）
+
+- 单测质量：新单测 12 组断言（`:1728-1779`）没有恒真项——常量值、`resend_tail_done` 三态、结算块 plain/hold/arm 顺序与 `settled = Some(current);` 恰 1 次、链头顺序 `i_guard < i_chain < i_settle`、`fresh_other` 两行、两拍稳定块、`resend_tail_done` 调用 + 返回已结算答案、恢复块在超时分支之前；E1 / E2 / E3 三条对照我实测都红，说明这些 needle 有鉴别力（同时也说明它钉的是源码文本而非行为，`resend_tail_done` 本身是平凡 OR，这条已在文档「未改 / 仍缺」披露）。
+- `git diff` 三文件逐行读过：`VERIFICATION.md` 新增第二十七轮段 + 缺口长行追加；`rust/README.md` 新增 Twenty-seventh pass 段 + Next (P7+) 段尾追加；`bot_cmds.rs` 只加常量 / 纯函数 / 6 个状态变量 / 尾分支 / 结算处分支 / 恢复块 / 1 条单测，未动既有逻辑与既有 needle。
+- 仓外：`mock_muse.py` 的 `?latefirst=<ms>` 实现与描述一致（`sends += 1` 后取局部 `n`，`late = LATEFIRST && n === 1 ? Number(LATEFIRST) : 0`，`wait = late > 0 ? late : delay`，文案 `FIRST-LATE#n` / `SECOND-FAST#n`）；`run27_resend_tail.mjs` 166 行、断言区间 [40 s, 65 s] / [27 s, 40 s] / [10 s, 25 s] 与文档一致；`run26_stall_resend.mjs:165` 已改 `>= 55_000 && < 90_000`，头部注释同步。
+- 留档里多出一份未被文档引用的 `run27.b30.notail.out`（`latefirst=42000`，无尾吸收，turn1 37908 ms / gap 5831 / turn2 `SECOND-FAST#3`，2 红）——不影响结论，只是 42 s 档位下晚到回复落在回合 2 的发送之后，反而没串台，可作为「晚到时刻必须落在下一回合等待窗内才会复现」的旁证。
+- 构建产物 / 工作区：本轮只在仓库里跑 `cargo test` / `cargo check`（增量），未重编真壳，`rust/target` 未被跟踪，`git status --short` 除三个声明文件外只有我改的 `REVIEW.md`。
+
+### 主线程处理（rev42 之后，commit 前）
+
+rev42 判 PASS（高 0 / 中 0 / 低 8）。源码 / 构建零改动（`bot_cmds.rs` 不动、不重编，build 30 即最终二进制），四条源码级低项入档下一轮，四条文档 / 脚本级低项当场改掉：
+
+- **低 1（守卫探针失败被当成「另一条气泡」：`guard == None` → `current_id == ""` ≠ `settled_id`，`reply_is_stale` 走文本回落判不 stale → `fresh_other` 真，3 拍 ~4.5 s 提前收尾）** — 不改，入档：`VERIFICATION.md` 第二十七轮「未改 / 仍缺」新增一行写明现象与修法（`!current_id.is_empty() && …`）；守卫探针连续失败本就罕见，下一轮补。
+- **低 2（尾阶段 `tail_stable` 在 `fresh_other == false` 与流式臂都不清零，「两拍相等」不要求连续；单测文案略夸大）** — 不改，入档：同段新增一行。
+- **低 3（预发送快照失败 `bubbles.ok == false` 时 `settled_id` / `current_id` 恒空 → `fresh_other` 恒假，尾窗口空转 30 s）** — 不改，入档：同段新增一行。
+- **低 4（`resend_failed == 1` 也 arm 尾窗口：注入失败并没有第二发，纯加 30 s 延迟）** — 不改，入档：同段新增一行。
+- **低 5（`VERIFICATION.md:1802`「1673 → 1783」行数错，HEAD 是 1666 行）** — 已改文档：改成「1666 → 1783」；`git show HEAD:rust/apps/desktop/src/bot_cmds.rs | wc -l` = 1666，1666 + 117 = 1783。
+- **低 6（三处行号小偏）** — 已改文档：`VERIFICATION.md` 常量 `:299-306` → `:300-306`、尾分支 `:876-896` → `:876-895`、单测 `:1726-1779` → `:1726-1781`；`rust/README.md` 的 `:876-896` 与 `(:1726-1779)` 同步改。其余行号（`:826-831`、`:901-903`、`:906-909`、`:881-882`、`:883-889`、`:890-895`、`:936-942`、`bot_cmds.rs:1731:137`）复审核对无误。
+- **低 7（仓外 `run27_resend_tail.mjs` 头注释与参数不符）** — 已改脚本：`:4` 的「42 s 后才到」改成「40 s 后才到」，`:18` 的「~36 s 就返回，send#3 会落在 ~37.5 s」改成「~38 s 就返回，send#3 会落在 ~38.5 s」（与实测 37905 ms / gap 5796 ms 一致）。
+- **低 8（`run26` first 的 budget `90_000` 与断言 `< 90_000` 相等，真慢到 90 s 会先报 `res null`）** — 已改脚本：`verify-shell/run26_stall_resend.mjs` 的 first 预算 90 s → 100 s（断言仍 `< 90_000`）。
+
+本轮未改源码 / 未重编：构建仍是第 30 次构建（47.34 s，PID 3404，CDP 60612，`musedesk-desktop` 16 passed，runtime 1/23/13/4/26/13/10/0，smoke 26/26）。行尾复查：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md` 纯 CRLF（CR=LF=1878）、`rust/README.md` 纯 CRLF（CR=LF=1458）；`git diff --check` 无输出。

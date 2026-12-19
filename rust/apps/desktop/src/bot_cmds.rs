@@ -293,9 +293,17 @@ const REPLY_EMPTY_SNAPSHOT_MS: [u64; 2] = [300, 500];
 const FIRST_COMPOSER_TIMEOUT_MS: u64 = 90_000;
 /// On muse.ai a send that yields neither the streaming flag nor a reply bubble for this long
 /// is treated as lost (composer still settling after a switch) and the prompt is injected once
-/// more. Only the last resend may still produce the answer; earlier sends are superseded.
+/// more. The site can still answer both sends; the late answer of the earlier send is absorbed
+/// by the resend tail below.
 const REPLY_STALL_RESEND_MS: u64 = 30_000;
 const REPLY_STALL_MAX_RESENDS: u32 = 1;
+/// After a turn that resent the prompt settles on a reply, the *other* send may still be
+/// answered (the site queues both requests). The turn keeps watching for a second fresh bubble
+/// for one more stall window and absorbs it, so the leftover answer is already in the DOM when
+/// the next turn snapshots (and is therefore stamped stale) instead of landing in the next
+/// turn's wait window as an unstamped "fresh" reply. Expires after this long → return the first
+/// answer.
+const REPLY_RESEND_TAIL_MS: u64 = 30_000;
 /// Upper bound for one node dispatch (an LLM answer can take minutes).
 const REPLY_TIMEOUT_MS: u64 = 240_000;
 /// The DOM extractor clips the reply at this many chars before it reaches the contract parser.
@@ -711,6 +719,14 @@ fn stall_resend_due(
     attempts < REPLY_STALL_MAX_RESENDS && muse && !saw_streaming && candidate_empty && past_stall
 }
 
+/// Whether the resend tail watch is over: the other send's late bubble settled, or the
+/// one-window watch expired. Either way the turn returns the answer it already settled on —
+/// the late bubble (when it showed up) is now in the DOM, so the next turn's pre-send snapshot
+/// stamps it stale instead of reading it as its own reply.
+fn resend_tail_done(other_settled: bool, past_tail: bool) -> bool {
+    other_settled || past_tail
+}
+
 async fn run_prompt_in_webview(
     app: AppHandle,
     account_id: String,
@@ -805,6 +821,14 @@ async fn run_prompt_in_webview(
     let mut resend_ok = 0u32;
     let mut resend_failed = 0u32;
     let stall_at = tokio::time::Instant::now() + Duration::from_millis(REPLY_STALL_RESEND_MS);
+    // Resend tail watch: set once the turn has its answer while `resend_ok + resend_failed > 0`.
+    // `tail_deadline` is the end of the one-window watch for the other send's late bubble.
+    let mut settled: Option<String> = None;
+    let mut settled_id = String::new();
+    let mut tail_deadline = deadline;
+    let mut tail_candidate = String::new();
+    let mut tail_id = String::new();
+    let mut tail_stable = 0u32;
     loop {
         tokio::time::sleep(Duration::from_millis(REPLY_TICK_MS)).await;
         // deadline first: no eval round-trip starts once the budget is gone
@@ -849,12 +873,40 @@ async fn run_prompt_in_webview(
                     None
                 };
                 let current_id = guard.as_ref().map(|g| g.id.clone()).unwrap_or_default();
-                if reply_is_stale(&current, &baseline, &bubbles.keys, guard.as_ref()) {
+                if settled.is_some() {
+                    // The turn already has its answer, but it resent the prompt, so the other
+                    // send can still answer. Keep watching until `tail_deadline`: a *different*
+                    // fresh bubble that settles is the late answer, and once it is in the DOM
+                    // the next turn's snapshot stamps it stale instead of reading it as its own.
+                    let fresh_other = current_id != settled_id
+                        && !reply_is_stale(&current, &baseline, &bubbles.keys, guard.as_ref());
+                    if fresh_other && current == tail_candidate && current_id == tail_id {
+                        tail_stable += 1;
+                    } else if fresh_other {
+                        tail_candidate = current;
+                        tail_id = current_id;
+                        tail_stable = 0;
+                    }
+                    if resend_tail_done(
+                        tail_stable >= need_stable,
+                        tokio::time::Instant::now() >= tail_deadline,
+                    ) {
+                        return Ok(NodeOutput::reply(settled.clone().unwrap_or_default()));
+                    }
+                } else if reply_is_stale(&current, &baseline, &bubbles.keys, guard.as_ref()) {
                     stable = 0;
                 } else if current == candidate && current_id == candidate_id {
                     stable += 1;
                     if stable >= need_stable {
-                        return Ok(NodeOutput::reply(current));
+                        if resend_ok + resend_failed == 0 {
+                            return Ok(NodeOutput::reply(current));
+                        }
+                        // a resend happened this turn: hold the answer and watch one more stall
+                        // window for the other send's late bubble (see REPLY_RESEND_TAIL_MS)
+                        settled = Some(current);
+                        settled_id = current_id;
+                        tail_deadline = tokio::time::Instant::now()
+                            + Duration::from_millis(REPLY_RESEND_TAIL_MS);
                     }
                 } else {
                     candidate = current;
@@ -879,6 +931,13 @@ async fn run_prompt_in_webview(
                     // can never fire again in this turn
                 }
             }
+        }
+    }
+    // a streaming tick during the resend tail clears `candidate`; the answer already settled on
+    // is still this turn's reply, so restore it before the timeout branch inspects `candidate`
+    if candidate.is_empty() {
+        if let Some(done) = settled.take() {
+            candidate = done;
         }
     }
     if candidate.is_empty() {
@@ -1661,6 +1720,64 @@ mod tests {
         // both snapshot passes failing keeps both reasons in the one error string
         assert!(src.contains(concat!("Some(pre) => format!(\"{pre}；补拍：", "{e}\"),")));
         assert!(!src.contains(concat!("气泡快照失败（已重试 1 次）", "：{e}")));
+    }
+
+    #[test]
+    fn resend_tail_absorbs_the_other_sends_late_reply() {
+        // one more stall window after a resent turn settles, then the turn returns its answer
+        assert_eq!(REPLY_RESEND_TAIL_MS, 30_000);
+        assert!(resend_tail_done(true, false), "the other send's settled bubble ends the tail");
+        assert!(resend_tail_done(false, true), "an expired tail ends the watch");
+        assert!(!resend_tail_done(false, false), "still watching inside the window");
+        let src = include_str!("bot_cmds.rs");
+        assert!(src.contains(concat!(
+            "fn resend_tail_done(other_settled: bool, past_tail: bool) -> bool {\n",
+            "    other_settled || past_tail\n",
+            "}"
+        )));
+        // the tail watch only arms after a resend: a plain turn still returns right away
+        let i_settle = src.find(concat!("if stable >= need_stable {", "\n                        if resend_ok + resend_failed == 0 {")).unwrap();
+        let i_plain = src.find(concat!("if resend_ok + resend_failed == 0 {", "\n                            return Ok(NodeOutput::reply(current));")).unwrap();
+        let i_hold = src.find(concat!("settled = Some(cur", "rent);", "\n                        settled_id = current_id;")).unwrap();
+        let i_tail_set = src.find(concat!("tail_deadline = tokio::time::Instant::now()", "\n                            + Duration::from_millis(REPLY_RESEND_TAIL_MS);")).unwrap();
+        assert!(i_settle < i_plain && i_plain < i_hold && i_hold < i_tail_set, "plain turns return, resent turns hold and arm the tail");
+        assert_eq!(src.matches(concat!("settled = Some(cur", "rent);")).count(), 1);
+        // the tail branch runs before the stale / two-equal-poll chain, so a settled turn never
+        // re-enters the settle arm (which would keep pushing `tail_deadline` forward)
+        let i_guard = src.find(concat!("if settled.is_some() {", "\n                    // The turn already has its answer")).unwrap();
+        let i_chain = src.find(concat!("} else if reply_is_stale(&current, &baseline, &bubbles.keys, guard.as_ref()) {")).unwrap();
+        assert!(i_guard < i_chain && i_chain < i_settle, "the tail branch heads the chain, the settle arm comes last");
+        assert!(src.contains(concat!(
+            "let fresh_other = current_id != settled_id\n",
+            "                        && !reply_is_stale(&current, &baseline, &bubbles.keys, guard.as_ref());"
+        )), "only a different fresh bubble counts as the other send's late answer");
+        assert!(src.contains(concat!(
+            "if fresh_other && current == tail_candidate && current_id == tail_id {\n",
+            "                        tail_stable += 1;\n",
+            "                    } else if fresh_other {\n",
+            "                        tail_candidate = current;\n",
+            "                        tail_id = current_id;\n",
+            "                        tail_stable = 0;\n",
+            "                    }"
+        )), "the late bubble needs the same two-equal-poll settle as the main path");
+        assert!(src.contains(concat!(
+            "if resend_tail_done(\n",
+            "                        tail_stable >= need_stable,\n",
+            "                        tokio::time::Instant::now() >= tail_deadline,\n",
+            "                    ) {\n",
+            "                        return Ok(NodeOutput::reply(settled.clone().unwrap_or_default()));"
+        )), "the tail returns the settled answer, never the late bubble");
+        // a streaming tick during the tail clears `candidate`; the settled answer is restored
+        // before the timeout branch so a slow late reply can never turn the turn into a timeout
+        let i_restore = src.find(concat!(
+            "if candidate.is_empty() {\n",
+            "        if let Some(done) = settled.take() {\n",
+            "            candidate = done;\n",
+            "        }\n",
+            "    }"
+        )).unwrap();
+        let i_timeout = src.find(concat!("if candidate.is_empty() {\n        let mut suffix = String::new();")).unwrap();
+        assert!(i_tail_set < i_restore && i_restore < i_timeout, "the restore sits right before the timeout branch");
     }
 
 }
