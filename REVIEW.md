@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev37: p8.20-resend-diag-cleanup) -->
+<!-- reviewed-by: independent-subagent (rev38: p8.21-rev37-lows) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2305,3 +2305,44 @@ rev37 判 PASS（高 0 / 中 0 / 低 6）。六条低都不改代码，入档为
 - **低 6（build 25 的 49.24 s / PID 21772 / CDP 55811 在 `verify-shell/` 无留档，只有三份 run 日志）** — 不改，入档：与前几轮惯例一致（构建时间/PID 只在控制台）。
 
 本轮不改源码 / 不重编：rev37 核实的构建仍是第 25 次构建（49.24 s，PID 21772，CDP 55811，`musedesk-desktop` 15 passed，mock `run21` 6188 ms / `run24 late=700` 7065 ms，真站 `run20` muse-A `proj-1a28d5ae4ca-2` 11742 ms attempt 1 `PONG-C25A`）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。
+
+
+## § rev38
+
+结论：**PASS**（高 0 / 中 0 / 低 5）。rev37 六条低逐条核对：1 / 2 / 4 / 5 已落实，3 只补了上界（恒真项未删，文档却写「换成 / replaced」），6 按惯例保留；本轮改动本身未引入高 / 中。
+
+### 逐条核对
+
+- **语义：删 `stall_at` 重设后「失败 / 成功后不再补发」— 仍成立**。闸是 `attempts < REPLY_STALL_MAX_RESENDS`（`bot_cmds.rs:711`，MAX=1 `:298`），调用点喂 `resend_ok + resend_failed`（`:864-870`）；两个计数器只在 `if stall_resend_due(...)` 块内各 +1（`:873-877`），而该块开闸要求和为 0，所以和 ∈ {0,1}、u32 无溢出，任一分支 +1 后 helper 恒 false。`stall_at` 全文件仅声明一处（`:807` `let stall_at`），其余引用只有 `:869` 的 `>= stall_at` 与 `:878` 的注释，无第二个赋值点；`past_stall` 一旦为真不回退，不重设也无影响。编译无 `unused_mut` 警告（`cargo test` 实测）。
+- **语义：`absorb_late_bubbles` 双失败拼接 — 自洽**。`if let Some(e) = late.err { base.err = Some(match base.err.take() { Some(pre) => format!("{pre}；补拍：{e}"), None => e }); }`（`:666-675`）：前置 ok（`base.err == None`）+ 补拍失败 → `Some(e)`（原行为，base2 仍绿）；前置失败 + 补拍失败 → `Some("{pre}；补拍：{late}")`（base4）；前置失败 + 补拍成功 → 走 `:677-678` 清 `err` 并置 `ok`（原行为，base3 仍绿）；`late.err == None` 时不动 `base.err`，与旧 `if base.err.is_none() { base.err = late.err; }` 等价。`Some("")` 不会出现：`late.err` 只来自 `stamp_bubbles_tries` 的 `format!("snapshot returned …")` 或 `eval_value` 的 `Err`，后者四个出口全是非空定串 / `format!`（`theater_cmds.rs:52-76`）。输出端 `!bubbles.ok` 走 `；气泡快照失败：{e}`（`:896`），所以双失败消息是 `气泡快照失败：{pre}；补拍：{late}`，且不配「发送前气泡 N 个」，与 `VERIFICATION.md:1668` 一致。
+- **测试 — 新断言能挡回退、needle 唯一**。helper 表达式断言（`:1597`）在文件里命中 1 次；上界 needle `candidate = current;\n…stable = 0;\n}\nif stall_resend_` 命中 1 次，`stable = 0;` 另两处（`:824` 流式臂、`:853` stale 分支）都不满足尾巴，不会误命中；补发块整段结构 needle 命中 1 次。`src.matches("stall_at = ")` 实测 = 1，只命中 `:807`：`>= stall_at` 无 `=`，注释是 `stall_at reset`，测试自身用 `concat!("stall_at", " = ")` 拆开不自匹配。`i_inject < i_stall` / `i_ok_arm < i_other < i_stall` 仍在（`:1606-1607`）。
+- **文档 — 数字与留档一致**：`run21.b26.out` `elapsedMs 6213` / `ASSERTIONS all passed` / `EXIT 0`；`run24.b26.700.log` `6968` `LATE-REPLY` 同上；`run20.b26.A.log` `proj-1a28d6775ee-2` `elapsedMs 12742` `PONG-C26A`、`runs.bot ["done",1,…]`（1 次 dispatch，与 attempt 1 相符）、`ASSERTIONS all passed` / `EXIT 0`（12.74 s 换算一致）。`VERIFICATION.md:1644-1646` 三处行号已改成断言文本并注明漂移；M1 `:1579`、M3 `:1578` 与 `git show HEAD` 对得上。`cargo test -p musedesk-desktop --offline` 实测 **15 passed**；`node rust/scripts/extract_fences_smoke.mjs` 实测 **26 passed, 0 failed**。N2 / N3 对照实验推演成立（N2 挪到 `match` 之后旧 `i_other < i_stall` 仍过、只有新上界红；N3 退回旧分支 base4 左 `Some("pre-boom")` 右 `Some("pre-boom；补拍：late-boom")`）。build 26 的 35.24 s → 30.66 s 重编合理（仅桌面 crate 小改动 + 重链；`let mut stall_at` 未改会触发 `unused_mut`，去掉后无警告，与本轮 `cargo test` 编译无警告一致）。
+
+### 低（新发现，均不阻塞）
+
+1. **恒真项 `i_ok_arm < i_other` 未删，文档却写「换成 / replaced」** — `bot_cmds.rs:1607` 仍是 `assert!(i_ok_arm < i_other && i_other < i_stall, …)`（`i_ok_arm < i_other` 由 match 臂序 / 编译器兜底，恒真）。rev37 低 3 的方向与 `VERIFICATION.md:1662` 都写「去恒真项」，`VERIFICATION.md:1646` 写「该断言 P8.21 已换成上界断言」、`rust/README.md:1170-1171` 写「P8.21 replaced the last one」、`:1181-1182` 写「instead of the trivially-true arm order」，实际是**新增**上界断言、旧断言原样保留。功能无影响，只是文档与源码不符。
+2. **N1 对照实验在最终源码上不能按字面复现** — `stall_at` 已是不可变 `let stall_at`（`bot_cmds.rs:807`），照 `VERIFICATION.md:1673`「把 `stall_at = now + 30 s;` 死赋值加回补发块」会先撞 `E0384`（cannot assign twice to immutable variable）编译失败，而不是 `cold_start…` 的 `src.contains(…)` 断言失败；须同时恢复 `let mut stall_at`（或注明该实验是在去掉 `mut` 之前跑的）。
+3. **M2 行号仍自相矛盾** — `VERIFICATION.md:1645` 写「当时行号 :1596，rev37 低 1 指出 `if bubbles.ok {` 断言实为 :1600」；`git show HEAD:rust/apps/desktop/src/bot_cmds.rs | grep -n` 显示该断言在 HEAD 就是 `:1600`（`:1596` 是别的断言），「当时行号 :1596」本身是误记，建议改成「原文误记 :1596，实为 :1600」。
+4. **`matches("stall_at = ").count() == 1` 仍是全文件子串计数，且结构断言把注释钉进测试** — `bot_cmds.rs:1630` 若以后注释 / 文档字符串里出现 `stall_at = ` 会误红（与 rev37 低 2 同类，范围更窄）；`:1621-1629` 的块断言末尾依赖注释 `// no stall_at reset`（`:878`），改写注释也会红。语义侧有 `:1590-1595` 纯函数断言 + `:1597` helper 表达式 + `:1616` 实参断言兜底，够用。
+5. **build 26 的 `35.24 s` / `30.66 s` / PID `5084` / CDP `49650` 在 `verify-shell/` 无留档** — 目录里只有 `run20.b26.A.log` / `run21.b26.out` / `run24.b26.700.log`，与 rev37 低 6 同一惯例（控制台数字），仅提示。
+
+### 其它核查结果（相符，无问题）
+
+- `cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` 实测 **15 passed**（0 failed，含 `cold_start_wait_and_stall_resend_are_wired_into_the_turn`、`late_stamp_pass_merges_keys_and_recovers_a_failed_snapshot`）；无源码警告（只有 `~/.cargo/config` 弃用提示）。
+- `node rust/scripts/extract_fences_smoke.mjs` 实测 **26 passed, 0 failed, 26 total**，exit 0。
+- `git diff --check` 无输出（exit 0）；行尾：`bot_cmds.rs` CR=0 / LF=1650（纯 LF），`REVIEW.md` CR=0，`VERIFICATION.md` 1721/1721、`rust/README.md` 1333/1333（纯 CRLF）；工作区只有 `VERIFICATION.md` / `rust/README.md` / `rust/apps/desktop/src/bot_cmds.rs` 三个文件被改（`REVIEW.md` 为本轮追加）。
+- rev37 六条低逐条落实：低 1 → 行号改断言文本（`VERIFICATION.md:1644-1646`、`rust/README.md:1169-1171`，残留见低 3）；低 2 → `!contains("resends = …")` 已删（全文件 `resends` 只剩 3 处测试文案 / 注释），换成块结构 + `matches` 计数（残留见低 4）；低 3 → 上界断言已加（残留见低 1）；低 4 → `attempts` 改名 + 死赋值删除 + `let stall_at`（`:700-712`、`:807`、`:878-879`）；低 5 → `absorb_late_bubbles` 拼接 + base4（`:666-675`、`:1513-1532`）；低 6 → 惯例不变（见低 5）。
+
+### 主线程处理（rev38 之后，commit 前）
+
+rev38 判 PASS（高 0 / 中 0 / 低 5）。只改了文档（不动源码、不重编），逐条：
+
+- **低 1（文档说「换成上界」但 `i_ok_arm < i_other && i_other < i_stall` 还在，`VERIFICATION` / README 写成 replaced）— 已改文档**：`VERIFICATION.md` 第二十三轮段改成「新增位置上界断言；旧的手臂顺序断言仍保留，rev38 低 1 指出恒真、本轮没删」，`rust/README.md` 的 Twenty-third pass 段与 `### Next (P7+)` 段同步改成「also pins … the arm-order assertion stays … replaces the global negative assertion with positive block checks」。恒真断言本身留到下一轮删。
+- **低 2（N1 对照实验在最终源码上会先 `E0384`）— 已改文档**：`VERIFICATION.md` N1 条注明该实验是在 `let mut stall_at` 还在时做的，在最终源码上要同时加回 `mut` 才会走到断言失败。
+- **低 3（M2 行号自相矛盾：写「当时 :1596」又写「实为 :1600」）— 已改文档**：改成「当时记的行号 :1596 不准：HEAD 上 `if bubbles.ok {` 断言在 :1600，rev37 低 1 指出」。
+- **低 4（`matches("stall_at = ")` 仍是全文件子串计数、结构断言把注释 `// no stall_at reset` 钉进测试）— 不改，入档**：与 rev37 低 2 同类、范围更窄；下一轮把结构断言截到注释前（只钉 `resend_failed += 1;
+                    }
+`），`stall_at = ` 计数换成「补发块内没有 `stall_at =`」的局部检查。
+- **低 5（build 26 的 35.24 s / 30.66 s / PID 5084 / CDP 49650 在 `verify-shell/` 无留档）— 不改，入档**：与 rev37 低 6 同一惯例（构建时间/PID 只在控制台）。
+
+本轮未改源码 / 未重编：rev38 核实的构建仍是第 26 次构建（35.24 s + 去 `mut` 后 30.66 s 重编、无警告，PID 5084，CDP 49650，`musedesk-desktop` 15 passed，smoke 26/26，mock `run21` / `run24 late=700` 绿，真站 `run20` muse-A `proj-1a28d6775ee-2` 12742 ms attempt 1 `PONG-C26A`）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。

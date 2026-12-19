@@ -1166,11 +1166,30 @@ prints `；气泡快照失败：{e}` (which therefore never sits next to `；发
 The test pins the resend block inside the `other` arm (`i_ok_arm < i_other < i_stall`) and the new
 argument / counter / diagnostic strings. Counterfactuals: feeding only `resend_ok`, collapsing the two
 snapshot-failure branches back into one, and moving the resend block into the `Ok(true)` arm each make
-`cold_start_wait_and_stall_resend_are_wired_into_the_turn` fail (`:1579`, `:1596`, `:1578`); restored
+`cold_start_wait_and_stall_resend_are_wired_into_the_turn` fail (assertion texts: the `stall_resend_due(`
+argument check, the `if bubbles.ok {` check, and `i_ok_arm < i_other && i_other < i_stall` — line numbers
+from that build; P8.21 replaced the last one); restored
 → `musedesk-desktop` 15 passed, `git diff --check` clean. Build 25 (49.24 s, PID 21772, CDP 55811):
 mock `run21` and `run24 late=700` green; live `run20` muse-A `proj-1a28d5ae4ca-2` 11.74 s attempt 1
 `PONG-C25A`. Still open: the stall resend has still never fired on the live site, and the new
 diagnostic branches (`补拍失败`, `停滞补发失败`) are covered by source assertions + counterfactuals only.
+
+Twenty-third pass (P8.21 — the rev37 lows). `stall_resend_due`'s first parameter is now `attempts`
+(attempts so far, failed ones included); the dead `stall_at = now + 30 s;` reset inside the resend block
+is gone and `stall_at` is no longer `mut` (no `unused_mut` warning); `absorb_late_bubbles` keeps both
+errors when both passes fail (`气泡快照失败：{pre}；补拍：{late}`) instead of dropping the late one. The
+test now **also** pins the resend block's **upper** bound (`candidate = current; … stable = 0; } if
+stall_resend_`) — the earlier arm-order assertion `i_ok_arm < i_other && i_other < i_stall` stays — and
+replaces the global negative `!contains("resends =
+REPLY_STALL_MAX_RESENDS;")` with positive assertions (the `if inject_message(…) { resend_ok += 1; } else
+{ resend_failed += 1; }` block plus `matches("stall_at = ") == 1`), and the absorb test gains a
+double-failure case (`pre-boom；补拍：late-boom`). Counterfactuals: re-adding the `stall_at` reset,
+moving the resend block out of the `other` arm, and restoring the drop-late-err branch each fail the
+suite; restored → `musedesk-desktop` 15 passed, smoke 26/26, `git diff --check` clean. Build 26
+(35.24 s + 30.66 s rebuild after dropping `mut`, warning-free; PID 5084, CDP 49650): mock `run21` and
+`run24 late=700` green; live `run20` muse-A `proj-1a28d6775ee-2` 12.74 s attempt 1 `PONG-C26A`. Still
+open: the stall resend has still never fired live, and the new double-failure wording is covered by the
+unit test only.
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
@@ -1242,6 +1261,11 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `resend_failed` (attempt count feeds `stall_resend_due`, so a failed re-injection also spends the
   shot), names `补拍失败` vs `气泡快照失败` by origin, and pins the resend block to the `other` arm;
   build 25: mock `run21` / `run24 late=700` green, live muse-A `proj-1a28d5ae4ca-2` 11.74 s `PONG-C25A`.
+  The Twenty-third pass renames the helper parameter to `attempts`, drops the dead `stall_at` reset
+  (`let stall_at`, no warning), keeps both snapshot errors on double failure, adds an upper-bound
+  position check (the trivially-true arm-order assertion stays) and replaces the global negative
+  assertion with positive block checks;
+  build 26: mock `run21` / `run24 late=700` green, live muse-A `proj-1a28d6775ee-2` 12.74 s `PONG-C26A`.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble
