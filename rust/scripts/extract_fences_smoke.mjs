@@ -261,10 +261,11 @@ const TEST_SRC = `(async () => {
   const got14 = run(SHORT_REPLY);
   check("short_reply_outside_overlay_is_kept", got14 === "PONG", JSON.stringify(got14));
 
-  // 17-20) P8.15 bubble-identity guard: the extractor tags the element it read with
-  // data-muse-pick, the pre-send snapshot stamps every bubble with data-muse-seen=<token>,
-  // and the guard probe reports fresh only when the picked element is unstamped.
-  const mkGuard = (seq) => GUARD.replace("__TOKEN__", '"tok1"').replace("__SEQ__", String(seq));
+  // 17-22) P8.15 bubble-identity guard: the extractor tags the element it read with
+  // data-muse-pick, the pre-send snapshot stamps every bubble with data-muse-seen=<token> and
+  // records its content hash in data-muse-h, and the guard probe reports fresh only when the
+  // picked element is unstamped or the stamped owner was rewritten in place.
+  const mkGuard = (seq) => GUARD.replace("__MAX_LEN__", "32000").replace("__TOKEN__", '"tok1"').replace("__SEQ__", String(seq));
   const mkBase = () => BASE.replace("__MAX_LEN__", "32000").replace("__TOKEN__", '"tok1"');
   const BUB = (id, txt, extra) =>
     '<div class="hatch-agent-bubble-bg" id="' + id + '" style="margin:10px;padding:8px;width:300px;background:#eee;' + (extra || "") + '">' + txt + '</div>';
@@ -301,6 +302,32 @@ const TEST_SRC = `(async () => {
   wrap.setAttribute("data-muse-pick", "4242");
   const g20 = eval(mkGuard(4242));
   check("guard_ignores_hidden_stamped_descendant", g20.fresh === true && g20.picked === true, JSON.stringify(g20));
+
+  // 21) the answer is written into the bubble that was stamped before the send: the stamped
+  //     owner's content hash no longer matches, so the guard reports fresh (escape hatch for an
+  //     in-place update; a text comparison against the extractor output would have failed here
+  //     because withFences re-inserts the \`\`\`diff fence that innerText drops)
+  stage.innerHTML = BUB("old", "OLD-REPLY");
+  eval(mkBase());
+  document.getElementById("old").textContent = "NEW-ANSWER";
+  const got21 = run(stage.innerHTML);
+  const g21 = eval(mkGuard(window.__musePick));
+  check(
+    "guard_fresh_when_the_stamped_bubble_is_rewritten_in_place",
+    got21 === "NEW-ANSWER" && g21.fresh === true && g21.picked === true,
+    JSON.stringify({ got21, g21 })
+  );
+
+  // 22) a stamp without a content hash (older stamp / attribute lost) stays stale
+  stage.innerHTML = BUB("old", "OLD-REPLY");
+  document.getElementById("old").setAttribute("data-muse-seen", "tok1");
+  const got22 = run(stage.innerHTML);
+  const g22 = eval(mkGuard(window.__musePick));
+  check(
+    "guard_stale_for_a_stamp_without_a_hash",
+    got22 === "OLD-REPLY" && g22.fresh === false && g22.picked === true,
+    JSON.stringify({ got22, g22 })
+  );
 
   return out;
 })()`;

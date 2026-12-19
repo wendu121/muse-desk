@@ -971,8 +971,49 @@ muse-B diff probe (8.77 s, attempt 1, non-null diff), plus mock `run21` (`proj-1
 reproduced; when the pre-send snapshot fails `keys` is empty so only `current == baseline`
 remains; the guard matches stamps by this round's token, so a node that carries an older
 stamp but was skipped by this round's snapshot — only a BUTTON or a container holding an
-input — would read as fresh) and the ~316 ms tail after `streaming=false` is still only covered by the two equal
-polls.
+input — would read as fresh); the ~316 ms tail after `streaming=false` is only covered by the equal-poll rule (3.0 s of
+silence with two polls; the Eighteenth pass raises that to 4.5 s for turns that saw the
+streaming flag).
+
+Eighteenth pass (P8.16 — snapshot retry, per-bubble content hash escape hatch, one extra
+settle poll after streaming). Closes the three gaps rev30 left in the Seventeenth pass.
+`BubbleBaseline` now carries `count` and `err`; `mark_assistant_bubbles` retries once with the
+same token after `REPLY_SNAPSHOT_RETRY_MS` (400 ms) and a snapshot that still fails leaves
+`气泡快照失败（已重试 1 次）：<err>` in the timeout message (a good snapshot reports
+`发送前气泡 <n> 个`); `count` is diagnostics only and never accepts a reply. The "answer written
+into a stamped bubble" escape hatch is a per-bubble content hash instead of a text comparison:
+the snapshot also writes `data-muse-h = fnv1a32(key(innerText) + '\u0001' + key(textContent))`
+on every bubble, and `BUBBLE_GUARD_TEMPLATE` recomputes it on the stamp owner (`el.closest(SEL)`
+or the first visible stamped descendant) — unchanged means the old bubble (stale), changed means
+an in-place rewrite (fresh), and a stamp with no hash stays stale. Both sides hash the same DOM
+properties, so the ```diff fence `withFences` rebuilds cannot skew the result (a key comparison
+against the extractor output read the fenced old bubble as new on build 14). `bubble_guard_script`
+takes `max_chars` so the hash clip matches the snapshot. The poll tracks `need_stable`: 2 equal
+reads as before, but 3 (`REPLY_STABLE_POLLS + 1`) once the streaming flag was seen this turn, so
+the tail after `streaming=false` is covered up to 4.5 s of silence instead of 3.0 s (the settle
+window is `need_stable` poll intervals — the Sixteenth-pass "2 poll ticks / >=1.5 s" wording was
+one interval short) at the cost of one extra poll (+1.5 s) on streamed replies; mock pages (no
+streaming flag) and turns whose streaming window fell between two 1.5 s polls (muse-A on build
+17, ~0.68 s window) keep two polls.
+Tests: `musedesk-desktop` 11 passed (two new: `bubble_guard_parse_rejects_malformed_probe_output`,
+`bubble_snapshot_is_retried_once_and_reported_on_timeout`), `extract_fences_smoke.mjs` 22/22
+(two new fixtures: `guard_fresh_when_the_stamped_bubble_is_rewritten_in_place`,
+`guard_stale_for_a_stamp_without_a_hash`), runtime 0+23+13+4+26+13+10+0, `graph_flow` 35.
+Debug build 17 (1m 51s, PID 32752, main CDP 51282): mock `run21` `proj-1a28c9b4d22-0` 5.00 s,
+`run22` verbatim repeat 5.01 s / 4.96 s (both attempt 1, `CONST-R-REPLY`); live muse-A
+`proj-1a28c9c3282-5` 8.85 s (probe) and `proj-1a28c9c7066-6` 9.22 s (`run20`, `PONG-P89`);
+live muse-B `proj-1a28c9c9ebc-7` 11.79 s (`run20`, `PONG-B89`) and `proj-1a28c9ce8d9-8` 13.39 s
+(probe) — all attempt 1 with a non-null diff where the diff prompt ran; the extra poll shows on the
+muse-B probe (guard id at t+8.90 s, turn done at 13.39 s = +4.49 s ≈ 3 × 1.5 s), while on muse-A
+the ~0.68 s streaming window fell between two polls so `need_stable` stayed 2 (guard id at
+t+7.33 s, done at 8.85 s). Still open: both live probes still show `lastSeen` empty (old bubbles
+unmount with the side-chat switch), so the hash escape hatch is only proven by fixture 21 and
+never reproduced live; the hash treats ANY text change on a stamped bubble as fresh (copy-button
+labels, a markdown re-render) and `key()` strips whitespace and clips at 32 000 chars, so
+whitespace-only or over-long edits are invisible; a streaming window shorter than the poll
+interval is missed and keeps two polls; a snapshot that fails twice only adds a diagnostic (the
+weak `current == baseline` rule stays); a React remount still drops the stamps (inferred); B1
+unreproduced.
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
@@ -993,17 +1034,23 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   behaviour (compose click hides the bubbles; its header chip is no longer read as the reply).
   Still unrun on the live site: `bot_pool` / `merge_judge` / `subgraph` / concurrency /
   cancel.
-- **Reply guard is element-identity based** (Seventeenth pass): the pre-send snapshot stamps
+- **Reply guard is element-identity + content hash** (Seventeenth/Eighteenth pass): the pre-send snapshot stamps
   every assistant bubble (`data-muse-seen`) and the extractor tags the element it read
-  (`data-muse-pick`), so `reply_is_stale` only asks whether that element existed before the send
-  — a verbatim repeat of the previous answer is accepted (build 15: muse-A
+  (`data-muse-pick`), so `reply_is_stale` asks whether that element existed before the send and
+  whether its content hash changed since — a verbatim repeat of the previous answer is accepted (build 15: muse-A
   `proj-1a28c512089-1` 11.87 s, muse-B `proj-1a28c523742-4` 7.35 s, both attempt 1; build 16:
   muse-A `proj-1a28c65e027-3` 8.86 s, muse-B probe 8.77 s, and the mock verbatim-repeat proof
-  `run22` 4.97 s / 4.99 s on one account with a constant reply; build 14 timed out at 240 s,
-  `proj-1a28c495bc9-1`, evidenced by its event log). Still open: if React remounts
+  `run22` 4.97 s / 4.99 s on one account with a constant reply; build 17: `run22` 5.01 / 4.96 s,
+  muse-A `proj-1a28c9c3282-5` 8.85 s, muse-B `proj-1a28c9ce8d9-8` 13.39 s; build 14 timed out at
+  240 s, `proj-1a28c495bc9-1`, evidenced by its event log). Still open: if React remounts
   the message list the stamps go with the old nodes (inferred, not reproduced; the fallback then
   is the old text rule only when the guard probe itself fails), and `open_new_side_chat` still
-  has no asserted effect on muse.ai.
+  has no asserted effect on muse.ai. The Eighteenth pass adds: a snapshot retried once whose
+  failure and bubble count show up in the timeout message, a per-bubble content hash so a
+  stamped bubble whose text changed reads as fresh (in-place rewrite, fixture-only evidence; any
+  text change counts, including copy-button labels or a markdown re-render), and a third equal
+  read for turns that saw the streaming flag (4.5 s of silence instead of 3.0 s, +1.5 s
+  latency; a streaming window shorter than the 1.5 s poll can still be missed).
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble
   `PONG-B89` because the page had not rendered its bubbles when `before_bubbles` was
