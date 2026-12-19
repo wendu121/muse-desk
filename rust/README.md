@@ -1155,6 +1155,23 @@ counts growth of an already usable snapshot (a snapshot rescued by the late pass
 `run21` and `run24 late=700` green, live `run20` muse-A cold `proj-1a28d4ceedc-2` 107.06 s attempt 1
 `PONG-C24A`.
 
+Twenty-second pass (P8.20 — resend / timeout diagnostics cleanup, the rev36 lows). `resends` is split
+into `resend_ok` and `resend_failed`; `stall_resend_due(resend_ok + resend_failed, …)` is fed the
+attempt count (a failed re-injection also spends the single shot — the `resends = REPLY_STALL_MAX_RESENDS;`
+assignment is gone) and the timeout message prints `；停滞补发 {resend_ok} 次` / `；停滞补发失败
+{resend_failed} 次` only when non-zero, so both never appear together. `bubbles.err` is named by origin:
+a fine pre-send snapshot with a failed late pass prints `；补拍失败：{e}`, a failed pre-send snapshot
+prints `；气泡快照失败：{e}` (which therefore never sits next to `；发送前气泡 N 个`). The
+`REPLY_EMPTY_SNAPSHOT_MS` comment now says zero bubbles **or a failed snapshot** retrigger the retake.
+The test pins the resend block inside the `other` arm (`i_ok_arm < i_other < i_stall`) and the new
+argument / counter / diagnostic strings. Counterfactuals: feeding only `resend_ok`, collapsing the two
+snapshot-failure branches back into one, and moving the resend block into the `Ok(true)` arm each make
+`cold_start_wait_and_stall_resend_are_wired_into_the_turn` fail (`:1579`, `:1596`, `:1578`); restored
+→ `musedesk-desktop` 15 passed, `git diff --check` clean. Build 25 (49.24 s, PID 21772, CDP 55811):
+mock `run21` and `run24 late=700` green; live `run20` muse-A `proj-1a28d5ae4ca-2` 11.74 s attempt 1
+`PONG-C25A`. Still open: the stall resend has still never fired on the live site, and the new
+diagnostic branches (`补拍失败`, `停滞补发失败`) are covered by source assertions + counterfactuals only.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1221,7 +1238,10 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   cold muse-B `proj-1a28d3ced80-1` 76.29 s (attempt 1 hit the 45 s wait); build 23 cold muse-A
   `proj-1a28d420c2d-0` 72.18 s attempt 1 (`PONG-C23A`) and switch-then-send
   `proj-1a28d434457-1` 10.28 s attempt 1 (`PONG-SW-A`, warm window so the 240 s stall did not
-  reproduce). The resend itself has never fired live.
+  reproduce). The resend itself has never fired live. The Twenty-second pass splits `resend_ok` /
+  `resend_failed` (attempt count feeds `stall_resend_due`, so a failed re-injection also spends the
+  shot), names `补拍失败` vs `气泡快照失败` by origin, and pins the resend block to the `other` arm;
+  build 25: mock `run21` / `run24 late=700` green, live muse-A `proj-1a28d5ae4ca-2` 11.74 s `PONG-C25A`.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble

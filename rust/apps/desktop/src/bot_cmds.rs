@@ -279,9 +279,10 @@ const REPLY_TICKS_PER_POLL: u32 = (REPLY_POLL_MS / REPLY_TICK_MS) as u32;
 const REPLY_STABLE_POLLS: u32 = 2;
 /// One retry for the pre-send bubble snapshot before giving up on the identity guard.
 const REPLY_SNAPSHOT_RETRY_MS: u64 = 400;
-/// Re-snapshot delays when the page reports zero assistant bubbles: right after an account
-/// switch (or a new side chat) the old bubbles may still be on their way into the DOM, so an
-/// empty snapshot is not proof of an empty page (B1). Waits 300 ms, then 500 ms, re-stamping.
+/// Re-snapshot delays when the page reports zero assistant bubbles **or the snapshot fails
+/// outright** (`snapshot_needs_retry` is `!(ok && count > 0)`): right after an account switch
+/// (or a new side chat) the old bubbles may still be on their way into the DOM, so an empty
+/// snapshot is not proof of an empty page (B1). Waits 300 ms, then 500 ms, re-stamping.
 const REPLY_EMPTY_SNAPSHOT_MS: [u64; 2] = [300, 500];
 /// Cold-start budget for the first composer wait of a turn. A hibernated or freshly created
 /// WebView2 on muse.ai can take tens of seconds before the composer mounts — and the first
@@ -793,7 +794,9 @@ async fn run_prompt_in_webview(
     let mut ticks_since_reply = 0u32;
     let mut err_ticks = 0u32;
     let mut saw_streaming = false;
-    let mut resends = 0u32;
+    // successful re-injections and failed ones are counted separately: `stall_resend_due` is fed
+    // their sum (attempts), and the timeout message reports each only when it is non-zero
+    let mut resend_ok = 0u32;
     let mut resend_failed = 0u32;
     let mut stall_at = tokio::time::Instant::now() + Duration::from_millis(REPLY_STALL_RESEND_MS);
     loop {
@@ -853,18 +856,18 @@ async fn run_prompt_in_webview(
                     stable = 0;
                 }
                 if stall_resend_due(
-                    resends,
+                    resend_ok + resend_failed,
                     is_muse_host(&account.url),
                     saw_streaming,
                     candidate.is_empty(),
                     tokio::time::Instant::now() >= stall_at,
                 ) {
+                    // one shot either way: a failed re-injection also spends the attempt budget,
+                    // because `resend_ok + resend_failed` becomes 1 and the helper turns false
                     if inject_message(&win, &prompt, true).await {
-                        resends += 1;
+                        resend_ok += 1;
                     } else {
-                        // a failed re-injection is not retried: give up the one shot and say so
                         resend_failed += 1;
-                        resends = REPLY_STALL_MAX_RESENDS;
                     }
                     stall_at = tokio::time::Instant::now() + Duration::from_millis(REPLY_STALL_RESEND_MS);
                 }
@@ -876,8 +879,15 @@ async fn run_prompt_in_webview(
         if let Some(e) = &probe_err {
             suffix.push_str(&format!("；流式探针失败：{e}"));
         }
+        // `bubbles.err` holds the pre-send error when the snapshot failed, and the late-pass
+        // error when the pre-send snapshot was fine but the post-send pass failed — name them
+        // differently so "气泡快照失败" never sits next to "发送前气泡 N 个"
         if let Some(e) = &bubbles.err {
-            suffix.push_str(&format!("；气泡快照失败：{e}"));
+            if bubbles.ok {
+                suffix.push_str(&format!("；补拍失败：{e}"));
+            } else {
+                suffix.push_str(&format!("；气泡快照失败：{e}"));
+            }
         }
         if bubbles.ok {
             suffix.push_str(&format!("；发送前气泡 {} 个", bubbles.count));
@@ -891,8 +901,8 @@ async fn run_prompt_in_webview(
         if late_rescued {
             suffix.push_str("；补拍救回气泡快照");
         }
-        if resends > 0 {
-            suffix.push_str(&format!("；停滞补发 {resends} 次"));
+        if resend_ok > 0 {
+            suffix.push_str(&format!("；停滞补发 {resend_ok} 次"));
         }
         if resend_failed > 0 {
             suffix.push_str(&format!("；停滞补发失败 {resend_failed} 次"));
@@ -1547,10 +1557,10 @@ mod tests {
         assert_eq!(FIRST_COMPOSER_TIMEOUT_MS, 90_000);
         assert_eq!(REPLY_STALL_RESEND_MS, 30_000);
         assert_eq!(REPLY_STALL_MAX_RESENDS, 1);
-        // the stall decision itself: one resend, muse only, never after the streaming flag was
+        // the stall decision itself: one attempt, muse only, never after the streaming flag was
         // seen, never once a non-stale reply was read, only after the stall window
         assert!(stall_resend_due(0, true, false, true, true), "a quiet muse turn resends after 30 s");
-        assert!(!stall_resend_due(1, true, false, true, true), "only one resend");
+        assert!(!stall_resend_due(1, true, false, true, true), "only one resend attempt");
         assert!(!stall_resend_due(0, false, false, true, true), "mock hosts never resend");
         assert!(!stall_resend_due(0, true, true, true, true), "a streaming turn is alive");
         assert!(!stall_resend_due(0, true, false, false, true), "a reply was already read");
@@ -1558,26 +1568,37 @@ mod tests {
         let src = include_str!("bot_cmds.rs");
         assert!(src.contains(concat!("if !wait_for_composer(&win, FIRST_COMPOSER_", "TIMEOUT_MS).await {")));
         assert!(!src.contains(concat!("wait_for_composer(&win, HANDOFF_COMPOSER_", "TIMEOUT_MS)")));
-        // the stall watchdog only runs after the send and feeds the helper the real turn state
+        // the stall watchdog runs after the send, inside the `other` arm (the only place the
+        // full reply read happens), and feeds the helper the real turn state
         let i_inject = src.find(concat!("if !inject_message(&win, &prompt, ", "true).await {")).unwrap();
+        let i_other = src.find(concat!("other => {", "\n                if let Err(e) = other {")).unwrap();
         let i_stall = src.find(concat!("if stall_resend_", "due(")).unwrap();
+        let i_ok_arm = src.find(concat!("Ok(true) => {", "\n                // Still writing")).unwrap();
         assert!(i_inject < i_stall, "the stall resend must run after the first send");
+        assert!(i_ok_arm < i_other && i_other < i_stall, "the stall resend must sit inside the other arm");
+        assert!(src.contains(concat!("stall_resend_due(", "\n                    resend_ok + resend_failed,")));
         assert!(src.contains(concat!("is_muse_host(&account.url),", "\n                    saw_streaming,")));
         assert!(src.contains(concat!("candidate.is_empty(),", "\n                    tokio::time::Instant::now() >= stall_at,")));
         assert!(src.contains(concat!("if inject_message(&win, &prompt, ", "true).await {")));
-        assert!(src.contains(concat!("resends", " += 1;")));
+        // success and failure are counted apart; both spend the one attempt (`resend_ok +
+        // resend_failed` is what the helper sees, so a failed injection is not retried)
+        assert!(src.contains(concat!("resend_ok", " += 1;")));
         assert!(src.contains(concat!("resend_failed", " += 1;")));
+        assert!(!src.contains(concat!("resends", " = REPLY_STALL_MAX_RESENDS;")));
         // Ok(true) arm marks saw_streaming (once) before it defers the full read
-        let i_stream = src.find(concat!("Ok(true) => {", "\n                // Still writing")).unwrap();
+        let i_stream = i_ok_arm;
         let i_flag = src.find(concat!("saw_streaming", " = true;")).unwrap();
         let i_need = src.find(concat!("need_stable = REPLY_STABLE_POLLS + ", "1;")).unwrap();
         assert!(i_stream < i_flag && i_flag < i_need, "saw_streaming is set first in the Ok(true) arm");
         assert_eq!(src.matches(concat!("saw_streaming", " = true;")).count(), 1);
-        // diagnostics: snapshot wording fixed, late-pass growth / rescue and resends reported
+        // diagnostics: snapshot wording fixed, late-pass growth / rescue / failure and resends
+        // reported separately ("气泡快照失败" never sits next to "发送前气泡 N 个")
         assert!(src.contains(concat!("；补拍新增 {", "late_added} 个气泡")));
         assert!(src.contains(concat!("；补拍救回气泡", "快照")));
-        assert!(src.contains(concat!("；停滞补发 {", "resends} 次")));
+        assert!(src.contains(concat!("；停滞补发 {", "resend_ok} 次")));
         assert!(src.contains(concat!("；停滞补发失败 {", "resend_failed} 次")));
+        assert!(src.contains(concat!("if bubbles.ok {", "\n                suffix.push_str(&format!(\"；补拍失败：{e}\"));")));
+        assert!(src.contains(concat!("} else {", "\n                suffix.push_str(&format!(\"；气泡快照失败：{e}\"));")));
         assert!(!src.contains(concat!("气泡快照失败（已重试 1 次）", "：{e}")));
     }
 

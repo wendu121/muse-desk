@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev36: p8.19-cold-composer-90s-stall-resend) -->
+<!-- reviewed-by: independent-subagent (rev37: p8.20-resend-diag-cleanup) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2263,3 +2263,45 @@ rev36 判 PASS（高 0 / 中 0 / 低 4）。四条低均不改代码，入档为
     }` 之前，或断言它在 `candidate = current;` 之后、`Ok(true)` 臂的 `ticks_since_reply = 0;` 之后）。
 
 本轮不改源码 / 不重编：rev36 核实的构建仍是第 24 次构建（37.94 s，PID 38040，CDP 62454，`musedesk-desktop` 15 passed，mock `run21` 5.897 s / `run24 late=700` 4.986 s，真站 `run20` muse-A 冷窗 `proj-1a28d4ceedc-2` 107064 ms attempt 1 `PONG-C24A`）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。
+
+## § rev37
+
+结论：**PASS**（高 0 / 中 0 / 低 6）。rev36 四条低（1 `resends` 双报、2 失败即放弃无断言、3 `气泡快照失败` 与 `发送前气泡 N 个` 同现、4 补发块位置无约束）逐条落实，未引入高/中。
+
+### 逐条核对
+
+- **语义：失败后不再补发 — 成立**。闸是 `resends < REPLY_STALL_MAX_RESENDS`（`bot_cmds.rs:705`，MAX=1 `:298`），调用点喂 `resend_ok + resend_failed`（`:858-864`）；闸只在和为 0 时开，任一路 +1 后和恒为 1，所以失败分支 `resend_failed += 1;`（`:870`）之后 helper 恒 false，`resends = REPLY_STALL_MAX_RESENDS;` 已删（全文件 `src.count` = 0）。两变量各只会被加一次，和 ∈ {0,1}，u32 无溢出。`stall_at` 在补发后仍重设（`:872`）是死赋值但无害。诊断两句互斥由闸保证（同一时刻至多一个非零）：`:904-909` 各自 `> 0` 才输出。
+- **语义：`bubbles.err` 拆名 — 自洽**。`bubbles` 在补拍后不再被改写（`bubbles =` 只在 `:745` / `:756`）；`ok == true && err.is_some()` 的唯一来源是 `absorb_late_bubbles` 在 `!late.ok` 且 `base.ok` 时挂 `base.err`（`:666-670`）→ `:885-890` 打 `；补拍失败：{e}` 并配 `；发送前气泡 N 个`（`:892-894`），不矛盾；`!ok` 时不打气泡数、只打 `；气泡快照失败：{e}`。补拍成功会清 err（`:672-673`）并置 `late_rescued`（`:779-781`），此时 err=None、输出 `；补拍救回气泡快照`（`:901-903`），与「失败才留 err」一致。`气泡快照失败` 全仓只有 `:889` 一个输出点（`grep -rn` 除测试/注释外仅命中 `bot_cmds.rs:889`），没有第二条路径。
+- **测试 — 绑真实源码且能挡变异**。`include_str!("bot_cmds.rs")`（`:1568`）；新增 needle 各只命中 1 次：`other => {\n                if let Err(e) = other {`、`Ok(true) => {\n                // Still writing`、`stall_resend_due(\n                    resend_ok + resend_failed,`、`if bubbles.ok {\n                suffix.push_str(&format!("；补拍失败：{e}"));`、`} else {\n                suffix.push_str(&format!("；气泡快照失败：{e}"));`。`i_ok_arm < i_other < i_stall`（`:1578`）确实挡得住把补发块挪进 `Ok(true)` 臂（挪进去后首个 `if stall_resend_due(` 落在 `i_other` 之前，必红）。`!src.contains("resends = REPLY_STALL_MAX_RESENDS;")`（`:1587`）当前不误伤：全文件该串 0 次，测试自身用 `concat!` 拆串所以不自匹配。
+- **文档 — 数字与留档一致**：`run21.b25.out` `elapsedMs 6188`、`ASSERTIONS all passed` / `EXIT 0`；`run24.b25.700.log` `7065` `LATE-REPLY` 同上；`run20.b25.A.log` `proj-1a28d5ae4ca-2` `11742` ms `PONG-C25A`、`runs.bot ["done",1,…]`（1 次 dispatch，与「attempt 1」相符）、`ASSERTIONS all passed` / `EXIT 0`（11.74 s 换算一致）。「未实测」标注诚实：`VERIFICATION.md:1657-1658` 与 `rust/README.md:1171-1173` 都写明真站未触发停滞补发、新诊断分支只有源码断言 + 对照实验。
+
+### 低（新发现，均不阻塞）
+
+1. **对照实验 M2 的行号对不上现源码** — `VERIFICATION.md:1645` 与 `rust/README.md:1167-1169` 都写 M2 失败在 `:1596`，但 `src.contains(concat!("if bubbles.ok {", …))` 这条断言现在在 `bot_cmds.rs:1600`（`:1596` 是 `；补拍新增` 那条）。M1 `:1579`、M3 `:1578` 与源码一致。对照实验本身可复现（压回单句后 `:1600` / `:1601` 都会红），只是引用了编辑中途的旧行号。
+2. **`!contains("resends = REPLY_STALL_MAX_RESENDS;")` 是整文件负向子串** — 只查「旧写法不在」，将来注释里引用这句旧代码（例如写「不再有 `resends = REPLY_STALL_MAX_RESENDS;`」）就会误红。语义侧有 `:1579` 实参断言与 `:1563` 的 `stall_resend_due(1, …) == false` 兜着，够用，但这条断言本身脆。
+3. **`i_ok_arm < i_other < i_stall` 只有单边界** — 只保证补发块在 `other` 臂之后，不保证它还在 `other` 臂内：整块挪到 `match` 之后、`loop` 尾仍全绿（那时每个 tick 都过闸，`saw_streaming` 闸还在所以流式期不补发，但会和 `REPLY_TICKS_PER_POLL` 的 `continue` 错位）。`i_ok_arm < i_other` 本身是 match 臂序的恒真项。
+4. **`stall_at` 重设成了双分支死赋值 + helper 形参名残留** — 闸永不重开，`:872` 的 `stall_at = now + 30s` 两条路径都读不到；`stall_resend_due(resends, …)`（`:699`）的形参名与 `:695` 的注释「no resend left」语义已从「剩余发数」变成「尝试次数」，可读性残留。
+5. **双失败时补拍的 err 被丢弃，输出端无从得知补拍也失败** — `absorb_late_bubbles`（`:667-670`）在 `base.err.is_some()` 时保留先到的 pre-send err、丢掉 late err；于是「发送前失败 + 补拍也失败」只打 `；气泡快照失败：{e_pre}`，`；补拍失败` 只在发送前快照成功时出现。`:882-884` 的注释承认了这个优先级，但 `VERIFICATION.md:1638` / `rust/README.md:1162-1165` 把「补拍失败」写成通用输出，没写这半边。
+6. **build 25 的 `49.24 s` / PID `21772` / CDP `55811` 在 `verify-shell/` 无留档** — 目录里只有 `run20.b25.A.log` / `run21.b25.out` / `run24.b25.700.log`，与前几轮 PID/CDP 同一惯例（控制台数字），仅提示。
+
+### 其它核查结果（相符，无问题）
+
+- `cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` 实测 **15 passed**（0 failed，含 `cold_start_wait_and_stall_resend_are_wired_into_the_turn`）；编译无源码警告（只有 `~/.cargo/config` 弃用提示）。
+- `git diff --check` 无输出（exit 0）；行尾：`bot_cmds.rs` CR=0 / LF=1605，`REVIEW.md` CR=0，`VERIFICATION.md` 1692/1692、`rust/README.md` 1311/1311（纯 CRLF）；工作区只有 `REVIEW.md` / `VERIFICATION.md` / `rust/README.md` / `rust/apps/desktop/src/bot_cmds.rs` 四个文件被改。
+- 实参断言 `:1579` 与 `:1580-1581`（`is_muse_host(&account.url),` / `saw_streaming,` / `candidate.is_empty(),` / `tokio::time::Instant::now() >= stall_at,`）与源码 `:858-864` 逐字符一致（各命中 1 次）；`:1585-1586` 两个 `+= 1;` 各命中 1 次（在 `:868` / `:870`）。
+- `bubble_snapshot_is_retried_once_and_reported_on_timeout`（`:1366`）仍查 `气泡快照失败：{e}`，由 else 分支满足，未因拆名失效；`absorb_late_bubbles` 未改，`late_stamp_pass_merges_keys_and_recovers_a_failed_snapshot` 仍绿。
+- `snapshot_needs_retry`（`:604-606`）为 `!(b.ok && b.count > 0)`，与 `REPLY_EMPTY_SNAPSHOT_MS` 注释（`:282-286`）的新措辞一致；`REPLY_EMPTY_SNAPSHOT_MS` 循环 `:751-758` 在 `!snapshot_needs_retry` 时 break，与注释「失败也重拍」相符。
+- rev36 四条低逐条落实：低 1 → `:904-909` 两句各自非零才打；低 2 → `:1587` + `:858-859` 实参断言；低 3 → `:885-890` 按 `bubbles.ok` 拆名；低 4 → `:1578` 位置断言。
+
+### 主线程处理（rev37 之后，commit 前）
+
+rev37 判 PASS（高 0 / 中 0 / 低 6）。六条低都不改代码，入档为下一轮候选（PASS 后不再起构建，免得改了源码又要复审）：
+
+- **低 1（M2 对照实验行号过期：文档写 `:1596`，`if bubbles.ok {` 断言现在在 `:1600`）** — 不改，入档：下一轮顺手把两处 `:1596` 改成 `:1600`（或干脆不写行号，只写断言文本）。
+- **低 2（`!src.contains("resends = REPLY_STALL_MAX_RESENDS;")` 是对全文件做负向子串检查，以后注释引用旧代码会误报）** — 不改，入档：下一轮换成更窄的断言（例如断言 `stall_resend_due(` 的实参是 `resend_ok + resend_failed,`，语义侧已有 `:1579` 与纯函数断言兜底）。
+- **低 3（`i_ok_arm < i_other < i_stall` 只设单侧边界，挪到 `match` 之后仍全绿；`i_ok_arm < i_other` 是恒真项）** — 不改，入档：下一轮补上界（断言补发块在 `other` 臂的闭合 `}\n            }\n        }` 之前，或断言 `other` 臂末尾 `candidate = current;` 之后到 `if stall_resend_due(` 之间只剩 `stable = 0; }` 之类的固定尾巴），并去掉恒真项。
+- **低 4（`stall_at` 重设是两分支都失效的死赋值；helper 形参名 `resends` 与注释「no resend left」已从「剩余发数」变成「尝试次数」）** — 不改，入档：下一轮删掉 `stall_at = …` 那行、把形参改名 `attempts: u32`、注释改成 `attempts < REPLY_STALL_MAX_RESENDS`。
+- **低 5（发送前快照失败 + 补拍也失败时，`absorb_late_bubbles` 在 `base.err.is_some()` 时丢掉 late err，只打 `气泡快照失败：{e_pre}`）** — 不改，入档：文档里「`；补拍失败：{e}`」只在发送前快照成功时出现，下一轮要么在文档写明这半边，要么让 `absorb_late_bubbles` 把两条 err 拼起来（会动单测 `late_stamp_pass_merges_keys_and_recovers_a_failed_snapshot`）。
+- **低 6（build 25 的 49.24 s / PID 21772 / CDP 55811 在 `verify-shell/` 无留档，只有三份 run 日志）** — 不改，入档：与前几轮惯例一致（构建时间/PID 只在控制台）。
+
+本轮不改源码 / 不重编：rev37 核实的构建仍是第 25 次构建（49.24 s，PID 21772，CDP 55811，`musedesk-desktop` 15 passed，mock `run21` 6188 ms / `run24 late=700` 7065 ms，真站 `run20` muse-A `proj-1a28d5ae4ca-2` 11742 ms attempt 1 `PONG-C25A`）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。
