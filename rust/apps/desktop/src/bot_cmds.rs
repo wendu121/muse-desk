@@ -20,7 +20,7 @@ use musedesk_runtime::bots::{
 };
 use musedesk_runtime::executor::{Executor, NodeOutput, NodeRequest, NodeRunner};
 use musedesk_runtime::handoff::{
-    HANDOFF_COMPOSER_TIMEOUT_MS, SIDE_CHAT_COMPOSER_TIMEOUT_MS, SIDE_CHAT_SETTLE_MS,
+    SIDE_CHAT_COMPOSER_TIMEOUT_MS, SIDE_CHAT_SETTLE_MS,
 };
 use musedesk_runtime::projects::{
     create_project as proj_create, list_projects as proj_list, load_project as proj_load,
@@ -283,6 +283,18 @@ const REPLY_SNAPSHOT_RETRY_MS: u64 = 400;
 /// switch (or a new side chat) the old bubbles may still be on their way into the DOM, so an
 /// empty snapshot is not proof of an empty page (B1). Waits 300 ms, then 500 ms, re-stamping.
 const REPLY_EMPTY_SNAPSHOT_MS: [u64; 2] = [300, 500];
+/// Cold-start budget for the first composer wait of a turn. A hibernated or freshly created
+/// WebView2 on muse.ai can take tens of seconds before the composer mounts — and the first
+/// navigation can fail outright (`chrome-error://`) before a second one loads: measured on the
+/// live site, 15 s failed every cold turn, 45 s still failed when the first navigation timed out
+/// at ~36 s and the composer only appeared at 53.7 s. 90 s covers a failed navigation plus a
+/// reload inside a single attempt.
+const FIRST_COMPOSER_TIMEOUT_MS: u64 = 90_000;
+/// On muse.ai a send that yields neither the streaming flag nor a reply bubble for this long
+/// is treated as lost (composer still settling after a switch) and the prompt is injected once
+/// more. Only the last resend may still produce the answer; earlier sends are superseded.
+const REPLY_STALL_RESEND_MS: u64 = 30_000;
+const REPLY_STALL_MAX_RESENDS: u32 = 1;
 /// Upper bound for one node dispatch (an LLM answer can take minutes).
 const REPLY_TIMEOUT_MS: u64 = 240_000;
 /// The DOM extractor clips the reply at this many chars before it reaches the contract parser.
@@ -677,6 +689,21 @@ async fn read_bubble_guard(
     }
 }
 
+/// Whether a `muse.ai` turn that has shown no sign of life should re-inject the prompt once.
+///
+/// Pure so the decision can be tested without a webview: no resend left, muse host only, the
+/// streaming flag was never seen, no non-stale reply was ever read (`candidate` is empty — an
+/// empty read takes the stale branch and leaves it alone), and the stall window has elapsed.
+fn stall_resend_due(
+    resends: u32,
+    muse: bool,
+    saw_streaming: bool,
+    candidate_empty: bool,
+    past_stall: bool,
+) -> bool {
+    resends < REPLY_STALL_MAX_RESENDS && muse && !saw_streaming && candidate_empty && past_stall
+}
+
 async fn run_prompt_in_webview(
     app: AppHandle,
     account_id: String,
@@ -696,7 +723,7 @@ async fn run_prompt_in_webview(
 
     // Bring the account on stage (creates the webview if it was hibernated) and open a fresh chat.
     let win = activate_window(&app, &state, &account).await?;
-    if !wait_for_composer(&win, HANDOFF_COMPOSER_TIMEOUT_MS).await {
+    if !wait_for_composer(&win, FIRST_COMPOSER_TIMEOUT_MS).await {
         return Err(format!(
             "「{}」输入框加载超时，请确认已登录并处于对话页",
             account.name
@@ -737,9 +764,20 @@ async fn run_prompt_in_webview(
     // re-stamp is idempotent for already stamped bubbles and the pass is single-attempt (no
     // 400 ms retry window that could catch the real reply). Mock hosts skip it, so a 200 ms mock
     // reply can never be stamped.
+    let mut late_added = 0usize;
+    let mut late_rescued = false;
     if is_muse_host(&account.url) {
         let late = stamp_bubbles_once(&win, &bubbles.token).await;
+        let before_late = bubbles.count;
+        let pre_ok = bubbles.ok;
         absorb_late_bubbles(&mut bubbles, late);
+        if bubbles.ok && pre_ok && bubbles.count > before_late {
+            // only growth of an already usable snapshot is "new bubbles"; when the pre-send
+            // snapshot failed, `before_late` is just 0 and says nothing about growth
+            late_added = bubbles.count - before_late;
+        } else if bubbles.ok && !pre_ok {
+            late_rescued = true;
+        }
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(REPLY_TIMEOUT_MS);
@@ -754,6 +792,10 @@ async fn run_prompt_in_webview(
     // `ticks_since_reply`, an Err does not)
     let mut ticks_since_reply = 0u32;
     let mut err_ticks = 0u32;
+    let mut saw_streaming = false;
+    let mut resends = 0u32;
+    let mut resend_failed = 0u32;
+    let mut stall_at = tokio::time::Instant::now() + Duration::from_millis(REPLY_STALL_RESEND_MS);
     loop {
         tokio::time::sleep(Duration::from_millis(REPLY_TICK_MS)).await;
         // deadline first: no eval round-trip starts once the budget is gone
@@ -768,6 +810,7 @@ async fn run_prompt_in_webview(
                 // The flag is sampled every REPLY_TICK_MS, so a streaming window shorter than
                 // REPLY_POLL_MS still lands in this arm; the full reply read is then deferred a
                 // whole poll from here (same cadence as before, just aligned to the flag).
+                saw_streaming = true;
                 need_stable = REPLY_STABLE_POLLS + 1;
                 stable = 0;
                 candidate.clear();
@@ -809,6 +852,22 @@ async fn run_prompt_in_webview(
                     candidate_id = current_id;
                     stable = 0;
                 }
+                if stall_resend_due(
+                    resends,
+                    is_muse_host(&account.url),
+                    saw_streaming,
+                    candidate.is_empty(),
+                    tokio::time::Instant::now() >= stall_at,
+                ) {
+                    if inject_message(&win, &prompt, true).await {
+                        resends += 1;
+                    } else {
+                        // a failed re-injection is not retried: give up the one shot and say so
+                        resend_failed += 1;
+                        resends = REPLY_STALL_MAX_RESENDS;
+                    }
+                    stall_at = tokio::time::Instant::now() + Duration::from_millis(REPLY_STALL_RESEND_MS);
+                }
             }
         }
     }
@@ -818,13 +877,25 @@ async fn run_prompt_in_webview(
             suffix.push_str(&format!("；流式探针失败：{e}"));
         }
         if let Some(e) = &bubbles.err {
-            suffix.push_str(&format!("；气泡快照失败（已重试 1 次）：{e}"));
+            suffix.push_str(&format!("；气泡快照失败：{e}"));
         }
         if bubbles.ok {
             suffix.push_str(&format!("；发送前气泡 {} 个", bubbles.count));
         }
         if empty_retries > 0 {
             suffix.push_str(&format!("；空快照重拍 {empty_retries} 次"));
+        }
+        if late_added > 0 {
+            suffix.push_str(&format!("；补拍新增 {late_added} 个气泡"));
+        }
+        if late_rescued {
+            suffix.push_str("；补拍救回气泡快照");
+        }
+        if resends > 0 {
+            suffix.push_str(&format!("；停滞补发 {resends} 次"));
+        }
+        if resend_failed > 0 {
+            suffix.push_str(&format!("；停滞补发失败 {resend_failed} 次"));
         }
         Err(format!(
             "等待「{}」回复超时（{}s）{}",
@@ -1282,7 +1353,7 @@ mod tests {
         assert!(src.contains(concat!("stamp_bubbles_tries(win, &token, ", "2).await")));
         assert!(src.contains(concat!("Duration::from_millis(REPLY_SNAPSHOT", "_RETRY_MS)")));
         // a failed snapshot must leave a diagnostic in the timeout message, not vanish
-        assert!(src.contains(concat!("气泡快照失败（已重试 1 次）", "：{e}")));
+        assert!(src.contains(concat!("气泡快照失败", "：{e}")));
         assert!(src.contains(concat!("；发送前气泡 ", "{} 个")));
         // `count` / `err` are diagnostics only: the stale decision still takes keys + guard
         assert!(src.contains(concat!(
@@ -1469,4 +1540,45 @@ mod tests {
         assert!(src.contains(concat!("async fn stamp_bubbles_tries(", "\n    win: &tauri::WebviewWindow,")));
         assert!(src.contains(concat!("if attempt + 1 < tries {", "\n            tokio::time::sleep(Duration::from_millis(REPLY_SNAPSHOT_RETRY_MS)).await;")));
     }
+
+    #[test]
+    fn cold_start_wait_and_stall_resend_are_wired_into_the_turn() {
+        // first composer wait gets its own budget (cold WebView2 + muse.ai load)
+        assert_eq!(FIRST_COMPOSER_TIMEOUT_MS, 90_000);
+        assert_eq!(REPLY_STALL_RESEND_MS, 30_000);
+        assert_eq!(REPLY_STALL_MAX_RESENDS, 1);
+        // the stall decision itself: one resend, muse only, never after the streaming flag was
+        // seen, never once a non-stale reply was read, only after the stall window
+        assert!(stall_resend_due(0, true, false, true, true), "a quiet muse turn resends after 30 s");
+        assert!(!stall_resend_due(1, true, false, true, true), "only one resend");
+        assert!(!stall_resend_due(0, false, false, true, true), "mock hosts never resend");
+        assert!(!stall_resend_due(0, true, true, true, true), "a streaming turn is alive");
+        assert!(!stall_resend_due(0, true, false, false, true), "a reply was already read");
+        assert!(!stall_resend_due(0, true, false, true, false), "too early to resend");
+        let src = include_str!("bot_cmds.rs");
+        assert!(src.contains(concat!("if !wait_for_composer(&win, FIRST_COMPOSER_", "TIMEOUT_MS).await {")));
+        assert!(!src.contains(concat!("wait_for_composer(&win, HANDOFF_COMPOSER_", "TIMEOUT_MS)")));
+        // the stall watchdog only runs after the send and feeds the helper the real turn state
+        let i_inject = src.find(concat!("if !inject_message(&win, &prompt, ", "true).await {")).unwrap();
+        let i_stall = src.find(concat!("if stall_resend_", "due(")).unwrap();
+        assert!(i_inject < i_stall, "the stall resend must run after the first send");
+        assert!(src.contains(concat!("is_muse_host(&account.url),", "\n                    saw_streaming,")));
+        assert!(src.contains(concat!("candidate.is_empty(),", "\n                    tokio::time::Instant::now() >= stall_at,")));
+        assert!(src.contains(concat!("if inject_message(&win, &prompt, ", "true).await {")));
+        assert!(src.contains(concat!("resends", " += 1;")));
+        assert!(src.contains(concat!("resend_failed", " += 1;")));
+        // Ok(true) arm marks saw_streaming (once) before it defers the full read
+        let i_stream = src.find(concat!("Ok(true) => {", "\n                // Still writing")).unwrap();
+        let i_flag = src.find(concat!("saw_streaming", " = true;")).unwrap();
+        let i_need = src.find(concat!("need_stable = REPLY_STABLE_POLLS + ", "1;")).unwrap();
+        assert!(i_stream < i_flag && i_flag < i_need, "saw_streaming is set first in the Ok(true) arm");
+        assert_eq!(src.matches(concat!("saw_streaming", " = true;")).count(), 1);
+        // diagnostics: snapshot wording fixed, late-pass growth / rescue and resends reported
+        assert!(src.contains(concat!("；补拍新增 {", "late_added} 个气泡")));
+        assert!(src.contains(concat!("；补拍救回气泡", "快照")));
+        assert!(src.contains(concat!("；停滞补发 {", "resends} 次")));
+        assert!(src.contains(concat!("；停滞补发失败 {", "resend_failed} 次")));
+        assert!(!src.contains(concat!("气泡快照失败（已重试 1 次）", "：{e}")));
+    }
+
 }

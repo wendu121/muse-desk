@@ -1121,6 +1121,40 @@ cover a page still painting after a switch; the post-send pass was never observe
 turn (no diagnostics on success) and cannot run on mock hosts; a cold window can still blow the
 15 s composer wait (2 of 3 cold activations).
 
+Twenty-first pass (P8.19 — cold-start composer budget + stall resend). The first
+`wait_for_composer` of a turn no longer uses the 15 s handoff budget: `FIRST_COMPOSER_TIMEOUT_MS = 90_000`
+(side-chat wait still `SIDE_CHAT_COMPOSER_TIMEOUT_MS`). 45 s was tried first and measured insufficient on
+the live site: a fresh WebView2's first navigation failed at ~36 s (`chrome-error://chromewebdata/`,
+`ERR_TIMED_OUT`), the page re-navigated at 52.4 s and the composer appeared at 53.7 s
+(`verify-shell/measure_cold_composer.mjs`). On `muse.ai`, a send that yields neither the streaming flag nor
+any non-stale reply for `REPLY_STALL_RESEND_MS = 30_000` (`!saw_streaming && candidate.is_empty()`, max
+`REPLY_STALL_MAX_RESENDS = 1`) is re-injected once with the same prompt. Timeout diagnostics: the stale
+`气泡快照失败（已重试 1 次）` wording is now `气泡快照失败：{e}` (a late-pass failure is single-attempt) and
+the message adds `；补拍新增 N 个气泡` and `；停滞补发 N 次`. Tests: `musedesk-desktop` 15 passed (new
+`cold_start_wait_and_stall_resend_are_wired_into_the_turn`), runtime 23 + 13, smoke 26/26. Build 22 (1m 11s,
+PID 4632, CDP 54373): mock `run21` 5.90 s (`proj-1a28d379510-6`), `run22` 5.90 / 4.97 s, `run23` 4.97 s
+(`proj-1a28d37e972-9`), `run24` `late=400` 6.67 s (`proj-1a28d37fdaf-a`) / `late=700` 6.49 s
+(`proj-1a28d381927-b`) — archived logs; live `run20` muse-A first run hit a muse.ai outage (page on `chrome-error`, `curl` 49.7 s
+timeout, local proxy 10808 not listening) and burned two 45 s waits (92.19 s), after a reload the warm run
+`proj-1a28d3b8899-d` finished in 11.78 s (`PONG-C22B`); cold muse-A `proj-1a28d3c19d5-0` 47.56 s
+(`PONG-C22C`, attempt 1) but cold muse-B `proj-1a28d3ced80-1` 76.29 s (attempt 1 hit the 45 s wait, attempt 2
+`PONG-C22D`) — hence 90 s. Build 23 (46.97 s, PID 15172, CDP 54839): live muse-A cold `proj-1a28d420c2d-0`
+72.18 s attempt 1 `PONG-C23A`; `run25_switch_send.mjs` target muse-A / other muse-B `proj-1a28d434457-1`
+10.28 s attempt 1 `PONG-SW-A` (muse-A already warm, so the 240 s stall did not reproduce); mock `run21`
+5.90 s, `run24 late=700` 9.38 s. Still open: the stall resend never fired on the live site (pure-helper behaviour test +
+source assertions only) and cannot tell "site never got it" from "site got it and is silent for 30 s";
+a second reply produced by the resend can land after the turn has returned and, if it is still
+growing when the next turn snapshots it, be read as that turn's answer (content-hash escape hatch); 90 s
+covers the measured cold samples only and `wait_for_composer` neither detects nor reloads a `chrome-error`
+page.
+After the rev35 review the resend decision moved into a pure `stall_resend_due(resends, muse,
+saw_streaming, candidate_empty, past_stall)` with a six-case behaviour test, a failed re-injection is
+counted (`；停滞补发失败 N 次`) instead of silently consuming the one shot, and `late_added` only
+counts growth of an already usable snapshot (a snapshot rescued by the late pass reports
+`；补拍救回气泡快照`). Build 24 (37.94 s, PID 38040, CDP 62454): `musedesk-desktop` 15 passed, mock
+`run21` and `run24 late=700` green, live `run20` muse-A cold `proj-1a28d4ceedc-2` 107.06 s attempt 1
+`PONG-C24A`.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1180,7 +1214,14 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   failed attempt 1 on the 15 s composer wait; both succeeded on attempt 2. Build 21 live
   `run20` runs: muse-A `proj-1a28cfe5403-6` 141.69 s (attempt 1 composer wait, attempt 2
   `PONG-P89`), muse-B `proj-1a28d009b49-7` 39.70 s, muse-A warm `proj-1a28d014df2-8` 10.67 s
-  (both attempt 1).
+  (both attempt 1). The Twenty-first pass raises the first composer wait to 90 s
+  (`FIRST_COMPOSER_TIMEOUT_MS`; cold composer measured at 53.7 s after a failed first navigation)
+  and adds a one-shot 30 s stall resend on muse.ai (`REPLY_STALL_RESEND_MS`,
+  `REPLY_STALL_MAX_RESENDS`): build 22 cold muse-A `proj-1a28d3c19d5-0` 47.56 s attempt 1,
+  cold muse-B `proj-1a28d3ced80-1` 76.29 s (attempt 1 hit the 45 s wait); build 23 cold muse-A
+  `proj-1a28d420c2d-0` 72.18 s attempt 1 (`PONG-C23A`) and switch-then-send
+  `proj-1a28d434457-1` 10.28 s attempt 1 (`PONG-SW-A`, warm window so the 240 s stall did not
+  reproduce). The resend itself has never fired live.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble

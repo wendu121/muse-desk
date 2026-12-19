@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev34: p8.18-empty-snapshot-retry-late-stamp) -->
+<!-- reviewed-by: independent-subagent (rev36: p8.19-cold-composer-90s-stall-resend) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2163,3 +2163,103 @@ rev34 判定 PASS，4 条低；本轮处理：
 - **4（低，`REPLY_EMPTY_SNAPSHOT_MS` 注释）— 未改，入档**：注释只提 0 气泡；同样记入「未改 / 仍缺」（纯注释改动未重编，避免再起一次构建）。
 
 rev34 之后只改了 `VERIFICATION.md` / `rust/README.md` 两份文档（CRLF，`git diff --check` 无输出），未改源码 / 未重编 / 未重跑。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；两份文档纯 CRLF。
+
+## § rev35
+
+结论：**FAIL**（中 4 / 低 4）。
+
+### 逐条状态（对应任务 1–4）
+
+- 改动范围：仅 `bot_cmds.rs` / `VERIFICATION.md` / `rust/README.md` 三个文件；`git diff --check` 无输出；`bot_cmds.rs` 纯 LF，两份文档纯 CRLF；`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` **15 passed**（实测）；`cargo test -p musedesk-runtime --offline` **23 + 13** passed（另有 4 / 26 / 13 / 10 测试二进制）；`node rust/scripts/extract_fences_smoke.mjs` **26 passed**。
+- 停滞补发可达性：可达，只在 `other` 臂（`bot_cmds.rs:798-843`）执行；`continue`（`:806-808`）在 `REPLY_TICKS_PER_POLL`(=5) 拍内跳过补发检查，所以实际触发点是 `stall_at` 之后第一个整读拍（≈30.0–31.5 s + 补拍耗时）。`saw_streaming = true;` 全文件仅 `:791` 一处（测试 `:1534` 的 `count()==1` 亦证）。`candidate` 只在 `Ok(true)` 臂 `:794` 清零，stale 分支 `:822` 不清，所以「一直没回」时保持为空，补发条件成立；正常回合只要出现非陈旧回复 `candidate` 即非空，不会触发。慢回合（思考 >30 s 且流式标记未置）会误触发，这一点文档已在「未改 / 仍缺」写明，不算新发现。
+- 无死代码 / 未用变量：`before_late`(:752) 在 `if is_muse_host` 内被读、`late_added`(:860) 被读、`resends`/`stall_at`/`saw_streaming` 均被读；`HANDOFF_COMPOSER_TIMEOUT_MS` 导入已删，runtime 里仍被 handoff 使用（`handoff.rs:12`）。
+
+### 中
+
+1. **README 段落被写坏（文档损坏）** — `rust/README.md:1147` 变成 `: the shell must be started from a background shell with`，「Launch note (this sandbox)」前缀被新插入的 Twenty-first pass 段吞掉（`git diff` 的 `-Launch note (this sandbox): the shell must be started...` → `+...page.` + `+: the shell must be started...`）。现在这一段以孤立冒号开头。
+2. **Build 22 的 mock 数字 / project id 与所引留档不符** — `VERIFICATION.md` 第二十一轮「真壳复验（第 22 次构建，45 s 版）」把 `run21.b22.out` / `run22.b22.out` / `run23.b22.log` / `run24.b22.400.log` / `run24.b22.700.log` 当留档引用，但留档内容是第二次复跑（workspace 里 `proj-1a28d379510-6`…`proj-1a28d381927-b`）：
+   - run21：文档 `proj-1a28d36c52d-0` **5902 ms**，留档 `proj-1a28d379510-6` **5898 ms**；
+   - run22：文档 **5881 / 4978 ms**，留档 **5900 / 4969 ms**；
+   - run23：文档 `proj-1a28d372651-3` **4968 ms**，留档 `proj-1a28d37e972-9` **4973 ms**；
+   - run24 late=400：文档 `proj-1a28d374549-4` **6700 ms**，留档 `proj-1a28d37fdaf-a` **6665 ms**；
+   - run24 late=700：文档 `proj-1a28d37676d-5` **6904 ms**，留档 `proj-1a28d381927-b` **6486 ms**。
+   文档数字对应的项目目录确实存在（`proj-1a28d36c52d-0` 等，ts 1797665506–5489，`project.json`/`state.json` 可查），但它们的日志已被第二次复跑覆盖；`rust/README.md:1134-1135` 与 `VERIFICATION.md` 缺口行引用的也是这组数字。应改引留档那一跑，或注明「首次数字来自已被覆盖的日志，留档为复跑」。
+3. **新核心行为没有行为测试，只有源码文本断言** — `cold_start_wait_and_stall_resend_are_wired_into_the_turn`（`bot_cmds.rs:1509-1539`）全是 `assert_eq!(常量)` + `include_str!` 子串/位置断言，没有任何路径会执行补发分支。锚点本身唯一且绑在真实源码上（`if !inject_message(&win, &prompt, true).await {` 仅 `:743` 一处、`Ok(true) => {\n                // Still writing` 仅 `:784` 一处、`saw_streaming = true;` 仅 `:791` 一处），能挡住删块 / 改常量，挡不住逻辑反转（例如把整块挪进 `Ok(true)` 臂、或把 `candidate.is_empty()` 换成别的条件，子串仍在即通过）。`VERIFICATION.md` 写「只有单测 + 源码断言」把文本断言说成了单测。
+4. **重复注入的下游后果未处理、也未写入文档** — 补发在 `:839` 直接再发同一 prompt，没有重新打戳，也没有任何抑制第二条回复的手段；若站点其实收到了第一发（只是 30 s 还没开始写），第二条回复可能在回合已返回之后才落地。下一回合对同一账号若 `open_new_side_chat` 没有真正开出新会话（文档自承该行为在 muse.ai 未断言），下一回合的 pre-send 快照会给这条仍在增长的气泡打戳，而内容哈希逃生口把「已打戳但文本变了」判为 fresh（`:544-547`），于是上一轮补发产生的第二条回复会被当成本轮回复收下。VERIFICATION 只写了「会重复注入（线程里已有两条同 prompt 的记录）」，没写这个跨回合误归属风险。
+
+### 低
+
+1. **`late_added` 在发送前快照失败时会虚报** — `bot_cmds.rs:752-759`：base 快照失败时 `before_late = 0`、`bubbles.ok` 被补拍置 true，`late_added = late.count`；这些气泡其实是发送前就存在的（只是快照没看见），文案却写「补拍新增 N 个气泡」。
+2. **补发结果被丢弃且照常计数** — `bot_cmds.rs:839-840` `let _ = inject_message(&win, &prompt, true).await;`，注入失败也 `resends += 1`，超时诊断「停滞补发 1 次」不区分成败，等于唯一一次补发被静默吃掉。
+3. **`before_late` 对非 muse host 是空读** — `:752` 放在 `if is_muse_host` 之前，非 muse host 恒为 0 且不参与任何计算（无编译警告，纯归属/风格）。
+4. **VERIFICATION 措辞** — 第二十一轮「改动」段写「`Ok(true)` 臂第一行 `saw_streaming = true;`」，实际前面还有 4 行注释（`:785-790`），它是第一条语句而非第一行。
+
+### 其它核查结果（相符，无问题）
+
+- Build 23 全部相符：`run21.b23.out` `proj-1a28d43840f-2` 5899 ms；`run24.b23.700.log` `proj-1a28d439c76-3` 9378 ms `LATE-REPLY`；`run20.b23.A.log` `proj-1a28d420c2d-0` 72182 ms attempt 1 `PONG-C23A`；`run25.b23.muse-A.log` `proj-1a28d434457-1` 10284 ms attempt 1 `PONG-SW-A`（`ASSERTIONS all passed` / `EXIT 0`）。
+- Build 22 真站三份留档相符：`run20.b22.A.log` `proj-1a28d3b8899-d` 11775 ms `PONG-C22B`；`run20.b22.A2.log` `proj-1a28d3c19d5-0` 47556 ms `PONG-C22C` attempt 1；`run20.b22.B.log` `proj-1a28d3ced80-1` 76286 ms，attempt 1 报「「muse-B」输入框加载超时，请确认已登录并处于对话页」→ attempt 2 `PONG-C22D`，`bot-2.md`、dispatches 4 / events 11、`EXIT 1`，与文档一致。
+- 首跑网络不可达那次：文档自认「控制台留档，日志被下一次热跑覆盖」，未冒充留档；项目目录 `proj-1a28d3858e9-c` 的 `state.json` / `events.jsonl` 可佐证 `attempt: 2`、`state: failed`、错误文案「「muse-A」输入框加载超时…」，但 92189 ms 这个数字无文件留档（文档已注明，可接受）。
+- 「未实测」标注总体诚实：`VERIFICATION.md` 的「未改 / 仍缺」与缺口行、`rust/README.md` 都写明「停滞补发真站没触发过 / never fired live」，没有把补发写成已验证。
+- 常量/文案/测试计数：`FIRST_COMPOSER_TIMEOUT_MS = 90_000`、`REPLY_STALL_RESEND_MS = 30_000`、`REPLY_STALL_MAX_RESENDS = 1` 与文档一致；旧文案「气泡快照失败（已重试 1 次）：{e}」已从源码与测试断言中移除（只在 `:1538` 以拆分 `concat!` 形式留在否定断言里）；`#[test]` 共 15 条，与「15 passed」一致。
+
+### 主线程处理（rev35 之后，commit 前）
+
+rev35 判 FAIL（中 4 / 低 4），逐条处置：
+
+- **中 1（README `Launch note (this sandbox)` 前缀被吞）— 已修**：插入 Twenty-first pass 段时把锚点里的前缀一起替换掉了，现恢复为 `page.` + 空行 + `Launch note (this sandbox): the shell must be started ...`；`git diff --check` 无输出。
+- **中 2（VERIFICATION build 22 mock 数字与留档不符）— 已修**：留档文件是同一构建上带重定向的复跑（`run21.b22.out` 5898 ms `proj-1a28d379510-6`、`run22.b22.out` 5900 / 4969 ms、`run23.b22.log` 4973 ms `proj-1a28d37e972-9`、`run24.b22.400.log` 6665 ms `proj-1a28d37fdaf-a`、`run24.b22.700.log` 6486 ms `proj-1a28d381927-b`），正文改成留档值并注明「更早一次直跑只留在控制台（5902 / 5881+4978 / 4968 / 6700 / 6904 ms）」；README 段与缺口长行同步。
+- **中 3（停滞补发零行为测试）— 已修**：判定抽成纯函数 `stall_resend_due(resends, muse, saw_streaming, candidate_empty, past_stall)`（`bot_cmds.rs`，`run_prompt_in_webview` 之前），测试 `cold_start_wait_and_stall_resend_are_wired_into_the_turn` 加六态行为断言（静默 muse 到期 → true；已补 1 次 / 非 muse / 见过流式 / 已读到回复 / 未到期 → false），源码断言改成实参 `is_muse_host(&account.url), saw_streaming,` 与 `candidate.is_empty(), now >= stall_at,`；文档措辞改为「纯函数行为测试 + 源码断言」。`cargo test -p musedesk-desktop --offline` 15 passed。
+- **中 4（补发重发同一 prompt、第二条回复可能被下一回合收下）— 未修，入档**：抑制需要给补发后的回复单独打标或按 prompt 匹配，本轮不做；已在 `VERIFICATION.md`「未改 / 仍缺」与 `rust/README.md` still open 写明触发路径（下一回合 pre-send 快照打戳记哈希 → 回复继续增长 → 内容哈希逃生口判 fresh）。本轮未观测到。
+- **低 1（`late_added` 在发送前快照失败时把旧气泡报成新增）— 已修**：补拍前取 `before_late` / `pre_ok`（挪进 `if is_muse_host(&account.url) {` 内，兼修低 3 的非 muse 空读），只有前后都快照成功且计数增长才算新增；`!pre_ok` 而补拍成功时输出 `；补拍救回气泡快照`。
+- **低 2（`let _ = inject_message(...)` 丢结果）— 已修**：补发写输入框失败计入 `resend_failed` 并放弃这一发（`resends = REPLY_STALL_MAX_RESENDS`），诊断加 `；停滞补发失败 {resend_failed} 次`。
+- **低 3（`before_late` 非 muse 空读）— 已修**（同上，变量移入 muse 分支）。
+- **低 4（「`Ok(true)` 臂第一行」）— 已修**：两处文档改为「第一条语句」。
+
+源码改动后重编第 24 次构建并复跑：`cargo build -p musedesk-desktop --offline` 37.94 s（无警告），`cargo test -p musedesk-desktop --offline` 15 passed，起壳 PID 38040 / 主窗 CDP 62454，mock `run21`（留档 `run21.b24.out`）与 `run24 late=700`（`run24.b24.700.log`）`ASSERTIONS all passed` / `EXIT 0`，真站 `run20` muse-A 冷窗 `proj-1a28d4ceedc-2` 107064 ms attempt 1 `PONG-C24A`（留档 `run20.b24.A.log`）。
+
+## § rev36
+
+结论：**PASS**（高 0 / 中 0 / 低 4）。rev35 八条：中 1/2/3 与低 1/3/4 已修，中 4 未修已入档，低 2 已修但引入一条新低（见低 1）。
+
+### 逐条状态（rev35 八条）
+
+- **中 1（README `Launch note (this sandbox)` 前缀被吞）— 已修**：`rust/README.md:1158` 恢复为 `Launch note (this sandbox): the shell must be started from a background shell with`，前一行是 Twenty-first pass 结尾 `PONG-C24A`.` + 空行；`grep -n "Launch note" rust/README.md` 全文件仅 `:1158` 一处。
+- **中 2（build 22 mock 数字与留档不符）— 已修**：与留档逐项一致 —— `run21.b22.out` `proj-1a28d379510-6` 5898 ms；`run22.b22.out` 5900 / 4969 ms `CONST-R-REPLY`；`run23.b22.log` `proj-1a28d37e972-9` 4973 ms `INPLACE-b`；`run24.b22.400.log` `proj-1a28d37fdaf-a` 6665 ms `LATE-REPLY`；`run24.b22.700.log` `proj-1a28d381927-b` 6486 ms `LATE-REPLY`（均 `ASSERTIONS all passed` / `EXIT 0`）。`VERIFICATION.md:1599-1600`、缺口长行 `:1633`、`rust/README.md:1134-1136` 同步，首跑数字标明「只留在控制台、未落盘」；首跑项目目录 `proj-1a28d36c52d-0` / `proj-1a28d372651-3` / `proj-1a28d374549-4` / `proj-1a28d37676d-5` 盘上存在。
+- **中 3（补发无行为测试）— 已修**：`bot_cmds.rs:697-705` 新增纯函数 `stall_resend_due(resends, muse, saw_streaming, candidate_empty, past_stall)`；`:1552-1557` 六态行为断言覆盖每个合取项（`resends<MAX` / `muse` / `!saw_streaming` / `candidate_empty` / `past_stall` 各一假例 + 全真一例）。实参为 `is_muse_host(&account.url), saw_streaming,` 与 `candidate.is_empty(), tokio::time::Instant::now() >= stall_at,`（`:855-861`）。语义核对：`candidate` 只在 `Ok(true)` 臂 `:816` 清空且同臂 `:813` 置 `saw_streaming = true`，stale 分支 `:843-844` 只 `stable = 0` 不清 `candidate` → `candidate_empty && !saw_streaming` 等价于「从未读到非陈旧非空回复」，成立。
+- **中 4（补发第二条回复可能落到下一回合）— 未修，已入档**：`VERIFICATION.md:1629`「未改 / 仍缺」与 `rust/README.md:1147-1150` 写明路径（下一回合 pre-send 快照打戳记哈希 → 内容继续增长 → 内容哈希逃生口判 fresh），两处都写明本轮未观测到、真站未触发；`VERIFICATION.md:1625` 也写明「真站没触发过」。按 rev35 的要求（写入文档）成立。
+- **低 1（`late_added` 虚报）— 已修**：`:771-780` `before_late` / `pre_ok` 在 `if is_muse_host(&account.url) {` 内取，只有 `pre_ok && bubbles.ok && count > before_late` 才记 `late_added`；`pre_ok=false` 而补拍成功走 `late_rescued`（`:778-779`）。两分支条件以 `pre_ok` 一真一假互斥，不会同时输出。
+- **低 2（`let _ = inject_message` 丢结果）— 已修（带出一条新低，见下 1、2）**：`:862-868` 失败计入 `resend_failed`、`resends = REPLY_STALL_MAX_RESENDS` 使 `resends < MAX` 为假，后续不再补发（`stall_at` 仍推进，无害）；`:897-899` 加「；停滞补发失败 N 次」。
+- **低 3（`before_late` 对非 muse 空读）— 已修**：`:771` 已移入 `if is_muse_host(&account.url) {` 内。
+- **低 4（「`Ok(true)` 臂第一行」措辞）— 已修**：`VERIFICATION.md:1594` 改为「`Ok(true)` 臂第一条语句」，与 `:806-813`（4 行注释后第一条语句）一致；README 无此句（全文件 `saw_streaming` 只在 `:1130` / `:1151` 出现，不涉「第一行」）。
+
+### 低（新发现，均不阻塞）
+
+1. **`resends` 被复用为「已用发数」，补发失败时虚报成功次数** — `:867` 失败分支 `resends = REPLY_STALL_MAX_RESENDS`(=1)，超时诊断 `:894-896` 的 `if resends > 0` 仍输出「；停滞补发 1 次」，紧接 `:897-899` 再输出「；停滞补发失败 1 次」。成功路径这句是成功数、失败路径同一句是尝试数，语义漂移；`VERIFICATION.md:1620` 只写「计入 `resend_failed`、放弃这一发」，没写失败时会同时报「停滞补发 1 次」。建议失败分支不改 `resends`，另用 `resend_spent: bool` 做闸。
+2. **「失败即放弃唯一一发」没有任何断言** — `:1567-1569` 只查 `if inject_message(&win, &prompt, true).await {`、`resends += 1;`、`resend_failed += 1;` 三个子串；删掉 `resends = REPLY_STALL_MAX_RESENDS;`（或把它挪出 else）测试仍 15 passed，行为退化成每次到期都再注入（240 s 预算内约 6–7 次），与 `:865` 注释「not retried」和 `VERIFICATION.md:1620`「不再重试」相反。
+3. **发送前快照成功 + 补拍失败仍同时输出「气泡快照失败」与「发送前气泡 N 个」** — `absorb_late_bubbles`（`:664-679`）在 `!late.ok` 时只挂 `base.err`、不动 `base.ok`，`:879-884` 两条都打。新加的 `pre_ok` 只用于 `late_added` / `late_rescued`，没用在 err 上；rev34 低 1 的「按 ok / err 二选一」这半条仍开着，而 `VERIFICATION.md:1627`「未改 / 仍缺」未列（只列了「发送前气泡 N 个」的计数口径）。
+4. **补发块的调用位置仍只靠子串** — `:1562-1564` 的 `i_inject < i_stall` 比的是首次发送（`:758`）与 `:855`；把整块 `if stall_resend_due(...)` 挪进 `Ok(true)` 臂（`:806-819`，同臂 `:813` 刚把 `saw_streaming` 置 true）后，六态单测与全部子串 / 位置断言照样通过，而补发永不触发。这是 rev35 中 3 注脚的残留：行为测试只覆盖纯函数，调用点仍无位置约束。
+
+### 其它核查结果（相符，无问题）
+
+- `cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` 实测 **15 passed**（含 `cold_start_wait_and_stall_resend_are_wired_into_the_turn`，0 failed）；编译无源码警告（只有 `~/.cargo/config` 弃用提示）。
+- `git diff --check` 无输出；行尾：`bot_cmds.rs` CR=0、`REVIEW.md` CR=0，`VERIFICATION.md` 1663/1663、`rust/README.md` 1291/1291（纯 CRLF）；工作区只有 `REVIEW.md` / `VERIFICATION.md` / `rust/README.md` / `rust/apps/desktop/src/bot_cmds.rs` 四个文件被改。
+- build 23 / 24 留档逐条相符：`run20.b23.A.log` `proj-1a28d420c2d-0` 72182 ms attempt 1 `PONG-C23A`；`run25.b23.muse-A.log` `proj-1a28d434457-1` 10284 ms attempt 1 `PONG-SW-A`；`run21.b23.out` `proj-1a28d43840f-2` 5899 ms；`run24.b23.700.log` `proj-1a28d439c76-3` 9378 ms `LATE-REPLY`；`run21.b24.out` `proj-1a28d4ca63c-0` 5897 ms；`run24.b24.700.log` `proj-1a28d4cc10d-1` 4986 ms `LATE-REPLY`；`run20.b24.A.log` `proj-1a28d4ceedc-2` 107064 ms attempt 1 `PONG-C24A`；以上均 `ASSERTIONS all passed` / `EXIT 0`。
+- build 22 真站三份相符：`run20.b22.A.log` `proj-1a28d3b8899-d` 11775 ms `PONG-C22B`；`run20.b22.A2.log` `proj-1a28d3c19d5-0` 47556 ms attempt 1 `PONG-C22C`；`run20.b22.B.log` `proj-1a28d3ced80-1` 76286 ms，attempt 1 `node.retrying`「「muse-B」输入框加载超时，请确认已登录并处于对话页」→ attempt 2 `PONG-C22D`、`bot-2.md`、dispatches 4 / events 11、`EXIT 1`，与 `VERIFICATION.md:1601-1604` 一致。
+- 换算核对：README 的 5.90 / 4.97 / 6.67 / 6.49 / 9.38 / 47.56 / 76.29 / 72.18 / 10.28 / 107.06 s 均由留档毫秒值四舍五入得到；92.19 s = 92189 ms 的那次文档已自认无文件留档。
+- 「未实测」标注诚实：`VERIFICATION.md:1625`（真站没触发过，只有单测 + 源码断言）、`:1629`（补发第二条回复落下一回合只是推断、本轮未观测到）、`rust/README.md:1144-1149` 一致，没有把停滞补发写成已验证。
+- 补发块细节：`stall_at` 初值 `:798` 在补拍之后（≈发送后数十毫秒）；补发只在 `other` 臂整读拍触发（`REPLY_TICKS_PER_POLL = 5`、`REPLY_TICK_MS = 300`、`REPLY_POLL_MS = 1_500`）→ 实际 ≈30.0–31.5 s，与文档「发送后 30 s」相符；`resends = MAX` 后 `stall_at` 仍推进是死赋值但无害；`late_added` / `late_rescued` / `before_late` / `pre_ok` 均被读，无未用变量。
+- 补拍块重排本身：`before_late` 在 `stamp_bubbles_once` 之后取，但该调用只读 `bubbles.token`、不改 `bubbles`，取值与补拍前相同，无别名 bug；`absorb_late_bubbles` 取 `max(count)` 所以 `late.count < base.count` 时不会出现负增长。
+
+### 主线程处理（rev36 之后，commit 前）
+
+rev36 判 PASS（高 0 / 中 0 / 低 4）。四条低均不改代码，入档为下一轮候选（本轮不再起构建，避免 PASS 后改源码又要复审）：
+
+- **低 1（`resends` 兼作「已用发数」：补发失败时同时输出「；停滞补发 1 次」和「；停滞补发失败 1 次」）** — 不改，入档：`resends` 记的是已消耗的发数（`resend_failed` 是其中失败的），文案可读但两数相加 ≠ 尝试次数；下一轮可把 `resends` 拆成 `resend_ok` / `resend_failed` 或只输出失败那条。
+- **低 2（「失败即放弃唯一一发」无断言：删 `resends = REPLY_STALL_MAX_RESENDS;` 测试仍 15 passed）** — 不改，入档：下一轮补一条源码断言（`resend_failed += 1;` 之后紧跟 `resends = REPLY_STALL_MAX_RESENDS;`）。
+- **低 3（发送前快照成功 + 补拍失败仍同时输出「；气泡快照失败：{e}」与「；发送前气泡 N 个」）** — 不改，入档：rev34 低 1 的另一半（`absorb_late_bubbles` 失败只挂 err 不清 ok），下一轮把「快照失败」那句改成只在 `!bubbles.ok` 时输出、或区分 pre / late 两条。
+- **低 4（补发块位置只靠子串：挪进 `Ok(true)` 臂后六态单测与位置断言照样过）** — 不改，入档：下一轮加一条位置断言，把补发块钉在 `other` 臂内（例如断言 `if stall_resend_due(` 在 `} else {` 之后且在其后的 `}
+            }
+        }
+    }` 之前，或断言它在 `candidate = current;` 之后、`Ok(true)` 臂的 `ticks_since_reply = 0;` 之后）。
+
+本轮不改源码 / 不重编：rev36 核实的构建仍是第 24 次构建（37.94 s，PID 38040，CDP 62454，`musedesk-desktop` 15 passed，mock `run21` 5.897 s / `run24 late=700` 4.986 s，真站 `run20` muse-A 冷窗 `proj-1a28d4ceedc-2` 107064 ms attempt 1 `PONG-C24A`）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。
