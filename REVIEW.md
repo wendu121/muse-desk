@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev38: p8.21-rev37-lows) -->
+<!-- reviewed-by: independent-subagent (rev39: p8.22-rev38-lows) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2346,3 +2346,43 @@ rev38 判 PASS（高 0 / 中 0 / 低 5）。只改了文档（不动源码、不
 - **低 5（build 26 的 35.24 s / 30.66 s / PID 5084 / CDP 49650 在 `verify-shell/` 无留档）— 不改，入档**：与 rev37 低 6 同一惯例（构建时间/PID 只在控制台）。
 
 本轮未改源码 / 未重编：rev38 核实的构建仍是第 26 次构建（35.24 s + 去 `mut` 后 30.66 s 重编、无警告，PID 5084，CDP 49650，`musedesk-desktop` 15 passed，smoke 26/26，mock `run21` / `run24 late=700` 绿，真站 `run20` muse-A `proj-1a28d6775ee-2` 12742 ms attempt 1 `PONG-C26A`）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。
+
+## § rev39
+
+结论：**PASS**（高 0 / 中 0 / 低 4）。rev38 低 1 / 低 4 已收口（恒真项删除、块断言截到注释前、`stall_at = ` 改局部检查），低 5 的留档惯例也补上（`verify-shell/builds.log` 记 build 25–27）；生产代码零改动；4 条对照实验我在最终源码上逐条重跑，C1/C2/C4 红、C3 绿，行号与文案与文档一致；无高 / 中。
+
+### 逐条核对
+
+- **rev38 低 1（删恒真断言）— 已收口**。`bot_cmds.rs:1607` 现为 `assert!(i_other < i_stall, "the stall resend must run after the other arm")`，`i_ok_arm < i_other` 项已删；`i_ok_arm` 仍被 `:1638` `let i_stream = i_ok_arm;` 使用（无 unused 警告，实测 `cargo test` 无 rustc 警告）。文档同步：`VERIFICATION.md:1695`、`rust/README.md:1194-1195` 均写「去掉 `i_ok_arm < i_other`、只留 `i_other < i_stall`」，与源码一致。`i_inject < i_stall`（`:1606`）保留。
+- **rev38 低 4（块断言钉注释 + 全文件 `stall_at = ` 计数）— 已收口**。needle（`:1620-1627`）现在止于 `resend_failed += 1;\n                    }\n`，不再含 `// no stall_at reset`，并带失败文案 `the resend block counts a success and a failure apart`；全文件命中数 1。C3（把注释改成 `// the stall clock is left untouched: one attempt is the whole budget`）我实跑 → `1 passed`（断言确实不再钉注释）。局部检查 `resend_block = &src[i_stall..i_tail]`（`:1630-1636`）：`i_stall=38005`（`if stall_resend_due(`，全文件命中 1）、`i_tail=38876`（`if candidate.is_empty() {\n        let mut suffix = String::new();`，全文件命中 1），`i_stall < i_tail` 成立，切片 871 字节覆盖 `:864-883`（补发块整段 + `other` 臂 / `match` / `loop` 的收尾花括号），块内含 `resend_failed += 1;`、不含 `stall_at = `（块内只有 `>= stall_at,`）。`stall_at = ` 全文件仍只有 `:807` 的声明一处（字节 35162，在 `i_stall` 之前，不进切片）。
+- **对照实验我逐条重跑（最终源码，跑完恢复，sha256 与 `verify-shell/bot_cmds.p8.22.bak` 一致 `7499a46f…`）**：C1（块内加 `stall_at = tokio::time::Instant::now();` + `let mut stall_at`）→ FAILED `bot_cmds.rs:1637: the resend block must not reassign stall_at`；C2（整块挪到 `other` 臂外、`match` 之后）→ FAILED `bot_cmds.rs:1609: the resend block must close the other arm's if/else chain`；C3 → 1 passed；C4（`resend_failed += 1;` → `+= 2;`）→ FAILED `bot_cmds.rs:1620: the resend block counts a success and a failure apart`。行号 / 文案与 `VERIFICATION.md:1702-1705` 完全一致。
+- **文档数字与留档**：`verify-shell/builds.log` 三行 build 25/26/27 与 `VERIFICATION.md:1651/1680/1710`、`rust/README.md:1188-1190/1205-1208` 对得上；build 25/26 行我也拿 `run20.b25.A.log` / `run21.b25.out` / `run24.b25.700.log` / `run20.b26.A.log` / `run21.b26.out` / `run24.b26.700.log` 逐条核过（11742 `PONG-C25A` / 6188 / 7065；12742 `PONG-C26A` / 6213 / 6968）全符。build 27：`run21.b27.out` elapsedMs 6195、`run24.b27.700.log` 7149、`run20.b27.A.log` `proj-1a28d74f1ea-2` 12745 ms `PONG-C27A` `runs.bot ["done",1,…]`（1 次 dispatch = attempt 1）、三份都 `ASSERTIONS all passed` / `EXIT 0`，与 `VERIFICATION.md:1710-1712`、`rust/README.md:1205-1208`、`VERIFICATION.md:1691` 缺口长行一致（12745 → 12.74 s 沿用前几轮的截断记法）。
+- **文档引用行号**：`:1607`（`i_other < i_stall`）、`:1615`（上界断言的文案行，断言 1609-1615）、`:1620-1627`（块结构断言）、`:1635`（`resend_failed += 1;` 非空检查）、`:1636`（`!contains("stall_at = ")`）逐一核对，全对。段位：`### 第二十四轮（P8.22）` 在 `### 未验证 / 已知缺口（真壳后）` 之前（`VERIFICATION.md:1689`，无重复段）；`rust/README.md` 的 `Twenty-fourth pass` 在 `Launch note` 之前、`### Next (P7+)` 段尾追加，位置正确。缺口长行 `…第二十三轮（P8.21）…；第二十四轮（P8.22）…` 衔接完整（`）；仍缺：` 未被截断）。
+- **生产代码零改动**：`git diff` 的 `bot_cmds.rs` 三个 hunk 全在 `mod tests` 的 `cold_start_wait_and_stall_resend_are_wired_into_the_turn` 内（`@@ -1604` 起，13 增 7 删）；`stall_resend_due`（`:704-712`）与调用点（`:864-880`）逐行未变。
+
+### 低（新发现，均不阻塞）
+
+1. **C2 的归类措辞错位** — `VERIFICATION.md:1703` 写「C2（截短后的结构断言仍挡搬迁）」、`rust/README.md:1202-1203` 写「still fails the truncated upper-bound assertion」；实跑 C2 红在 `:1609` 的 `the resend block must close the other arm's if/else chain`，拦下的是 P8.21 新增、本轮未动的**上界断言**（`:1609-1615`），被截短的块结构断言（`:1620-1627`）在搬迁后仍绿。结论（C2 红）与引用文案 / 行号都对，只是把拦截者叫错了。
+2. **`i_other < i_stall` 与上界断言语义重叠（非恒真，未回到恒真）** — 上界 needle 唯一命中且位于 `other => {` 之后，上界断言绿时它必绿；只有当 `other` 臂之前再出现一个 `if stall_resend_due(` 时它才有独立价值。保留无害、可读，但和 rev38 低 1 同源：删掉严格恒真项后，还留着一条几乎总被上界蕴含的位置断言。
+3. **局部 `stall_at = ` 检查的覆盖收窄 + 依赖单空格** — 切片 `[i_stall..i_tail]` 只覆盖 `:864-883`：块之前（`Ok(true)` 臂、if/else 链内）或 `i_tail` 之后的 `stall_at = ` 赋值逃检，旧的全文件 `count() == 1` 会抓；缓解是 `let stall_at` 不可变（须先恢复 `mut` 才过编，C1 已证）。另外 `!contains("stall_at = ")` 依赖一个空格，`stall_at=tokio::…` / 多空格写法漏检。
+4. **`VERIFICATION.md:1698` 的 `git diff --stat` 说法不准** — 写「`git diff --stat` 只有 `rust/apps/desktop/src/bot_cmds.rs`，13 增 7 删」；整仓 `git diff --stat` 实际列 3 个文件（`bot_cmds.rs` 13/7、`VERIFICATION.md` 32/1、`rust/README.md` 21/0）。13/7 与「生产代码零改动」都对，缺 `-- rust/` 限定或「rust 侧」二字。
+
+### 其它核查结果（相符，无问题）
+
+- `cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` 实测 **15 passed**（0 failed），无 rustc 源码警告（只有 `~/.cargo/config` 弃用提示）。
+- `node rust/scripts/extract_fences_smoke.mjs` 实测 **26 passed, 0 failed, 26 total**，exit 0。
+- `git diff --check` 无输出（exit 0）；行尾：`bot_cmds.rs` CR=0 / LF=1656（纯 LF）、`REVIEW.md` CR=0（纯 LF）、`VERIFICATION.md` 1752/1752、`rust/README.md` 1356/1356（纯 CRLF，无裸 LF / 裸 CR）；工作区被改的只有 `VERIFICATION.md` / `rust/README.md` / `rust/apps/desktop/src/bot_cmds.rs` 三个文件。
+- 关键 needle 全文件命中数：`if inject_message(&win, &prompt, true).await {` 1、`other => {\n                if let Err(e) = other {` 1、`if stall_resend_due(` 1、`Ok(true) => {\n                // Still writing` 1、`i_tail` needle 1、块结构 needle 1、上界 needle 1、helper 表达式 1、`saw_streaming = true;` 1、`need_stable = REPLY_STABLE_POLLS + 1;` 1。
+- `git show HEAD` 的上一版对照：`bot_cmds.rs` 本轮只删了 `i_ok_arm < i_other &&`、把 needle 末尾注释去掉、把 `matches("stall_at = ").count() == 1` 换成局部两条；其余断言原样未动。
+- 全文件 `stall_at` 引用：声明 `:807`（`let stall_at`）、补发实参 `:869`（`>= stall_at`）、注释 `:878`（`no stall_at reset`），无第二处赋值；`resend_ok` / `resend_failed` 只在 `:874` / `:876` 各 +1，预算 `REPLY_STALL_MAX_RESENDS = 1` 语义未变。
+
+### 主线程处理（rev39 之后，commit 前）
+
+rev39 判 PASS（高 0 / 中 0 / 低 4）。只改文档两处（不动源码、不重编），逐条：
+
+- **低 1（C2 归类措辞错位：拦下搬迁的是 P8.21 的上界断言，不是本轮截短的块结构断言）— 已改文档**：`VERIFICATION.md` 第二十四轮段 C2 标题改成「C2（上界断言仍挡搬迁；本轮截短的块结构断言只管计数分支，搬迁后它仍绿）」；`rust/README.md` Twenty-fourth pass 段改成 "C2 moving the block out of the `other` arm still fails the upper-bound assertion (not the truncated block assertion, which only guards the counters)"。
+- **低 2（`i_other < i_stall` 与上界断言语义重叠，非恒真）— 不改，入档**：保留作可读性位置断言（上界断言绿时它必绿，只有 `other` 臂之前再出现第二个 `if stall_resend_due(` 时才有独立价值）；下一轮若再动这段测试可顺手删掉。
+- **低 3（局部 `stall_at = ` 检查覆盖收窄到 `[i_stall..i_tail]` 且依赖单空格）— 不改，入档**：缓解是 `let stall_at` 不可变（须先恢复 `mut` 才过编，C1 已证）；下一轮若要更强可改成「`stall_at` 的引用只有声明与 `>= stall_at` 两处」的计数断言，或按 token 而非单空格匹配。
+- **低 4（`VERIFICATION.md:1698` 写「`git diff --stat` 只有 `bot_cmds.rs`」不准）— 已改文档**：改成「`git diff --stat -- rust/` 只有 `rust/apps/desktop/src/bot_cmds.rs`，13 增 7 删，全在测试函数内（整仓 stat 另列 `VERIFICATION.md` 与 `rust/README.md` 两份文档，不含生产代码）」。
+
+本轮未改源码 / 未重编：rev39 核实的构建仍是第 27 次构建（28.68 s、墙钟 28.99 s、无警告，PID 25476，CDP 56191，`musedesk-desktop` 15 passed，smoke 26/26，mock `run21` 6195 ms / `run24 late=700` 7149 ms，真站 `run20` muse-A `proj-1a28d74f1ea-2` 12745 ms attempt 1 `PONG-C27A`，`verify-shell/builds.log` 留档 build 25–27）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。

@@ -1191,6 +1191,23 @@ suite; restored → `musedesk-desktop` 15 passed, smoke 26/26, `git diff --check
 open: the stall resend has still never fired live, and the new double-failure wording is covered by the
 unit test only.
 
+Twenty-fourth pass (P8.22 — the rev38 lows 1 and 4, test-only). The trivially-true arm-order term
+`i_ok_arm < i_other` is gone (only `i_other < i_stall` stays, and `i_ok_arm` is still used by the
+`saw_streaming` position check); the resend-block structure assertion stops at
+`resend_failed += 1;\n                    }\n` and no longer pins the `// no stall_at reset`
+comment (it carries its own failure message now); and the whole-file `matches("stall_at = ") == 1`
+count is replaced by a local check — `resend_block = &src[i_stall..i_tail]` (up to
+`if candidate.is_empty() {`) must contain `resend_failed += 1;` and must not contain
+`stall_at = `. Counterfactuals: C1 re-adding `stall_at = now` inside the block (with `mut` restored)
+fails `the resend block must not reassign stall_at`; C2 moving the block out of the `other` arm
+still fails the upper-bound assertion (not the truncated block assertion, which only guards the
+counters); C3 rewording the comment stays green (the test no
+longer pins it); C4 changing `resend_failed += 1;` to `+= 2;` fails the block assertion; restored →
+`musedesk-desktop` 15 passed, `git diff --check` clean. Build 27 (28.68 s, wall 28.99 s, warning-free;
+PID 25476, CDP 56191): mock `run21` (6195 ms) and `run24 late=700` (7149 ms) green; live `run20`
+muse-A `proj-1a28d74f1ea-2` 12.74 s attempt 1 `PONG-C27A`. Build timings / PIDs are now recorded in
+`verify-shell/builds.log` (builds 25–27). No production code changed this pass.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1266,6 +1283,11 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   position check (the trivially-true arm-order assertion stays) and replaces the global negative
   assertion with positive block checks;
   build 26: mock `run21` / `run24 late=700` green, live muse-A `proj-1a28d6775ee-2` 12.74 s `PONG-C26A`.
+  The Twenty-fourth pass drops the trivially-true `i_ok_arm < i_other` term, truncates the resend
+  block assertion before the comment, and swaps the whole-file `stall_at = ` count for a local
+  `resend_block` check (must hold `resend_failed += 1;`, must not hold `stall_at = `); build 27:
+  mock `run21` (6195 ms) / `run24 late=700` (7149 ms) green, live muse-A `proj-1a28d74f1ea-2`
+  12.74 s `PONG-C27A`, build timings recorded in `verify-shell/builds.log`.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble
