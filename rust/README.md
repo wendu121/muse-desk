@@ -1334,6 +1334,37 @@ always targets `account.url`, both gaps are constants, a site-served 5xx page is
 page, each poll may cost two 2 s evals (timeout up to ~4.25 s over budget), and the real muse.ai
 cold start was not re-run.
 
+Twenty-ninth pass (P8.27 — `bot_pool` / `merge_judge` / `subgraph` on the real muse.ai site).
+Build 32 was not rebuilt; `verify-shell/run29_real_stage_nodes.mjs` drives three projects through
+the real shell with the two hand-logged accounts (`muse-A` wendy / `muse-B` haha, both
+`https://muse.ai`) and three real bots (`real-bot-A` `bot-1a288fa020f-0`, `real-bot-B`
+`bot-1a288fa5bcc-1`, judge `real-judge-A` `bot-1a28e2bc45f-2`). Final run `run29.muse.out` (31
+lines, no duplicated rows) all green: pool `proj-1a28e396da4-f` 27.57 s / 4 dispatches,
+`in/pool/out` done attempt 1, both candidates `{"status":"done","contract":"done","text":"POOL-OK"}`
+(`runs.pool.output` ok 2 / failed 0); judge `proj-1a28e39d990-10` 37.72 s / 5 dispatches,
+`in/pool/judge/out` done attempt 1, `runs.judge.output` = choice 1 / judge
+`bot-1a28e2bc45f-2` / out `JUDGE-OK` / score 0 / scores two (A -> 1, B -> 2, both 0) / keywords
+`["更简洁","更贴合指令（只回一行","judge-ok）的候选更好"]`, `judge-1.md` = a raw `1` plus
+`ARTIFACT status: DONE files: -`; subgraph parent
+`proj-1a28e3a6d29-12` 11.73 s / 5 dispatches, `runs.sg.output = {"dispatches":2,"out":"SUB-OK",
+"projectId":"proj-1a28e3a6d1f-11"}`, parent `out-1.md` = `SUB-OK`, the event reads
+`project proj-1a28e3a6d1f-11: 2 dispatch(es), completed=true failed=false cancelled=false`, child
+dir snapshot identical (`project.json` 16-hex sha256 prefix + size) with no artifact files; the
+previous green run (`run29.muse.v3.out`) gave 23.04 s / 29.23 s / 12.31 s. Shape facts the first
+runs got wrong: `output_file` fed by `bot_pool` stores the candidates **array** (`ok` / `failed` /
+`candidates` live only in `runs.pool.output`); `merge_judge`'s `out` port is the picked **text**,
+so `out-1.md` is `JUDGE-OK` (the score JSON is `runs.judge.output`); `project_graph_state(child)`
+is `null` until the child has run standalone (never called for the child here, so its attempt is
+unobserved); a child ending at `output_file` forwards `{}` (a `bot_chat` sink forwards its text);
+and a child's `artifacts/` dir exists from creation (empty) without any artifact files. The rev44
+review tightened the script (non-empty snapshot assertion, `POOL-OK` / `JUDGE-OK` / `SUB-OK`
+markers, attempt 1 on pool / judge / parent runs, `dispatches >= 2`, `failed=false` /
+`cancelled=false` in the event) and the final run is that hardened script. Still open: the keyword
+splitter keeps full-width parentheses and identical candidates all score 0; the serial `bot_pool`
+is from the `run_pool` source comment (only phase wall times were measured); the real-site cold
+start / reload was not re-run; concurrency / cancel on the real site; a three-way or non-identical
+judge candidate set.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1351,8 +1382,8 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   (`proj-1a28c29a0a5-1` / `proj-1a28c29f1d6-2`, build 13: `proj-1a28c366037-1` /
   `proj-1a28c36b633-2`) with the same non-null diff and pinned the live side-chat panel
   behaviour (compose click hides the bubbles; its header chip is no longer read as the reply).
-  Still unrun on the live site: `bot_pool` / `merge_judge` / `subgraph` / concurrency /
-  cancel.
+  The Twenty-ninth pass ran `bot_pool` / `merge_judge` / `subgraph` on the live site
+  (`run29.muse.out`); still unrun on the live site: concurrency / cancel.
 - **Reply guard is element-identity + content hash** (Seventeenth/Eighteenth pass): the pre-send snapshot stamps
   every assistant bubble (`data-muse-seen`) and the extractor tags the element it read
   (`data-muse-pick`), so `reply_is_stale` asks whether that element existed before the send and

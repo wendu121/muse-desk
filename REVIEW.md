@@ -2644,3 +2644,84 @@ rev43 判 REVISIONS_REQUIRED（高 0 / 中 1 / 低 9）。中 1 按复审建议 
 - **低 9（PID 39740 对应「还原重编 112 s」而非「首次 88 s」）** — 已改文档与 `builds.log`：build 31 行改为「首次 88 s / 无重载对照 99 s / 还原重编 112 s，PID 39740 是还原重编那份」；新增 build 32 行（45 s，PID 32372，CDP 53005，run28 四相位全绿 / run27 绿 / probe_err_origin false 16070 ms）。
 
 本轮改 6 个仓库文件（`theater.rs` / `p2_parity.rs` / `theater_cmds.rs` / `bot_cmds.rs` / `VERIFICATION.md` / `rust/README.md`）+ `REVIEW.md`，重编真壳一次（build 32，45 s）。
+
+## § rev44
+
+结论：**REVISIONS_REQUIRED**（高 0 / 中 2 / 低 9）。P8.27 的改动面、数字、行尾全部核对得上：仓库里只有 `VERIFICATION.md`（1940 → 1968，`+29 −1`）与 `rust/README.md`（1502 → 1524，`+24 −2`）两份文档，行尾纯 CRLF（`CRLF = LF`，无裸 LF、无 `\r\r`），`git diff --check` 无输出、exit 0；`run29.muse.out` / `.v1.out` / `.v2.out` 里的 PID、项目 ID、bot ID、耗时、dispatches、artifacts、runs 状态与文档逐项对得上，盘上产物也能复验。**但「首跑踩到的形状差」一节的第 1、4 条挂在 `run29.muse.v1.out` / `.v2.out` 留档下，而 v1.out 里这两条都不存在（它崩在断言打印之前，既没有 FAILURES 也没有父项目 `out-1.md`），首跑版脚本又被现文件覆盖，「断言全错」无从复核；「首跑父 `out-1.md = "{}"`」只能靠盘上 `proj-1a28e2cfe58-6/artifacts/out-1.md`（实测 `{}`，2 B）与源码 `executor.rs:576` 间接确认。** 另外子项目盘面两条断言（`sg-child-disk` / `sg-child-no-artifacts`）没有非空前置守卫，目录缺失时双双恒真通过。其余 9 条低。
+
+### 逐条核对
+
+- **`git status --porcelain`**：只有 ` M VERIFICATION.md`、` M rust/README.md`，与「只改纯文档、未改源码、未重编」一致（我动笔前 `REVIEW.md` 是 clean 的）。
+- **`git diff --numstat` / 行数**：`29 1 VERIFICATION.md`、`24 2 rust/README.md`；`git show HEAD:VERIFICATION.md | wc -l` = 1940 → 1940+29−1 = **1968** ✓；`git show HEAD:rust/README.md | wc -l` = 1502 → 1502+24−2 = **1524** ✓。
+- **行尾（python 逐字节）**：`VERIFICATION.md` CRLF 1968 / LF 1968 / `\r\r\n` 0；`rust/README.md` CRLF 1524 / LF 1524 / `\r\r\n` 0；无混合行尾。
+- **`git diff --check`**：无输出、exit 0。
+- **段落位置**：`VERIFICATION.md:1908` 第二十九轮段起、`:1936` 是 `### 未验证 / 已知缺口（真壳后）`（新段在它之前），缺口长行 `:1938` 末尾追加第二十九轮句；`rust/README.md:1337-1357` Twenty-ninth pass 段在 `:1293` Twenty-eighth pass 之后、`:1359` Launch note 之前；`### Next (P7+)` 首条已改为 `:1376-1377` 的 `The Twenty-ninth pass ran … ; still unrun on the live site: concurrency / cancel.`，语义通顺。
+- **`run29.muse.out` 对数字**：`state` 两个号 `acct-1a28888b5ad-0` / `acct-1a28888b60a-1`、url 均 `https://muse.ai`；bots `bot-1a288fa020f-0`（A）/ `bot-1a288fa5bcc-1`（B）/ `bot-1a28e2bc45f-2`（judge，绑 muse-A）。pool `proj-1a28e30cee4-b` **23043 ms**、dispatches **4**、`in/pool/out` 均 `["done",1,""]`、artifacts 3 份（`out-1.md` + 两个 `pool-bot-…-1.md`）、`runs.pool.output` `ok:2 / failed:0`、`out-1.md` 为 2 条 candidates（两号 `status/contract done`、`text POOL-OK`）；judge `proj-1a28e312924-c` **29233 ms**、dispatches **5**、四节点 done attempt 1、`runs.judge.output` `choice:1` / `judge:bot-1a28e2bc45f-2` / `out:JUDGE-OK` / `score:0` / `scores` 2 条（A choice 1、B choice 2）/ `keywords` 逐字 `["更简洁","更贴合指令（只回一行","judge-ok）的候选更好"]`、`judge-1.md` 逐字 `1\n\nARTIFACT\nstatus: DONE\nfiles: -`；subgraph 父 `proj-1a28e319b9c-e` **12305 ms**、dispatches **5**、`runs.sg.output` 逐字 `{"dispatches":2,"out":"SUB-OK","projectId":"proj-1a28e319b92-d"}`、父 `out-1.md` `SUB-OK`、brief events 含 `node.subgraph`、子目录前后同为 `{"artifacts/":"dir","project.json":"b2bb787c7906524a:968"}` —— `VERIFICATION.md:1916-1918` 逐项对得上。
+- **首跑 / 二跑数字**：`run29.muse.v1.out:5/11/19` = 44011 / 34318 / 14349 ms；`run29.muse.v2.out:5/12/23` = 22034 / 35370 / 10256 ms；v2 唯一失败 `[sg-child-no-artifacts] child disk got artifacts: ["artifacts/","project.json"]`（`:29`）+ `EXIT 1` —— 与 `VERIFICATION.md:1916-1918` 的三组「首跑/第二跑」和 `:1926` 第 5 条一致。
+- **盘上产物（只读）**：`proj-1a28e312924-c/artifacts/` 有 `judge-1.md`（33 B，逐字对）、`out-1.md`（`JUDGE-OK`）、两个 `pool-bot-…-1.md`（`JUDGE-OK\n\nARTIFACT\nstatus: DONE\nfiles: -`，两候选同文属实）；`proj-1a28e319b9c-e/artifacts/out-1.md` = `SUB-OK`；`proj-1a28e319b92-d/` 只有空 `artifacts/` + `project.json`；`proj-1a28e2cfe58-6/artifacts/out-1.md` = `{}`（2 B）。
+- **源码交叉（只读）**：`split_keywords`（`rust/crates/musedesk-runtime/src/executor.rs:1743-1755`）的分隔符正是 `,`/`，`/`;`/`；`/`、`/`|`/`/` + 空白，且 `to_lowercase()`，文档「按空白与 `,，;；、|/` 切」「`judge-ok` 被小写化」与源码一致；`run_pool` 文档注释 `executor.rs:1099` 写 `Workers run **sequentially**`，「仍串行」有源码依据；`OutputFile` 返回 `Ok(json!({}))`（`executor.rs:576`），「`output_file` sink 转发 `{}`」有源码依据。
+- **壳 / 端口**：`Get-Process -Id 32372` 存在（`musedesk-desktop`，StartTime 19:47:27），`127.0.0.1:53005` 处于 Listen（属 WebView2 子进程 10680）——与「仍 build 32，PID 32372，CDP 53005」一致。
+- **`builds.log`**：末行 `build 32 未重编（沿用 build 32，PID 32372 / CDP 53005） 真站三节点 run29：…`，与声明一致。
+- **受约束部分（未独立验证）**：我没有在运行中的壳上重跑 `run29`（只读约束），真站三节点的行为结论只能从三份 `.out` + 盘上产物 + 源码交叉判断。
+
+### 对自审的复核
+
+- 自审的「纯文档 + 仓外脚本/留档、未重编」成立：`git status` 只有两份 `.md`，源码零改动，`builds.log` 明写未重编，PID/CDP 与 build 32 行一致。
+- 自审誊写的数字没有发现编造或抄错：三份 `.out` 里出现过的耗时、项目 ID、bot ID、dispatches、artifacts、runs 值都能对回去；`judge-1.md` / `out-1.md` 的内容在盘上逐字复验过。
+- 自审标为「首跑踩到的形状差」的 5 条里，第 2、3、5 条有 v1 / v2 留档直接支撑；第 1、4 条只有结论没有留档（见中 1）。
+- 自审「观察（未改 / 仍缺）」几条本身没错（关键词切分、`output_file` 只写节点值、sink 决定转发值、冷启动/重载未复测、rev42 低 1–4 未改），但「三相位均 attempt 1 一次过」「`bot_pool` 仍串行」的措辞强于本轮实测口径（见低 5、低 6）。
+- 缺口长行 `VERIFICATION.md:1938` 追加句与正文数字一致，但其中「`output_file` sink 时 subgraph 转发 `{}`」同属首跑未留档观察（见中 1），其余均可从 `run29.muse.out` 复核。
+
+### 高 / 中 / 低（新发现）
+
+高：无
+
+中（2 条）：
+
+1. **首跑段第 1、4 条挂的留档里没有这两条证据**（`VERIFICATION.md:1920-1925`、`rust/README.md:1349-1354`）
+   - `run29.muse.v1.out:19-29` 只有 subgraph 的 `project_start`（14349 ms）和 `TypeError: Cannot read properties of null (reading 'runs')` 栈，**没有任何 `FAILURES` 行，也没有父项目的 `brief` / `out-1.md` 输出**：v1 崩在断言汇总打印之前（脚本 `:325-326` 在全部相位之后才打 FAILURES / EXIT），所以「首跑脚本按 `{ok,candidates,failed}` 解析 `out-1.md` → **断言全错**」既无留档可复核，首跑版脚本也被现文件覆盖（`run29_real_stage_nodes.mjs` 已是改后版，连 `runs.pool.output` 的 `log` 都是 v2 才多出来的，v1.out 里没有 `[pool] runs.pool.output:` / `[judge] runs.judge.output:` 两行）。
+   - 「首跑父 `out-1.md = "{}"`」不在 v1.out / v2.out 任何一行；它只能从盘上 `%APPDATA%/com.musedesk.rust/workspace/projects/proj-1a28e2cfe58-6/artifacts/out-1.md`（实测内容 `{}`，2 B）与源码 `executor.rs:576` 的 `Ok(json!({}))` 间接确认（我实测确认，结论本身是真的）。
+   - 改法：把第 1、4 条的证据源改成「首跑父项目盘上 `out-1.md` = `{}` + `executor.rs:576`」，并删掉或改写「断言全错」（v1 没跑到断言汇总；能复核的只有 v1.out 里 `[pool] out-1.md` 打出的数组形状）。
+2. **子项目盘面两条断言缺非空守卫，目录缺失时恒真**（`verify-shell/run29_real_stage_nodes.mjs:47-61`、`:306-307`、`:320-321`）
+   - `snapDir` 对不存在的目录返回 `{}`（`:59`），而 `check(JSON.stringify(childBefore) === JSON.stringify(childAfter), "sg-child-disk", …)`（`:320`）与 `!Object.keys(childAfter).some(k => k.startsWith("artifacts/") && k !== "artifacts/")`（`:321`）都不要求快照非空：`projectsRoot`（`:33`，靠 `APPDATA` 拼）一旦解析错或子项目目录没落盘，两条断言 `{} === {}` / `[].some` 双双自动通过。
+   - `sg-child-no-artifacts` 只看 `artifacts/` 前缀的键，项目根下的散落文件靠 `sg-child-disk` 兜，但后者同样受上面的退化影响。
+   - 绿跑没有假绿（`run29.muse.out:22,27` 打印了 `{"artifacts/":"dir","project.json":"b2bb787c7906524a:968"}`，盘上也确认 `proj-1a28e319b92-d/` 只有 `artifacts/` + `project.json`），但断言本身无鉴别力：补一条 `Object.keys(childBefore).includes("project.json")` 类的前置断言即可。
+
+低（9 条）：
+
+1. **「目录前后 sha256 一致」/「byte-identical」用词强于实现**（`VERIFICATION.md:1918`、`rust/README.md:1348`）— `snapDir`（`:56`）只取 `sha256` 前 16 个 hex（64 bit）加字节数拼成 `hash:size`，不是全文 sha256、也不是逐字节比较；数字与行为一致，属措辞夸大，改成「sha256 前 64 bit + 字节数快照一致」。
+2. **多条断言只查「非空 / ≥1」，不钉文档引用的字面值**（脚本 `:201` / `:313` / `:314` / `:315` / `:190` / `:240` / `:310`）— `pool-cand-text` 只查 `>= 1` 字符（不查 `POOL-OK`）、`sg-dispatches` 只查 `>= 1`（不查 2）、`sg-out` / `sg-parent-out` 只查非空（不查 `SUB-OK`）、三处 `runs` 循环只查 `state === "done"`（不查 `attempt === 1`）。文档写的这些值都是打印出来的观察（`run29.muse.out:6,7,13,15,24,25,26`），属实，但没被断言钉住，若用「已验证」口径要收窄成「观察到」。
+3. **`node.subgraph` 事件括号细节未留档、部分未断言**（`VERIFICATION.md:1918`）— `brief`（脚本 `:155-159`）只打印事件类型，括号里的 `project proj-1a28e319b92-d: 2 dispatch(es), completed=true failed=false cancelled=false` 不在 `run29.muse.out`；断言 `:319` 只查 `project <child>` 与 `completed=true`，不查 `failed=false cancelled=false`。属「已断言未留档 + 尾部未断言」。
+4. **「`real-judge-A` … 首跑新建」无留档可判**（`VERIFICATION.md:1912`）— `run29.muse.v1.out:2` 已是 `bot-1a28e2bc45f-2`，而 `findOrCreate`（脚本 `:82-87`）对已存在 bot 也回同一个 id，从留档区分不了是 v1 的 setup 新建还是更早就有。
+5. **「三相位在真站均 attempt 1 一次过」把子项目也包进去了**（`VERIFICATION.md:1933`）— 绿跑对父项目 `in/out/sg` 有 `["done",1,""]`（`run29.muse.out:24`），但子项目从未被 `inspect` 过（脚本头注释 `:16` 自己写了子侧不调 `graph_state`），子项目 `in` / `bot` 的 attempt 与终态只有 `node.subgraph` 的 `completed=true` 与父 `out` 文本间接支撑。
+6. **「`bot_pool` 仍串行（两号合计约 22–44 s）」是源码事实 + 耗时推断，不是本轮测量**（`VERIFICATION.md:1933`）— 「串行」来自 `executor.rs:1099` 的文档注释（`Workers run **sequentially**`），而 22–44 s 是 pool **相位** elapsed（44011 / 22034 / 23043 ms，v1 / v2 / 末跑，含 `in` / `out` 节点开销），不是两号各自的耗时之和；本轮没有逐节点时间戳可证串行。句式改「按 `executor.rs:1099` 注释仍串行；本轮 pool 相位 elapsed 22–44 s」。
+7. **两份留档 `.out` 尾部有重复/拼接残迹**（`run29.muse.out:31-37`、`run29.muse.v2.out:31-32`）— `run29.muse.out` 第 31 行起是 `:24-30` 的残缺重复（起于半行的 `ne",1,""],"out"…`，并再次出现 `ASSERTIONS all passed` / `EXIT 0`），v2 尾部同样多出 `k got artifacts: […]` / `EXIT 1` 残行。原因是脚本同时 `process.stdout.write` 与 `fs.appendFileSync(outPath)`（`:36-41`），若调用时又做了 stdout 重定向，两个写者会重叠写同一文件。有效内容仍在前 30 行、自洽，不影响结论，但留档文件不算干净，建议以后只写一份。
+8. **脚本头注释与改后的断言矛盾**（`run29_real_stage_nodes.mjs:20` vs `:321`）— 注释还写「子项目目录前后 sha256 一致且**无 artifacts/**」，而断言已改成允许裸 `artifacts/` 目录（`VERIFICATION.md:1918` 也写 `artifacts/` 是建项目时就有的空目录）。改脚本漏改注释。
+9. **引用的 JSON 非逐字**（`VERIFICATION.md:1917`）— `runs.judge.output = {"choice":1,"judge":…,"out":…,"score":0,"scores":[{A, choice 1, score 0},…],"keywords":…}` 重排了键序（`run29.muse.out:15` 实际是 `choice/judge/keywords/out/score/scores`），`scores` 简写成 `{A, …}`（实际每项带 `botId`）；值全对，属转述而非原文。
+
+### 其它核查结果（相符，无问题）
+
+- `run29.muse.out:29-30`（有效部分末）确有 `ASSERTIONS all passed` / `EXIT 0`；三份 `.out` 与 `VERIFICATION.md:1916-1926` 的耗时、项目 ID、dispatches、artifacts、runs 值逐项一致。
+- `VERIFICATION.md:1910` 的号名 `wendy` / `haha` 是历史既有叫法；脚本按 `muse-A` / `muse-B` 取名并校验 `url.startsWith("https://muse.ai")`（`:72-73`），与文档一致。
+- pool / judge / subgraph 三个相位的图结构、`criteria` 字面（`更简洁、更贴合指令（只回一行 JUDGE-OK）的候选更好`）、`botIds`、`judgeBotId`、子项目 sink 改 `bot_chat` 都与 `VERIFICATION.md:1916-1918` 和留档吻合。
+- 文档「子项目 sink 决定 subgraph 转发值：`output_file` sink → `{}`；数据节点 sink → 其 `out`」与源码 `executor.rs:576` / subgraph 转发逻辑一致。
+- 缺口长行 `VERIFICATION.md:1938` 追加句的其余数字（23043 / 29233 / 12305 / choice 1 / `POOL-OK` / `JUDGE-OK` / `SUB-OK`）与正文、留档一致；仅「`output_file` sink 时 subgraph 转发 `{}`」属首跑未留档观察（见中 1）。
+- 我全程只读：未修改仓库其它文件、未 commit/push、未重编壳、未杀进程；唯一写入是本 `REVIEW.md` 的 rev44 节。
+
+### 主线程处理（rev44 之后，commit 前）
+
+rev44 判 REVISIONS_REQUIRED（高 0 / 中 2 / 低 9）。两条中项都处理了（中 2 改为加强脚本断言并整轮重跑，末次绿跑就是加固后的那一次），低 1–9 逐条：
+
+- **中 1（首跑段第 1、4 条挂的留档里没有这两条证据）** — 已改文档：第 1 条改成「`run29.muse.v1.out` 只留到 subgraph `project_start` 那一行（子 `inspect` 抛 `TypeError` 崩出，没走到 FAILURES 汇总）；首版断言全错是二跑改对后由 `.v2.out` 的 1 红与 `.v3.out` 全绿对照出来的，首版脚本已被覆盖未留档」；第 4 条改成「证据是盘上 `proj-1a28e2cfe58-6/artifacts/out-1.md` 内容就是 `{}`（`.v1.out` 本身没打印它）+ `executor.rs` `OutputFile` 返回 `{}`」；README 段不再引用首跑留档当证据。
+- **中 2（子目录两条断言缺非空守卫，目录缺失时恒真）** — 已改脚本并重跑：新增 `sg-child-snap-nonempty`（前后快照都必须含 `project.json`），`sg-child-disk` / `sg-child-no-artifacts` 排在其后；另按低 2 / 低 3 加标记断言（`POOL-OK` / `JUDGE-OK` / `SUB-OK`）、attempt 必须为 1（pool 三节点、judge 四节点、父三节点）、`sg dispatches >= 2`、`node.subgraph` 文本必须含 `completed=true` / `failed=false` / `cancelled=false`。加固后重跑全绿（`run29.muse.out`，31 行）：pool `proj-1a28e396da4-f` 27572 ms、judge `proj-1a28e39d990-10` 37719 ms、subgraph 父 `proj-1a28e3a6d29-12` 11732 ms / 子 `proj-1a28e3a6d1f-11`，子快照 `{"artifacts/":"dir","project.json":"5bb12f689a618f00:969"}`；文档数字已全部换成这一次，前一绿跑（断言未加固）留档 `run29.muse.v3.out`（23043 / 29233 / 12305 ms）并在文档里注明。
+- **低 1（「sha256 一致 / byte-identical」措辞夸大）** — 已改文档：写成「16 位 sha256 前缀 + 字节数快照一致」，README 改成 `project.json` 16-hex sha256 prefix + size。
+- **低 2（断言只查非空 / ≥1）** — 已改脚本（同中 2）：文本含标记、attempt == 1、`dispatches >= 2`。
+- **低 3（`node.subgraph` 事件括号细节未留档、`failed=false cancelled=false` 未断言）** — 已改脚本：事件原文进日志（末次 `run29.muse.out` 有 `["node.subgraph","sg","project proj-1a28e3a6d1f-11: 2 dispatch(es), completed=true failed=false cancelled=false"]`），断言同时钉 `completed=true` / `failed=false` / `cancelled=false`。
+- **低 4（「`real-judge-A` 首跑新建」无从判定）** — 已改文档：删「首跑新建」，写「脚本 `findOrCreate` 按名字复用，首跑是否新建无留档证据」。
+- **低 5（「三相位均 attempt 1 一次过」含子项目，子 attempt 未观测）** — 已改文档：写明「子项目从未单独跑 → 从未对它调 `project_graph_state`，子 attempt 未观测」；pool / judge / 父项目各节点 attempt 1 现在由断言钉住。
+- **低 6（「`bot_pool` 仍串行（两号合计 22–44 s）」是注释 + 推断）** — 已改文档：写「串行来自 `executor.rs` `run_pool` 注释，本轮只观测到相位总耗时（22034 / 23043 / 27572 / 44011 ms 四跑），没测同时发对照」。
+- **低 7（`.out` 尾部重复 / 拼接残行）** — 已改：根因是脚本自己 `appendFileSync` 写 `run29.<tag>.out` 而命令又 `| tee` 同一个文件；末次跑不再 tee，`run29.muse.out` 31 行无重复（文档已注明 v2 / v3 有重复尾行）；脚本头加一行使用注意。
+- **低 8（脚本头注释 `:20` 与改后断言矛盾）** — 已改注释：改成「除建项目即有的空目录 artifacts/ 外无任何 artifact 文件」。
+- **低 9（引用的 judge JSON 非逐字）** — 已改文档：`runs.judge.output` 逐字照抄 `run29.muse.out`（键序 `choice/judge/keywords/out/score/scores`，`scores` 全字段），README 改为字段摘要不再冒充逐字。
+
+本轮仓库改动仍是 3 份纯文档（`VERIFICATION.md` 1940 → 1972 行 `+33 −1`、`rust/README.md` 1502 → 1533 行 `+33 −2`、`REVIEW.md` 追加 rev44 + 本段），源码零改动、壳未重编（build 32，PID 32372，CDP 53005）；加固后的 run29 在真站上全绿。
