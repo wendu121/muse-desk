@@ -1,4 +1,6 @@
 <!-- reviewed-by: independent-subagent -->
+<!-- rev: p8.31-account-settings-rev2 -->
+<!-- rev: p8.31-account-settings -->
 <!-- rev43: p8.26-chrome-error-reload -->
 # 独立审议 (REVIEW)
 
@@ -2797,3 +2799,101 @@ rev45 判 REVISIONS_REQUIRED（高 0 / 中 1 / 低 2）。三条都改在文档�
 - **低 2（PID/监听来源）**：`VERIFICATION.md` 三处与 `rust/README.md` 一处给 PID 9568 标「取自 `tasklist //FI "PID eq 9568"`，`.out` 不记壳 PID」，主 CDP 65043 标 `run31.real31d.out:1`；遗留进程条的 mock 8765/8798/8799 与 `proxy_toggle` 8795/8895 注明取自本轮 `netstat -ano` LISTENING 行（PID 9108 / 13540 / 34932 / 34772）、属当前进程状态、本轮无单独留档文件。（本轮已重跑 `tasklist` / `netstat -ano` 复核：9568 活、五个端口均 LISTENING。）
 - **行尾**：改后 `VERIFICATION.md` 2028 行全 CRLF（`crlf=lf=2028`）、`rust/README.md` 1594 行全 CRLF（`crlf=lf=1594`，无裸 LF、无 `\r\r`）；修改脚本 `verify-shell/w31_rev46_fix.py`。
 
+## § rev47 — P8.31 第三十三轮（账号卡片恢复原仓库账号设置）独立审议
+
+### 独立审议（P8.31 rev1）
+
+- 结论：**REVISIONS_REQUIRED**（高 0 / 中 2 / 低 5；克隆校验写回、create 默认值、前端编辑/新建表单与 169 smoke / 11 runtime / 真壳链路主体都成立，中项是「色板声称搬自 tokens.ts 实际不是」与「spec_restart 关窗失败/竞态时静默复用旧窗，真壳证据只到账本」；其余为低项，改完即可 PASS）
+- 审查范围：`git diff`（工作区 10 个文件，`+499 −44`：`account.rs`、`accounts_store.rs`、`runtime_flow.rs`、`main.rs`、`ui/{index.html,style.css,app.js}`、`ui_smoke.mjs`、`VERIFICATION.md`、`rust/README.md`）、仓外 `verify-shell/{run_p831.mjs,p831_real.out,p831_accounts.backup.json,shots-release/06-account-settings.png,builds.log,DevToolsActivePort?}`、真机 `%APPDATA%/com.musedesk.rust/accounts.json` 与 `accounts/`、`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort`、Electron 原仓库 `src/types.ts` / `src/theme/tokens.ts` / `src/components/{Sidebar,AccountModal}.tsx` / `src/components/DefaultMuseAvatar.tsx`。全程只读（跑测试只写 `target/` 与临时目录），未改仓库其它文件、未 commit；唯一写入是本 `REVIEW.md`（追加本节 + 在第 1 行后插入一行 `<!-- rev: p8.31-account-settings -->`，首行标记原文未动，仍纯 LF）。
+
+### 发现表
+
+| 严重度 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- |
+| 中 | `rust/apps/desktop/ui/app.js:52-58`、`rust/apps/desktop/ui/index.html:45-52`、`rust/README.md:1435-1436` | 色板只对齐了 8 个 key，**hex 与中文标签都不是原仓库的**：`app.js:52-58` 注释写「Portrait swatches ported from the Electron app (`src/theme/tokens.ts`)」，实际 `iris #6b5bd2 / rose #c2566f / sage #2f5d46 / amber #c28a2c / sky #4f86b8 / plum #84557c / coral #cf6f55 / slate #6a7480`，只有 `sage` 与 `src/theme/tokens.ts:46-99` 一致（`iris #3A4FA0`、`rose #A8424A`、`amber #C8641E`、`sky #386C82`、`plum #6B4E71`、`coral #B85A42`、`slate #5B656E`）；`index.html:45-52` 标签写「鸢尾/玫瑰/鼠尾草/琥珀/天际/梅子/珊瑚/石板」，tokens.ts 的 `label` 是「深海青/胭脂红/青苔绿/赭石棕/霁青蓝/暮桑紫/赤陶橘/松烟灰」，7/8 不同。README 写 `colours are limited to the eight Electron swatches` 也只对 key 成立。 | 改法（二选一）：按 `src/theme/tokens.ts:46-99` 逐色抄 hex + label 进 `ACCENT_HEX` 与 `<select>`；或把 `app.js:52-54` 注释改成「Rust 壳自有色板」，README 不再称 Electron swatches。 |
+| 中 | `rust/apps/desktop/src/main.rs:232-241`、`rust/apps/desktop/src/main.rs:113-115`、`VERIFICATION.md:2019`、`rust/README.md:1438-1440` | `spec_restart` 分支 `let _ = win.close();` 吞掉关窗错误，随后**无条件** `hibernated.insert` / 清 active / save；而 `ensure_account_window` 对已存在窗口无条件 `return Ok(existing)`，不比对 spec。若 `close()` 失败或 `activate_account` 抢在窗口销毁前跑到，状态显示该号已休眠，但下次激活复用旧窗（旧 UA/代理），UA/代理变更永不生效且无任何报错。真壳留档 `ua-restart` 的 `hibernated:true / active:null / cardHibernated:true` 全来自这份账本，证明不了窗口真关了，更证明不了「下次唤醒按新 spec 重建」（`run_p831.mjs` 在 UA 改动后没有再 `activate_account`，也没读新窗的 `navigator.userAgent`）。 | 改法：`close()` 失败时返回 Err（或改 `destroy()`，失败时不要写 `hibernated`）；`ensure_account_window` 对 existing 窗口比对 account 的有效 UA/代理（或加 `pending_rebuild` 集合，命中则先关再建）；真壳脚本补「UA 改 chrome/custom → activate → 在账号窗内读 `navigator.userAgent`（或窗口列表）」，否则在 `VERIFICATION.md:2027` 缺口列表写明重建路径未验。 |
+| 低 | `rust/crates/musedesk-runtime/src/accounts_store.rs:108-111` vs `:151-153` | `create_account` 取 `draft.color` 只过滤空白不 trim（`" rose "` 原样进 `Account`，被 `validate_account` 拒成 `unknown color:  rose `）；`update_account` 则先 `trim()` 再校验，同一字段两条路径口径不一致（其它字符串字段 create/update 都不 trim，属既有问题，但 group 本轮已改 trim，更显得 color 口径不齐）。 | 改法：create 与 update 统一 `let c = c.trim(); if c.is_empty() { "sage" } else { c }`，并补一条 `d.color = Some(" rose ")` 的 runtime 单测。 |
+| 低 | `rust/apps/desktop/ui/style.css:301` | `git diff --check` 非空：`rust/apps/desktop/ui/style.css:301: trailing whitespace.`（`.account-item .acct-avatar { … }` 闭括号后多一个空格）。前几轮 VERIFICATION 都以「`git diff --check` 无输出」收口。 | 改法：删行尾空格。 |
+| 低 | `VERIFICATION.md:2006-2023`、`rust/README.md:1429-1452` | 有几处未验证项没写进「未验证 / 已知缺口」（`VERIFICATION.md:2027`）：(a) `set_zoom` 两处调用都 `let _ =`（`main.rs:144`、`:249`），真壳只核对了 `accounts[].zoomFactor` 字段，WebView2 实际缩放从未观测；(b) UA/代理重建后的首次唤醒未在真壳跑（见中 2）；(c) `muted` 在 Rust 壳没有任何消费方（`rust` 下 `muted` 只出现在 `account.rs` / `accounts_store.rs` 存取与前端徽标，`bot_cmds` / `executor` 的通知不改道），目前只是存字段 + 显示「静音」徽标，与原仓库「静音=不提醒」不等价；(d) `pinned` 阻止自动休眠本轮真壳没有重跑（只有 `runtime_flow` 的 `hibernation_picks_lru_skipping_pinned_and_active`）。 | 改法：在 `VERIFICATION.md` 第三十三轮「验证」或缺口列表各写明一句（README 同步 `set_zoom` 与重建未观测）。 |
+| 低 | `VERIFICATION.md:2019`、`rust/README.md:1443`、`verify-shell/builds.log` | 真壳 `PID 34048` 只在正文（「取自 `tasklist`」）出现：`p831_real.out` 不含 PID，`verify-shell/builds.log` 也没有本轮（build 33）条目——而该文件抬头写「build 时间 / PID / CDP 留档（rev37 低 6 / rev38 低 5 的惯例补齐，2026-12-19 起）」，前几轮每次都追加。CDP 56640 可复核（当前 `DevToolsActivePort` 首行 56640；release exe mtime 22:44:30 晚于全部改动源码，最新 `app.js` 22:42:29）。 | 改法：`builds.log` 补一行（构建耗时 / PID 34048 / CDP 56640 / `run_p831.mjs` → `p831_real.out`），或文档注明「本轮未追加 builds.log，PID 仅 tasklist 现场读数」。 |
+| 低 | `rust/README.md:1429` vs `VERIFICATION.md:2006` | 同一轮中文写「第三十三轮（P8.31）」，英文写 `Thirty-second pass (P8.31 …)`：P8.30（第三十二轮，侧栏折叠）只进了 VERIFICATION、没进 README（`git show 8c989e8 --stat` 无 README），英文序号自此比中文少 1。 | 改法：README 改 `Thirty-third pass`，或在 README 补 P8.30 段保持同序。 |
+
+### 非阻塞观察（NOTE）
+
+| 级别 | 位置 | 事实 |
+| --- | --- | --- |
+| NOTE | `rust/apps/desktop/src/main.rs:226-228` | `spec_restart` 直接比较 `custom_user_agent` 原文：mode 不是 `custom` 时改这个字段（旧残留值）也会关窗并让活跃号休眠；比较 `resolve_user_agent(mode, custom)` 的有效结果更贴合「UA 变了才重建」。UI 隐藏该输入且回填原值，所以现实路径难触发。 |
+| NOTE | `rust/apps/desktop/ui/app.js:79-81` | `avatar.dataset.color = acc.color || "sage"` 取原值而背景走 `accentHex()` 回退，遇到不在 8 色内的旧数据（`AccountStore::load` 不校验）会 `data-color="blue"` 但背景 sage；表单再保存一次会把 color 修成所选值（`fillAccountForm` 已回退 sage）。 |
+| NOTE | `rust/apps/desktop/ui/app.js:88-90` vs `src/components/Sidebar.tsx:402` | 副标题 host 取自存储的 `acc.url`，原仓库取 `rt?.currentUrl || acct.url`；账号内被站点重定向或 `navigate` 到别的 host 后本壳副标题仍是建号时的 host。 |
+| NOTE | `rust/scripts/ui_smoke.mjs:800-860` | 21 条断言确实钉行为（对照实验 7 红能由代码推出且与 `VERIFICATION.md:2024` 列的 7 条一致），但覆盖有缝：`f-custom-ua` 只查 classList 不查 computed style（`style.css:149-152` 有规则）；`contextmenu` 没断言 `defaultPrevented`（`app.js:147` 有调用）；无 `update_account` 失败时 `form-error` 展示与 `editingAccountId` 保留的断言；假后端 `update_account` 永远返回 `activeAccountId:null`（真后端保持原 active）；「card avatar recolored」与重渲染前的旧 DOM 节点比较背景。 |
+| NOTE | `rust/apps/desktop/ui/style.css`（缺 `.pinned` 规则）、`app.js:70-74`、`style.css:355-362` | `render()` 给 `li` 加了 `pinned` 类但无对应 CSS；`.row-actions` 仅 `:hover` 显示，⚙ 按钮键盘不可达（既有行按钮同样问题）。 |
+
+### 核查事实（逐项）
+
+- **克隆→校验→写回（通过）**：`accounts_store.rs:137-182` 先 `position` 取 `idx`，clone 到局部 `account`，逐字段打补丁，`normalize_url(&url)?`、`validate_account(&account)?`、`resolve_proxy(&account.proxy_url)?` 都过才 `book.accounts[idx] = account.clone()`；任一失败提前返回，库内原值不动。`runtime_flow.rs:123-170` 覆盖 create 带全字段、patch 改 color/zoom/muted/清 group、`neon` color 与 `zoom 9.0` 被拒后库内仍 `sky / 0.8`。我实跑 `cargo test --offline -p musedesk-runtime` → `runtime_flow` 11 passed（含 `original_account_settings_survive_create_and_patch`）、`p7_kinds` 13 passed、另一套 26 passed。
+- **create 默认值（通过，除低 3）**：`accounts_store.rs:104-124` `pinned→false` / `muted→false` / `zoom_factor→1.0` / `group→trim 后空则 None` / `color` 空则 `sage`。
+- **真壳反向校验（通过）**：`p831_real.out` 的 `invalid-color = {"err":"unknown color: neon","colorAfter":"sky"}` 与 `VERIFICATION.md:2025` 一致。
+- **`update_account`（`main.rs:200-255`）**：一次加锁内取 `old`/`new`、算 `spec_restart`、存盘、生成 `snap`（`:206-230`）；有窗口时 `spec_restart → close + hibernated + 仅当 active==id 清 active + save + 重算 snap`（`:232-241`），否则 url 变才 `navigate`（`:243-247`）、zoom 变（`> EPSILON`）才 `set_zoom`（`:248-250`）；无窗口（休眠号）什么都不做，下次 `activate_account → ensure_account_window` 建窗后 `set_zoom(account.zoom_factor)`（`:141-144`）。`emit_snapshot` 只发一次，返回 `snap` 与发出的一致。url 只 navigate、UA/代理才重建，与 `view_spec.rs:28-38`（UA/proxy 进 spec，WebView2 环境级参数）方向一致。
+- **前端（通过）**：`editingAccountId` 在 `fillAccountForm`（`app.js:1200-1201`）、取消（`:1227-1230`）、成功（`:1264`）三处重置；`+` 走 `openAccountForm(null)`（`:1225`）→ 所有字段显式赋值 + 标题/按钮复位（`:1202-1216`）+ `f-color` 回退 `sage`（`:1206`）+ `f-zoom` 回退 `1`（`:1207`）+ `f-ua` 回退 `auto`（`:1211`）+ `setCustomUaVisibility`（`:1215`）；`f-custom-ua` 显隐由 `f-ua` 的 `change` 驱动（`:1232`），CSS `.account-form .hidden{display:none}` 在 `style.css:149-152`；右键 `ev.preventDefault()`（`:146-149`）；`li.title` 含「右键编辑账号设置」（`:76`）；取消不清表单但下次打开全量回填，不串值；提交失败只写 `form-error`（`:1270-1272`）保留 `editingAccountId` 供重试。`fillAccountForm` 对未知 color 回退 sage、空 UA mode 回退 auto、空 zoom 回退 1。
+- **副标题 `note || host`（通过）**：`hostOf`（`app.js:60-62`）与 `Sidebar.tsx:45-51` 同实现；169 条 smoke 全过，无旧断言依赖完整 URL 文本；真壳截图里基线号显示 `muse.ai`、临时号显示「主号备注」。
+- **`validate_account` 白名单（通过，附注）**：`account.rs:142-144` 拒非 8 色；当前真 `accounts.json` 两号都是 `sage`，不被拒；`AccountStore::load`（`accounts_store.rs:69-76`）不校验，旧数据里非法 color 能读能显示，但任一次 `update_account` 会因整号校验报 `unknown color`，用户从表单保存（`f-color` 回退 sage）即可自愈——文档未提此点。`ACCENT_COLORS`（`account.rs:5-8`）与 `src/types.ts:1-9` 的 `AccentColorKey` 8 key 完全一致，与 `index.html:44-53` 的 8 个 option 一致。
+- **21 条 smoke 断言（通过，见 NOTE）**：diff 内 `ok(` 恰 21 条（`ui_smoke.mjs:803-859`），我实跑 `node rust/scripts/ui_smoke.mjs` → `169 passed, 0 failed, 169 total`。假后端（`:328-347`）create/update 键名与 Rust camelCase（`proxyUrl/customUserAgent/userAgentMode/zoomFactor` 等）一致；对照实验 7 条红名与 extra 值可复算，恢复后 `sha256sum rust/apps/desktop/ui/app.js` = `e41be2b746a9…`，前缀与 `VERIFICATION.md:2024` 一致。
+- **真壳留档核对（通过，除低 5/6）**：`p831_real.out` 6 段与 `VERIFICATION.md:2019`、`rust/README.md:1443-1450` 逐项一致（`acct-1a28ec41522-0`、rose/主号备注/工作/置顶|静音|工作、active 不变 zoom 1.5、UA 改 auto+sky+muted:false → active null/hibernated/cardHibernated/徽标「置顶|工作」、edit-form 的 title/sub/zoom=1.5/ua=auto/customHidden=true、cleanup 回 2 号）；我看了 `shots-release/06-account-settings.png`：编辑「P831临时号」表单、颜色天际、缩放 1.5、备注主号备注、分组工作、UA 默认、置顶勾选、静音未勾、自定义 UA 隐藏，卡片 P831临时号 置顶+工作 徽标 + 主号备注副标题 + 灰化头像，与输出一致；真机 `accounts.json` 与 `p831_accounts.backup.json` 字节相同（active `acct-1a28888b60a-1`），`accounts/` 只剩两个真号目录；`DevToolsActivePort` 首行 56640 与文档 CDP 一致；release exe mtime 22:44:30 晚于全部改动源码。
+- **行尾（通过）**：`VERIFICATION.md` 2059 行全 CRLF（0 裸 LF），`rust/README.md` 1619 行全 CRLF（0 裸 LF）；`REVIEW.md` 纯 LF；`git diff --check` 仅有 `style.css:301` 一处（见低 4）。
+- **我实跑的命令**：`node rust/scripts/ui_smoke.mjs` → 169/169；`cd rust && cargo test --offline -p musedesk-runtime --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → runtime_flow 11 passed（外加 26 + p7_kinds 13 全绿）；`git diff --check` → 1 条 trailing whitespace；`sha256sum rust/apps/desktop/ui/app.js`、`git status --short`（10 个 M，无未跟踪新文件）、读 `p831_real.out` / `run_p831.mjs` / `builds.log` / `DevToolsActivePort` / `accounts.json` / `p831_accounts.backup.json` / `06-account-settings.png`。
+
+### 必须修改项（改完可 PASS）
+
+1. **色板对齐或改口径（中 1）**：`app.js:55-58` 的 `ACCENT_HEX` 与 `index.html:45-52` 的标签按 `src/theme/tokens.ts:46-99` 抄（8 个 hex + 8 个 label），或把 app.js 注释与 README `the eight Electron swatches` 改成自有色板。
+2. **`spec_restart` 关窗结果不可吞（中 2）**：`main.rs:232-241` 的 `let _ = win.close();` 改为失败即返回错误（或 `destroy()` 且失败不写 `hibernated`）；`ensure_account_window` 的 existing 分支要比对 spec 或处理 pending rebuild，避免「标了 hibernated 却复用旧窗」；同时要么在真壳补验「改 UA → activate → 新窗 UA 生效」，要么在缺口列表写明未验。
+3. **低 3**：`accounts_store.rs:108-111` create 路径 `color.trim()`（空则 sage）+ 单测 `" rose "`。
+4. **低 4**：删 `rust/apps/desktop/ui/style.css:301` 行尾空格，让 `git diff --check` 干净。
+5. **低 5**：在 `VERIFICATION.md:2027` 缺口列表补 `set_zoom` 实际效果未观测 / UA 重建唤醒未验 / `muted` 无消费方 / `pinned` 真壳未重跑（README 同步一两句）。
+6. **低 6**：`builds.log` 补本轮条目或注明 PID 来源仅 `tasklist`。
+7. **低 7**：README `Thirty-second pass` 与 VERIFICATION `第三十三轮` 二选一对齐。
+
+### 独立意见
+
+实现主体是干净的：`update_account` 的克隆写回、`spec_restart` 分类（url 就地 navigate、UA/代理重建）、前端编辑/新建共用表单与 `editingAccountId` 生命周期都对得上，169 smoke / 11 runtime / 真壳留档与截图也能逐项复核到原文，`sha256` 与对照实验 7 红的算术都自洽，文档行尾与 HEAD 旧段保护也守住了。真正要动的是两处：一是色板只对齐 key、hex 和中文标签 7/8 都不是 `src/theme/tokens.ts` 的，而注释与 README 声称是「ported from the Electron app / eight Electron swatches」；二是 UA/代理重启这条主卖点在真壳里只观测到账本（`hibernated` 是无条件写入的），代码里 `close()` 的返回值还被丢掉、`ensure_account_window` 又无条件复用旧窗，失败路径下会静默不生效。加上 5 条低项（color trim 口径、`style.css:301` 尾空格、未验项未写缺口、builds.log 未追加、README 轮次序号）逐条改完即可 PASS。
+
+## § rev48 — P8.31 第三十三轮 rev2（rev47 修改复核）独立审议
+
+### 独立审议（P8.31 rev2 增量复核）
+
+- 结论：**PASS**（高 0 / 中 0 / 低 0；NOTE 2）——rev47 的 7 项必须修改全部落地，文档与代码/留档一致；未发现新阻塞或必须修项。
+- 审查范围：`git diff`（工作区 11 个文件 `+584 −44`：`REVIEW.md`、`VERIFICATION.md`、`rust/README.md`、`rust/apps/desktop/src/main.rs`、`ui/{app.js,index.html,style.css}`、`musedesk-runtime/src/{account.rs,accounts_store.rs}`、`tests/runtime_flow.rs`、`rust/scripts/ui_smoke.mjs`）、仓外 `verify-shell/{run_p831.mjs,p831_real.out,p831_accounts.backup.json,shots-release/06-account-settings.png,builds.log}`、真机 `%APPDATA%/com.musedesk.rust/accounts.json` 与 `accounts/`、`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort`、`dist/MuseDesk/MuseDesk.exe`、原仓库 `E:/第二电脑/Muse desk/muse-desk/src/{types.ts,theme/tokens.ts}`。全程只读，跑测试只写 `target/` 与临时目录；未改仓库其它文件、未 commit/push；唯一写入为本 `REVIEW.md`（追加本节 + 在第 1 行后插入一行 `<!-- rev: p8.31-account-settings-rev2 -->`，原第 1、2 行标记原文保留，仍纯 LF）。
+
+### rev47 必须修改项 1–7 核查
+
+| # | 严重度 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- | --- |
+| 1 | 通过（原中 1） | `rust/apps/desktop/ui/app.js:52-58`、`rust/apps/desktop/ui/index.html:44-53`、`rust/README.md:1435-1436`、`VERIFICATION.md:2014` | 8 色 hex 逐项等于原仓库 `EDITORIAL_SWATCHES`（`sage #2F5D46` / `iris #3A4FA0` / `amber #C8641E` / `rose #A8424A` / `sky #386C82` / `plum #6B4E71` / `coral #B85A42` / `slate #5B656E`，`app.js` 小写同值）；8 个中文标签逐字一致（青苔绿 / 深海青 / 赭石棕 / 胭脂红 / 霁青蓝 / 暮桑紫 / 赤陶橘 / 松烟灰）；注释与 README 「follow `src/theme/tokens.ts`」现为真 | 程序化比对 `label match True`、`hex match lower True`；原仓库 `src/theme/tokens.ts:46-99` |
+| 2 | 通过（原中 2） | `rust/apps/desktop/src/main.rs:234-241`、`:243-254`、`:113-115`、`VERIFICATION.md:2060`、`rust/README.md:1440-1442`、`:1455-1458`、`verify-shell/run_p831.mjs:107-114` | `win.close()` 失败 `map_err(...)?` 在写 `next_book` / `hibernated` 之前直接返回 Err；`ensure_account_window` existing 分支保持无条件复用，已在两份文档缺口列表写明未验（并补 `wake-after-ua` 仅账本、未读 `navigator.userAgent` / 未证新窗） | 代码路径核对；`p831_real.out:7` `wake-after-ua = {"active":"acct-1a28ed67c0e-0","hibernated":false,"ua":"auto","zoom":1.5}` 与文档一致 |
+| 3 | 通过（原低 3） | `rust/crates/musedesk-runtime/src/accounts_store.rs:108-112`、`:152-154`、`rust/crates/musedesk-runtime/tests/runtime_flow.rs:122-171` | create 路径 `map(trim).filter(!empty).unwrap_or("sage")`；update 同样 trim 后校验（非空 `" rose "` 口径一致；空值差异见 NOTE 1）；新增 `original_account_settings_survive_create_and_patch` 用 `d.color = Some(" rose ")` 断言 `acc.color == "rose"`，并覆盖非法 color/zoom 被拒且库内不变 | 实跑 `cargo test --offline -p musedesk-runtime` → `runtime_flow` 11 passed |
+| 4 | 通过（原低 4） | `rust/apps/desktop/ui/style.css:301` | 行尾空格已删；`git diff --check` 无输出、exit 0 | 实跑 `git diff --check` |
+| 5 | 通过（原低 5） | `VERIFICATION.md:2060`、`rust/README.md:1454-1460`、`VERIFICATION.md:2019` | 缺口列表补齐 `set_zoom` 返回值丢弃且页面实际缩放未观测、UA 重建唤醒仅账本（`wake-after-ua`）且未读 `navigator.userAgent`/未证新窗、`muted` 无通知消费方、`pinned` 仅单测未在真壳重跑；README 同步同四项 | 文档逐条对代码与留档；`run_p831.mjs` 无 `navigator.userAgent` 读取与 `pinned` 自动休眠调用 |
+| 6 | 通过（原低 6） | `verify-shell/builds.log:13` | 已补 build 33 条目，含首编/rev1 重编时间、PID 34048 CDP 56640 → PID 31036 CDP 59461、两轮临时号与截图名 | 实读 `builds.log:13`（13 行，纯 LF） |
+| 7 | 通过（原低 7） | `rust/README.md:1429`、`VERIFICATION.md:2006` | README 改为 `Thirty-third pass (P8.31 …)`，与 VERIFICATION「第三十三轮（P8.31）」对齐，文件内无残留 `Thirty-second pass` | grep 确认仅 1 处 `Thirty-third pass` |
+
+### 新发现问题
+
+| 级别 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- |
+| NOTE 1 | `rust/README.md:1436`、`VERIFICATION.md:2012`、`accounts_store.rs:108-112` vs `:152-154` | 两份文档写 create `color` trim「like `update_account` does」/「与改号同一口径」；严格说非空 trim 一致，但空/全空白时 create → `sage`、update → `validate_account` 拒 `unknown color:`。属措辞小瑕，不影响 UI（下拉恒非空）或本轮 7 项要求 | 代码逐行对比 |
+| NOTE 2 | `VERIFICATION.md:2019`、`verify-shell/builds.log:13`、`dist/MuseDesk/MuseDesk.exe` | 文档/日志记 rev1 重编结束 `23:05:24`；实测 `dist` exe mtime `23:05:29`（`rust/target/release/musedesk-desktop.exe` `23:05:21`），差 5 s，应为编译完成与拷贝到 dist 的计时差；产物与源码顺序仍成立（改动源码 mtime ≤ 23:00:06；`app.js` mtime `23:09:10` 来自对照实验备份/恢复，sha256 `c79ad51d20ff` 与 `verify-shell/app.js.p831.cf.bak` 相同） | `stat` 实测 |
+
+### 实跑命令与结果
+
+- `cd "E:/第二电脑/Muse desk/muse-desk/rust" && node scripts/ui_smoke.mjs` → **169 passed, 0 failed, 169 total**（exit 0），含 21 条 `accounts:` 断言。
+- `cd "E:/第二电脑/Muse desk/muse-desk/rust" && cargo test --offline -p musedesk-runtime --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → exit 0：site 1 / 23 / `p3_flow` 13 / `p5_graph_edit` 4 / `p6_pool` 26 / `p7_kinds` 13 / **`runtime_flow` 11 passed**（含新增 `original_account_settings_survive_create_and_patch`）/ doc-tests 0，合计 91 passed。
+- `cd "E:/第二电脑/Muse desk/muse-desk" && git diff --check` → 无输出，exit 0。
+- 留档/真机核对：`p831_real.out` 8 行（baseline / create `acct-1a28ed67c0e-0` / activate+zoom / ua-restart / invalid-color / edit-form / wake-after-ua / cleanup `n=2`）与 `VERIFICATION.md:2019`、`rust/README.md:1445-1458` 逐项一致；`DevToolsActivePort` 首行 `59461`；`accounts.json` 与 `p831_accounts.backup.json` byte-equal（sha256 `7d89500d9d4f`，active `acct-1a28888b60a-1`）；`accounts/` 仅 `acct-1a28888b5ad-0`、`acct-1a28888b60a-1` 两真号目录；`tasklist //FI "IMAGENAME eq MuseDesk.exe"` → 「没有运行的任务匹配指定标准」无残留；`dist/MuseDesk/MuseDesk.exe` mtime `2026-12-19 23:05:29`。
+
+### 行尾与工作区状态
+
+- `VERIFICATION.md` 2060 行全 CRLF（`crlf=2060, bare_lf=0`）；`rust/README.md` 1629 行全 CRLF（`crlf=1629, bare_lf=0`）；`REVIEW.md` 纯 LF（追加前 2857 行，事后复核仍无 `\r`）。
+- 工作区仍为 11 个已修改文件（审查前 `git diff --numstat`：`REVIEW.md` 58/0；本追加后 `REVIEW.md` +100/0、`VERIFICATION.md` 22/0、`README` 35/0、`main.rs` 71/6、`app.js` 93/15、`index.html` 27/1、`style.css` 101/7、`account.rs` 18/0、`accounts_store.rs` 26/15、`runtime_flow.rs` 51/0、`ui_smoke.mjs` 82/0），无未跟踪新文件，未 commit。
+
+### 独立意见
+
+rev47 的 7 项逐条复核通过：色板 hex 与中文标签已与原仓库 `EDITORIAL_SWATCHES` 完全对齐；`update_account` 的关窗失败不再吞错，existing 窗口复用与 UA 重建只在账本验证的边界已在缺口列表和 README 写清；create 的 `color.trim()` 与 `" rose "` 单测落地；`style.css` 尾空格删除后 `git diff --check` 干净；四项未验缺口与 build 33 留档补齐；README 轮次序号对齐。实跑 169 smoke / 91 runtime（runtime_flow 11）/ 真机与留档数据全部对得上，未发现新阻塞。两条 NOTE（空 color 口径措辞、exe mtime 与日志 5 s 差）不影响结论，可 PASS。

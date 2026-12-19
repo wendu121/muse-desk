@@ -36,16 +36,42 @@
           </div>
 
           <form id="account-form" class="account-form hidden" autocomplete="off">
+            <div id="account-form-title" class="form-title">新建账号</div>
             <input id="f-name" placeholder="名称（如：阿墨）" />
             <input id="f-url" placeholder="网址（如 muse.ai）" />
+            <div class="form-grid">
+              <label class="field"><span>颜色</span>
+                <select id="f-color">
+                  <option value="sage" selected>青苔绿</option>
+                  <option value="iris">深海青</option>
+                  <option value="amber">赭石棕</option>
+                  <option value="rose">胭脂红</option>
+                  <option value="sky">霁青蓝</option>
+                  <option value="plum">暮桑紫</option>
+                  <option value="coral">赤陶橘</option>
+                  <option value="slate">松烟灰</option>
+                </select>
+              </label>
+              <label class="field"><span>缩放</span>
+                <input id="f-zoom" type="number" min="0.5" max="3" step="0.05" value="1" />
+              </label>
+            </div>
+            <input id="f-note" placeholder="备注（可选，显示在账号列表）" />
+            <input id="f-group" placeholder="分组（可选，如 工作 / 个人）" />
             <input id="f-proxy" placeholder="代理，可选（http:// 或 socks5://）" />
             <select id="f-ua">
               <option value="auto">UA：默认</option>
               <option value="chrome">UA：Chrome</option>
               <option value="firefox">UA：Firefox</option>
+              <option value="custom">UA：自定义</option>
             </select>
+            <input id="f-custom-ua" class="hidden" placeholder="自定义 UA 字符串" />
+            <div class="check-row">
+              <label class="check"><input id="f-pinned" type="checkbox" /> 置顶（不被自动休眠）</label>
+              <label class="check"><input id="f-muted" type="checkbox" /> 静音</label>
+            </div>
             <div class="form-actions">
-              <button type="submit" class="primary">创建</button>
+              <button type="submit" id="btn-account-submit" class="primary">创建</button>
               <button type="button" id="btn-cancel-add">取消</button>
             </div>
             <div id="form-error" class="error"></div>

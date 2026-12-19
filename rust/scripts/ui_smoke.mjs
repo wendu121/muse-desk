@@ -324,6 +324,27 @@ const FAKE_TAURI = String.raw`
     window_toggle_maximize: () => null,
     window_close: () => null,
     activate_account: () => ({ accounts: db.accounts, activeAccountId: "acc-1", hibernated: [], maxActiveAccounts: 3 }),
+    hibernate_account: () => ({ accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 }),
+    create_account: (a) => {
+      const d = a.draft || {};
+      const acc = {
+        id: "acc-" + (db.accounts.length + 1), name: d.name || d.url || "", url: d.url || "",
+        color: d.color || "sage", note: d.note || "", group: d.group || null,
+        pinned: !!d.pinned, proxyUrl: d.proxyUrl || "", userAgentMode: d.userAgentMode || "auto",
+        customUserAgent: d.customUserAgent || "", zoomFactor: d.zoomFactor || 1,
+        muted: !!d.muted, createdAt: 1,
+      };
+      db.accounts.push(acc);
+      return { accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 };
+    },
+    update_account: (a) => {
+      const acc = db.accounts.find((x) => x.id === a.id);
+      if (!acc) throw new Error("unknown account: " + a.id);
+      const p = a.patch || {};
+      for (const k of Object.keys(p)) acc[k] = p[k];
+      if (acc.group === "") acc.group = null;
+      return { accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 };
+    },
   };
 
   window.__TAURI__ = {
@@ -776,6 +797,67 @@ const TEST_SRC = String.raw`
   await sleep(80);
   ok("accounts tab restored", !$("pane-accounts").classList.contains("hidden") && $("workbench").classList.contains("hidden"));
   ok("accounts_set_visible(true) called", window.__calls.some((c) => c.cmd === "accounts_set_visible" && c.args.visible === true));
+  // ---- accounts: 原仓库账号卡片功能设置（颜色头像 / 置顶·静音·分组徽标 / 备注·host 副标题 / 右键·⚙ 编辑设置）
+  const acctCards = () => Array.from(document.querySelectorAll("#account-list .account-item"));
+  const firstCard = acctCards()[0];
+  ok("accounts: card avatar uses color swatch", !!firstCard.querySelector(".acct-avatar") && firstCard.querySelector(".acct-avatar").dataset.color === "sage", firstCard.querySelector(".acct-avatar") && firstCard.querySelector(".acct-avatar").dataset.color);
+  ok("accounts: card avatar shows initial", firstCard.querySelector(".acct-avatar").textContent === "阿", firstCard.querySelector(".acct-avatar").textContent);
+  ok("accounts: subtitle falls back to host when note empty", firstCard.querySelector(".url").textContent === "muse.ai", firstCard.querySelector(".url").textContent);
+  ok("accounts: card carries edit hint title", firstCard.title.indexOf("右键编辑账号设置") >= 0, firstCard.title);
+
+  // 右键打开「编辑账号设置」，字段回填原值
+  firstCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  ok("accounts: contextmenu opens edit form", !$("account-form").classList.contains("hidden"), $("account-form").className);
+  ok("accounts: edit form title", $("account-form-title").textContent === "编辑「阿墨」", $("account-form-title").textContent);
+  ok("accounts: edit form submit label", $("btn-account-submit").textContent === "保存", $("btn-account-submit").textContent);
+  ok("accounts: edit form prefills", $("f-url").value === "https://muse.ai" && $("f-color").value === "sage" && $("f-zoom").value === "1" && $("f-ua").value === "auto" && !$("f-pinned").checked, $("f-url").value + "|" + $("f-color").value + "|" + $("f-zoom").value + "|" + $("f-ua").value);
+  ok("accounts: custom UA hidden unless custom", $("f-custom-ua").classList.contains("hidden"));
+
+  // 改设置并保存 → update_account 带全部原仓库字段
+  $("f-name").value = "阿墨改";
+  $("f-note").value = "主号";
+  $("f-group").value = "工作";
+  $("f-color").value = "rose";
+  $("f-zoom").value = "1.25";
+  $("f-pinned").checked = true;
+  $("f-muted").checked = true;
+  $("f-ua").value = "custom";
+  $("f-ua").dispatchEvent(new Event("change"));
+  ok("accounts: custom UA field shown for custom", !$("f-custom-ua").classList.contains("hidden"));
+  $("f-custom-ua").value = "MyUA/1.0";
+  $("account-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await sleep(40);
+  const updAcct = window.__calls.filter((c) => c.cmd === "update_account").pop();
+  const upd = updAcct && updAcct.args;
+  ok("accounts: update_account called with id", !!upd && upd.id === "acc-1", JSON.stringify(upd && upd.id));
+  ok("accounts: update_account patch carries original settings", !!upd && upd.patch.name === "阿墨改" && upd.patch.note === "主号" && upd.patch.group === "工作" && upd.patch.color === "rose" && upd.patch.zoomFactor === 1.25 && upd.patch.pinned === true && upd.patch.muted === true && upd.patch.userAgentMode === "custom" && upd.patch.customUserAgent === "MyUA/1.0", JSON.stringify(upd && upd.patch));
+  ok("accounts: form hidden after save", $("account-form").classList.contains("hidden"));
+  const card2 = acctCards()[0];
+  ok("accounts: card subtitle shows note", card2.querySelector(".url").textContent === "主号", card2.querySelector(".url").textContent);
+  const badges = Array.from(card2.querySelectorAll(".acct-badge")).map((b) => b.textContent).join("|");
+  ok("accounts: card shows pin / mute / group badges", badges === "置顶|静音|工作", badges);
+  ok("accounts: card avatar recolored", card2.querySelector(".acct-avatar").dataset.color === "rose" && card2.querySelector(".acct-avatar").style.background !== firstCard.querySelector(".acct-avatar").style.background, card2.querySelector(".acct-avatar").dataset.color);
+
+  // ⚙ 按钮打开编辑，取消不发 update_account
+  const updBefore = window.__calls.filter((c) => c.cmd === "update_account").length;
+  card2.querySelector(".row-actions button").click();
+  ok("accounts: gear opens edit form", !$("account-form").classList.contains("hidden") && $("account-form-title").textContent === "编辑「阿墨改」", $("account-form-title").textContent);
+  $("btn-cancel-add").click();
+  ok("accounts: cancel hides form without update", $("account-form").classList.contains("hidden") && window.__calls.filter((c) => c.cmd === "update_account").length === updBefore);
+
+  // ＋ 新建账号：默认「新建账号/创建」，提交带新字段的 draft
+  $("btn-add").click();
+  ok("accounts: add opens create form", !$("account-form").classList.contains("hidden") && $("account-form-title").textContent === "新建账号" && $("btn-account-submit").textContent === "创建", $("account-form-title").textContent + "/" + $("btn-account-submit").textContent);
+  $("f-name").value = "muse-C";
+  $("f-url").value = "muse.ai";
+  $("f-color").value = "sky";
+  $("f-zoom").value = "1.5";
+  $("account-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await sleep(40);
+  const newAcct = window.__calls.filter((c) => c.cmd === "create_account").pop();
+  ok("accounts: create_account draft carries color + zoom", !!newAcct && newAcct.args.draft.color === "sky" && newAcct.args.draft.zoomFactor === 1.5 && newAcct.args.draft.userAgentMode === "auto", JSON.stringify(newAcct && newAcct.args.draft));
+  ok("accounts: new account card appended", acctCards().length === 2 && acctCards()[1].querySelector(".name").textContent === "muse-C", acctCards().length);
+
   ok("no console-level failure banner", document.body.textContent.indexOf("failed to boot") < 0);
 
   return results;

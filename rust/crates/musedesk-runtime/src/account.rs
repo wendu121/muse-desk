@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_COLOR: &str = "sage";
 
+/// Portrait swatches ported from the Electron app (`AccentColorKey` in `src/types.ts`).
+pub const ACCENT_COLORS: [&str; 8] = [
+    "iris", "rose", "sage", "amber", "sky", "plum", "coral", "slate",
+];
+
 /// Chrome / Firefox UA strings used when the account asks for UA spoofing.
 /// Kept identical to the Electron implementation's intent (Google login compatibility).
 pub const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -73,6 +78,12 @@ pub struct AccountDraft {
     pub user_agent_mode: Option<UserAgentMode>,
     #[serde(default)]
     pub custom_user_agent: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub zoom_factor: Option<f64>,
 }
 
 /// Partial update for an existing account.
@@ -83,6 +94,8 @@ pub struct AccountPatch {
     pub name: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
@@ -95,6 +108,8 @@ pub struct AccountPatch {
     pub user_agent_mode: Option<UserAgentMode>,
     #[serde(default)]
     pub custom_user_agent: Option<String>,
+    #[serde(default)]
+    pub zoom_factor: Option<f64>,
     #[serde(default)]
     pub muted: Option<bool>,
 }
@@ -123,6 +138,9 @@ pub fn validate_account(a: &Account) -> Result<(), String> {
     }
     if !(0.5..=3.0).contains(&a.zoom_factor) {
         return Err("zoomFactor out of range (0.5..=3.0)".to_string());
+    }
+    if !ACCENT_COLORS.contains(&a.color.as_str()) {
+        return Err(format!("unknown color: {}", a.color));
     }
     Ok(())
 }

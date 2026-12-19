@@ -146,8 +146,63 @@ body {
   border-bottom: 1px solid var(--hairline);
 }
 
-.account-form.hidden {
+.account-form.hidden,
+.account-form .hidden {
   display: none;
+}
+
+.form-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--secondary);
+  padding: 0 2px 2px;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.account-form .field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.account-form .field span {
+  flex: none;
+}
+
+.account-form .field input,
+.account-form .field select {
+  flex: 1;
+  min-width: 0;
+}
+
+.check-row {
+  display: flex;
+  gap: 12px;
+  padding: 2px 2px 0;
+}
+
+.account-form .check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+.account-form .check input[type="checkbox"] {
+  height: auto;
+  width: 14px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .account-form input,
@@ -226,15 +281,22 @@ body {
   border-color: var(--accent);
 }
 
-.account-item.hibernated .dot {
-  background: var(--tertiary);
+.account-item.hibernated .acct-avatar {
+  filter: grayscale(0.85);
+  opacity: 0.55;
 }
 
-.account-item .dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+.account-item .acct-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
   background: var(--accent);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
 }
 
@@ -243,11 +305,43 @@ body {
   min-width: 0;
 }
 
+.account-item .name-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .account-item .name {
   font-size: 13.5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.account-item .acct-badge {
+  flex: none;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline);
+  background: var(--well);
+  color: var(--secondary);
+}
+
+.account-item .acct-badge.mute {
+  color: var(--flag);
+}
+
+.account-item .acct-badge.group {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: transparent;
+  max-width: 64px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .account-item .url {

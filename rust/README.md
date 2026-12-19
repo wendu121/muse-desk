@@ -1426,6 +1426,41 @@ contrast (different-account total
 send timestamps; different-account gaps varied 0.39–6.19 s. Still open: OS-profile-cleared cold
 start; a three-way / non-identical `merge_judge` set; rev42 low 1–4.
 
+Thirty-third pass (P8.31 — account-card settings parity with the Electron app). The account
+tab card now carries the original repo's account-level settings instead of name + url only: a
+colored initial avatar (`color`), `置顶` / `静音` / group badges, a `note || host` subtitle
+(`extractHost`, so no note shows `muse.ai`), and a right-click / gear `编辑账号设置` form (colour,
+note, group, proxy, UA default/Chrome/Firefox/custom + custom UA, zoomFactor 0.5–3.0, pin, mute);
+`+` opens the same form in `新建账号 / 创建` mode. `AccountDraft` takes `pinned` / `muted` /
+`zoomFactor`, `AccountPatch` takes `color` / `zoomFactor`; the eight swatches (hex + Chinese
+labels) follow `src/theme/tokens.ts`, `create_account` trims `color` like `update_account` does,
+and a rejected patch leaves the stored account untouched (the store patches a clone and commits
+only after validation). `update_account` applies effects to a live webview: url → `navigate`,
+zoom → `set_zoom` (also applied when a window is first built), and a UA / custom UA / proxy
+change closes the window and only after a successful `close()` marks the account hibernated
+(clearing the active pointer) so the next wake rebuilds it with the new spec; a failed close
+returns the error without touching the book. Evidence: `cargo test --offline -p musedesk-runtime`
+runtime_flow 11 passed (new `original_account_settings_survive_create_and_patch`); `node
+rust/scripts/ui_smoke.mjs` 148 → 169 passed (21 `accounts:` assertions); real shell
+`verify-shell/run_p831.mjs` (`p831_real.out`, release rebuilt after the rev1 fixes, shell PID
+31036 / CDP 59461): temporary account `acct-1a28ed67c0e-0` created with rose / note / group /
+pinned / muted / custom UA / zoom 1.25 → card avatar `rose`, subtitle `主号备注`, badges
+`置顶|静音|工作`; activate keeps it active on zoom 1.5; UA change returns `active: null` with the
+id in `hibernated` and the card hibernated (color `sky`, badges `置顶|工作`); `color: "neon"`
+errors `unknown color: neon` and leaves `sky`; right-click form prefilled (`f-zoom=1.5`,
+`f-ua=auto`, custom UA hidden); re-activate returns `wake-after-ua` (active restored, hibernated
+cleared, spec ua=auto/zoom 1.5 — ledger only); temp account deleted and `accounts.json` restored
+byte-equal to the two real accounts (`muse-A` / `muse-B`), screenshot
+`verify-shell/shots-release/06-account-settings.png`. Not observed / open: both `set_zoom` return
+values are ignored and the actual WebView2 page zoom was never read; the wake after a UA change
+only checked the ledger, not the rebuilt window's `navigator.userAgent` (and not that a fresh
+window was built); `ensure_account_window` still returns any existing window unconditionally, so
+a close still pending when the account is re-activated could reuse the old spec (not reproduced);
+`muted` is stored and badged only (no notification consumer in the Rust shell); `pinned` skipping
+auto-hibernation is covered by the runtime unit test only, not re-run in the real shell. Not
+ported in this pass: drag reorder, group filter strip, per-account cooldown timer, split view,
+context-menu items beyond settings, avatar upload / profile sync.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the

@@ -120,6 +120,57 @@ fn patch_updates_and_validates() {
 }
 
 #[test]
+fn original_account_settings_survive_create_and_patch() {
+    let mut book = AccountBook::default();
+    let mut d = draft("阿墨", "muse.ai");
+    d.color = Some(" rose ".into());
+    d.note = Some("主号".into());
+    d.group = Some(" 工作 ".into());
+    d.pinned = Some(true);
+    d.muted = Some(true);
+    d.zoom_factor = Some(1.25);
+    let acc = create_account(&mut book, d, 100).unwrap();
+    assert_eq!(acc.color, "rose");
+    assert_eq!(acc.note, "主号");
+    assert_eq!(acc.group.as_deref(), Some("工作"));
+    assert!(acc.pinned && acc.muted);
+    assert_eq!(acc.zoom_factor, 1.25);
+
+    let up = update_account(
+        &mut book,
+        &acc.id,
+        AccountPatch {
+            color: Some("sky".into()),
+            zoom_factor: Some(0.8),
+            muted: Some(false),
+            group: Some("  ".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(up.color, "sky");
+    assert_eq!(up.zoom_factor, 0.8);
+    assert!(!up.muted);
+    assert_eq!(up.group, None);
+
+    // unknown color / out-of-range zoom are rejected and leave the stored account untouched
+    assert!(update_account(
+        &mut book,
+        &acc.id,
+        AccountPatch { color: Some("neon".into()), ..Default::default() }
+    )
+    .is_err());
+    assert!(update_account(
+        &mut book,
+        &acc.id,
+        AccountPatch { zoom_factor: Some(9.0), ..Default::default() }
+    )
+    .is_err());
+    assert_eq!(book.accounts[0].color, "sky");
+    assert_eq!(book.accounts[0].zoom_factor, 0.8);
+}
+
+#[test]
 fn delete_clears_active_pointer() {
     let mut book = AccountBook::default();
     let acc = create_account(&mut book, draft("a", "https://a.com"), 1).unwrap();

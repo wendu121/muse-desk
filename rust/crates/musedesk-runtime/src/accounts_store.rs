@@ -107,16 +107,20 @@ pub fn create_account(
         url,
         color: draft
             .color
-            .filter(|c| !c.trim().is_empty())
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
             .unwrap_or_else(|| "sage".to_string()),
         note: draft.note.unwrap_or_default(),
-        group: draft.group.filter(|g| !g.trim().is_empty()),
-        pinned: false,
+        group: draft
+            .group
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty()),
+        pinned: draft.pinned.unwrap_or(false),
         proxy_url: draft.proxy_url.unwrap_or_default(),
         user_agent_mode: draft.user_agent_mode.unwrap_or(UserAgentMode::Auto),
         custom_user_agent: draft.custom_user_agent.unwrap_or_default(),
-        zoom_factor: 1.0,
-        muted: false,
+        zoom_factor: draft.zoom_factor.unwrap_or(1.0),
+        muted: draft.muted.unwrap_or(false),
         created_at: now_ms,
     };
     validate_account(&account)?;
@@ -131,26 +135,29 @@ pub fn update_account(
     id: &str,
     patch: AccountPatch,
 ) -> Result<Account, String> {
-    let account = book
+    let idx = book
         .accounts
-        .iter_mut()
-        .find(|a| a.id == id)
+        .iter()
+        .position(|a| a.id == id)
         .ok_or_else(|| format!("unknown account: {id}"))?;
+    // Work on a clone and only commit after validation: a rejected patch (bad url / color /
+    // zoom / proxy) must leave the stored account exactly as it was.
+    let mut account = book.accounts[idx].clone();
     if let Some(name) = patch.name {
         account.name = name.trim().to_string();
     }
     if let Some(url) = patch.url {
         account.url = normalize_url(&url)?;
     }
+    if let Some(color) = patch.color {
+        account.color = color.trim().to_string();
+    }
     if let Some(note) = patch.note {
         account.note = note;
     }
     if let Some(group) = patch.group {
-        account.group = if group.trim().is_empty() {
-            None
-        } else {
-            Some(group)
-        };
+        let g = group.trim();
+        account.group = if g.is_empty() { None } else { Some(g.to_string()) };
     }
     if let Some(pinned) = patch.pinned {
         account.pinned = pinned;
@@ -167,9 +174,13 @@ pub fn update_account(
     if let Some(muted) = patch.muted {
         account.muted = muted;
     }
-    validate_account(account)?;
+    if let Some(zoom) = patch.zoom_factor {
+        account.zoom_factor = zoom;
+    }
+    validate_account(&account)?;
     crate::account::resolve_proxy(&account.proxy_url)?;
-    Ok(account.clone())
+    book.accounts[idx] = account.clone();
+    Ok(account)
 }
 
 /// Removes the account and clears the active pointer if it pointed at it.

@@ -138,7 +138,11 @@ pub(crate) fn ensure_account_window(
         builder = builder.parent(&main).map_err(|e| e.to_string())?;
     }
 
-    builder.build().map_err(|e| e.to_string())
+    let built = builder.build().map_err(|e| e.to_string())?;
+    // per-account zoom (Electron `webContents.setZoomFactor`): applied once the view exists;
+    // a later change goes through `update_account` while the window is live.
+    let _ = built.set_zoom(account.zoom_factor);
+    Ok(built)
 }
 
 fn emit_snapshot(app: &AppHandle, snap: &StateSnapshot) {
@@ -193,15 +197,76 @@ fn create_account(
 }
 
 #[tauri::command]
-fn update_account(
+async fn update_account(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     patch: AccountPatch,
 ) -> Result<StateSnapshot, String> {
-    let mut inner = state.inner.lock().map_err(|_| lock_err())?;
-    book_update_account(&mut inner.book, &id, patch)?;
-    state.store.save(&inner.book).map_err(|e| e.to_string())?;
-    Ok(snapshot_of(&inner))
+    // Validate on a clone of the book: nothing is written until the live webview accepts the
+    // change (or there is no window at all).
+    let (old, new, spec_restart, had_window, next_book) = {
+        let inner = state.inner.lock().map_err(|_| lock_err())?;
+        let old = inner
+            .book
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+            .ok_or_else(|| format!("unknown account: {id}"))?;
+        let mut next = inner.book.clone();
+        book_update_account(&mut next, &id, patch)?;
+        let new = next
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+            .ok_or_else(|| format!("unknown account: {id}"))?;
+        // UA + proxy are fixed when the WebView2 environment is built, so changing either drops
+        // the live window (it wakes with the new spec); url + zoom can be applied in place.
+        let spec_restart = old.user_agent_mode != new.user_agent_mode
+            || old.custom_user_agent != new.custom_user_agent
+            || old.proxy_url != new.proxy_url;
+        let had_window = app.get_webview_window(&account_label(&id)).is_some();
+        (old, new, spec_restart, had_window, next)
+    };
+
+    // A failed close aborts the patch instead of recording a dormant account whose window would
+    // still run the old UA / proxy.
+    if spec_restart && had_window {
+        if let Some(win) = app.get_webview_window(&account_label(&id)) {
+            win.close()
+                .map_err(|e| format!("close account window: {e}"))?;
+        }
+    }
+
+    let snap = {
+        let mut inner = state.inner.lock().map_err(|_| lock_err())?;
+        inner.book = next_book;
+        if spec_restart && had_window {
+            inner.hibernated.insert(id.clone());
+            if inner.book.settings.active_account_id.as_deref() == Some(id.as_str()) {
+                inner.book.settings.active_account_id = None;
+            }
+        }
+        state.store.save(&inner.book).map_err(|e| e.to_string())?;
+        snapshot_of(&inner)
+    };
+
+    if !spec_restart {
+        if let Some(win) = app.get_webview_window(&account_label(&id)) {
+            if old.url != new.url {
+                if let Ok(url) = tauri::Url::parse(&new.url) {
+                    let _ = win.navigate(url);
+                }
+            }
+            if (old.zoom_factor - new.zoom_factor).abs() > f64::EPSILON {
+                let _ = win.set_zoom(new.zoom_factor);
+            }
+        }
+    }
+    emit_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]

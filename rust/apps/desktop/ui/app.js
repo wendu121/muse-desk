@@ -49,6 +49,18 @@ function accountName(id) {
 
 /* ---- accounts ---------------------------------------------------------- */
 
+/* Portrait swatches + helpers ported from the Electron app (src/theme/tokens.ts,
+   Sidebar.tsx `extractHost`): the account card shows the color avatar, pin / mute badges,
+   `note || host` as its subtitle and a right-click "edit account settings" entry. */
+const ACCENT_HEX = {
+  sage: "#2f5d46", iris: "#3a4fa0", amber: "#c8641e", rose: "#a8424a",
+  sky: "#386c82", plum: "#6b4e71", coral: "#b85a42", slate: "#5b656e",
+};
+function accentHex(color) { return ACCENT_HEX[color] || ACCENT_HEX.sage; }
+function hostOf(url) {
+  try { return new URL(url).hostname.replace(/^www\./, ""); } catch (_) { return url; }
+}
+
 function render() {
   const list = $("account-list");
   list.textContent = "";
@@ -58,26 +70,46 @@ function render() {
     li.className =
       "account-item" +
       (acc.id === state.activeAccountId ? " active" : "") +
-      (isHibernated(acc.id) ? " hibernated" : "");
+      (isHibernated(acc.id) ? " hibernated" : "") +
+      (acc.pinned ? " pinned" : "");
+    li.dataset.accountId = acc.id;
+    li.title = `${acc.name} · 右键编辑账号设置`;
 
-    const dot = document.createElement("span");
-    dot.className = "dot";
-    li.appendChild(dot);
+    const avatar = el("span", "acct-avatar", (acc.name || "?").trim().slice(0, 1).toUpperCase());
+    avatar.style.background = accentHex(acc.color);
+    avatar.dataset.color = acc.color || "sage";
+    li.appendChild(avatar);
 
     const meta = document.createElement("div");
     meta.className = "meta";
+    const nameLine = document.createElement("div");
+    nameLine.className = "name-line";
     const name = document.createElement("div");
     name.className = "name";
     name.textContent = acc.name;
-    const url = document.createElement("div");
-    url.className = "url";
-    url.textContent = acc.url;
-    meta.appendChild(name);
-    meta.appendChild(url);
+    nameLine.appendChild(name);
+    if (acc.pinned) nameLine.appendChild(el("span", "acct-badge", "置顶"));
+    if (acc.muted) nameLine.appendChild(el("span", "acct-badge mute", "静音"));
+    if (acc.group) nameLine.appendChild(el("span", "acct-badge group", acc.group));
+    meta.appendChild(nameLine);
+    const sub = document.createElement("div");
+    sub.className = "url";
+    sub.textContent = acc.note || hostOf(acc.url);
+    sub.title = acc.url;
+    meta.appendChild(sub);
     li.appendChild(meta);
 
     const actions = document.createElement("div");
     actions.className = "row-actions";
+
+    const gear = document.createElement("button");
+    gear.title = "编辑账号设置";
+    gear.textContent = "⚙";
+    gear.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openAccountForm(acc);
+    });
+    actions.appendChild(gear);
 
     const hb = document.createElement("button");
     hb.title = "休眠";
@@ -111,6 +143,10 @@ function render() {
     li.appendChild(actions);
 
     li.addEventListener("click", () => activate(acc.id));
+    li.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      openAccountForm(acc);
+    });
     list.appendChild(li);
   }
 
@@ -1155,15 +1191,45 @@ for (const head of document.querySelectorAll(".sec-head[data-sec]")) {
 }
 applySectionCollapse();
 
-$("btn-add").addEventListener("click", () => {
-  $("account-form").classList.toggle("hidden");
+let editingAccountId = null;
+
+function setCustomUaVisibility() {
+  $("f-custom-ua").classList.toggle("hidden", $("f-ua").value !== "custom");
+}
+
+function fillAccountForm(acc) {
+  editingAccountId = acc ? acc.id : null;
+  $("account-form-title").textContent = acc ? `编辑「${acc.name}」` : "新建账号";
+  $("btn-account-submit").textContent = acc ? "保存" : "创建";
+  $("f-name").value = acc ? acc.name : "";
+  $("f-url").value = acc ? acc.url : "";
+  $("f-color").value = acc && ACCENT_HEX[acc.color] ? acc.color : "sage";
+  $("f-zoom").value = String(acc && acc.zoomFactor ? acc.zoomFactor : 1);
+  $("f-note").value = acc ? acc.note || "" : "";
+  $("f-group").value = acc && acc.group ? acc.group : "";
+  $("f-proxy").value = acc ? acc.proxyUrl || "" : "";
+  $("f-ua").value = acc && acc.userAgentMode ? acc.userAgentMode : "auto";
+  $("f-custom-ua").value = acc ? acc.customUserAgent || "" : "";
+  $("f-pinned").checked = !!(acc && acc.pinned);
+  $("f-muted").checked = !!(acc && acc.muted);
+  setCustomUaVisibility();
   $("form-error").textContent = "";
-  if (!$("account-form").classList.contains("hidden")) $("f-name").focus();
-});
+}
+
+function openAccountForm(acc) {
+  fillAccountForm(acc || null);
+  $("account-form").classList.remove("hidden");
+  $("f-name").focus();
+}
+
+$("btn-add").addEventListener("click", () => openAccountForm(null));
 
 $("btn-cancel-add").addEventListener("click", () => {
   $("account-form").classList.add("hidden");
+  editingAccountId = null;
 });
+
+$("f-ua").addEventListener("change", setCustomUaVisibility);
 
 $("btn-hibernate").addEventListener("click", async () => {
   try {
@@ -1176,14 +1242,26 @@ $("btn-hibernate").addEventListener("click", async () => {
 
 $("account-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const draft = {
+  const fields = {
     name: $("f-name").value.trim(),
     url: $("f-url").value.trim(),
+    color: $("f-color").value,
+    note: $("f-note").value.trim(),
+    group: $("f-group").value.trim(),
     proxyUrl: $("f-proxy").value.trim(),
     userAgentMode: $("f-ua").value,
+    customUserAgent: $("f-custom-ua").value.trim(),
+    zoomFactor: Number($("f-zoom").value) || 1,
+    pinned: $("f-pinned").checked,
+    muted: $("f-muted").checked,
   };
   try {
-    state = await invoke("create_account", { draft });
+    if (editingAccountId) {
+      state = await invoke("update_account", { id: editingAccountId, patch: fields });
+    } else {
+      state = await invoke("create_account", { draft: fields });
+    }
+    editingAccountId = null;
     $("account-form").reset();
     $("account-form").classList.add("hidden");
     $("form-error").textContent = "";
