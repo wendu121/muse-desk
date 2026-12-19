@@ -1365,6 +1365,30 @@ is from the `run_pool` source comment (only phase wall times were measured); the
 start / reload was not re-run; concurrency / cancel on the real site; a three-way or non-identical
 judge candidate set.
 
+Thirtieth pass (P8.28 — real-site cold start and `chrome-error` reload on muse.ai). Build 32,
+no rebuild. New scripts outside the repo: `verify-shell/run30_cold_real_site.mjs`,
+`verify-shell/proxy_toggle.mjs`, `verify-shell/run30b_err_reload_realsite.mjs`. Cold start
+(`run30.cold.out`, green): the shell auto-activates muse-A at launch, so the script first
+`hibernate_account`s each account (closing its webview), then `activate_account` (fresh
+webview, first navigation to `https://muse.ai`), samples that webview's own CDP every 200 ms
+and calls `theater_wait_composer` (script-default 120 s timeout; the `.out` does not print the argument). muse-A: new CDP 58987, attached +464 ms,
+https loading +2280 ms, composer +3363 ms, wait **true 2687 ms**, complete +3677 ms; muse-B:
+new CDP 50881, attached +413 ms, loading +2459 ms, composer +2666 ms, wait **true 2466 ms**,
+complete +3293 ms; `errorDocs=0` in both (direct navigation reached the site). Error reload
+(`run30b.errreal.out` / `run30b.errreal6.out`, both green): shell restarted with
+`--proxy-server=127.0.0.1:8795` (proxy_toggle: blackhole drops CONNECT → chrome-error,
+forward tunnels to muse.ai); blackhole 4 s → two chrome-error docs (+770 ms, +982 ms, gap
+212 ms), forward at +4024 ms, https doc first sampled +6520 ms, wait **true at +7101 ms**;
+blackhole 6 s → error docs +733 ms and +5786 ms (gap 5053 ms: a fresh error doc while still
+blackholed), forward at +6002 ms, https doc sampled +10829 ms
+(`evalErrs=2`), wait **true at +19271 ms**. Sampler "first seen" times are wall-clock polls
+and lag the doc's `performance.timeOrigin` (e.g. +10829 ms vs ~+6.8 s after activate);
+Chromium's own CONNECT retries show in the proxy log, so error-doc count is not a navigate
+count; the script asserts wait=true, >=2 error docs before forward, the final state and the
+proxy counters, not who issued each navigation (in `errreal6` the https doc origin is only
+1023 ms after the second error doc's origin), so 'the wait's own navigate recovered it' is
+inference. Still open: OS-level cold start (profile cleared); real-site concurrency / cancel.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1383,7 +1407,7 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `proj-1a28c36b633-2`) with the same non-null diff and pinned the live side-chat panel
   behaviour (compose click hides the bubbles; its header chip is no longer read as the reply).
   The Twenty-ninth pass ran `bot_pool` / `merge_judge` / `subgraph` on the live site
-  (`run29.muse.out`); still unrun on the live site: concurrency / cancel.
+  (`run29.muse.out`); the Thirtieth pass ran the real-site cold start (`run30.cold.out`: hibernate -> activate fresh webview, wait true 2687 / 2466 ms) and `chrome-error` reload (`run30b.errreal.out` / `run30b.errreal6.out`: wait true at 7101 / 19271 ms after 4 s / 6 s of blackholed proxy then forward); still unrun on the live site: concurrency / cancel.
 - **Reply guard is element-identity + content hash** (Seventeenth/Eighteenth pass): the pre-send snapshot stamps
   every assistant bubble (`data-muse-seen`) and the extractor tags the element it read
   (`data-muse-pick`), so `reply_is_stale` asks whether that element existed before the send and

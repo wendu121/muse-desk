@@ -2725,3 +2725,39 @@ rev44 判 REVISIONS_REQUIRED（高 0 / 中 2 / 低 9）。两条中项都处理�
 - **低 9（引用的 judge JSON 非逐字）** — 已改文档：`runs.judge.output` 逐字照抄 `run29.muse.out`（键序 `choice/judge/keywords/out/score/scores`，`scores` 全字段），README 改为字段摘要不再冒充逐字。
 
 本轮仓库改动仍是 3 份纯文档（`VERIFICATION.md` 1940 → 1972 行 `+33 −1`、`rust/README.md` 1502 → 1533 行 `+33 −2`、`REVIEW.md` 追加 rev44 + 本段），源码零改动、壳未重编（build 32，PID 32372，CDP 53005）；加固后的 run29 在真站上全绿。
+
+## § rev45 — P8.28 第三十轮（文档轮）独立审议
+
+### 结论
+
+**REVISIONS_REQUIRED**（高 0 / 中 1 / 低 2）。本轮只改两份文档，数字、行尾、旧段保留与 README 的 `Launch note` / `### Next (P7+)` 替换都核对通过；但文档把「两次都证明…靠自身 `navigate` 回到 `https://muse.ai/`」与「黑障期 5 s 间隔那次重载」写成已证事实，脚本和代理日志里没有 `navigate` 计数、也无法与 Chromium 自身的失败重试区分（6 s 跑的时间关系还反证了「5 s reload 后再由 `navigate` 回站」这一因果链），属于把推断写成已验证，需要改成观察口径。
+
+### 发现表
+
+| 严重度 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- |
+| 中 | `VERIFICATION.md:1958-1959`、`VERIFICATION.md:1964`、`rust/README.md:1382`、`verify-shell/run30b_err_reload_realsite.mjs:11-12` | 文档写「`run30b.errreal6.out` … 间隔 5053 ms —— 黑障期 5 s 间隔那次重载在仍不可达时又落了一张错误页」「两次都证明…在代理恢复可达后靠自身 `navigate` 回到 `https://muse.ai/`」，README 写「the 5 s reload lands on another error doc while still blackholed」，脚本头注释写「切 forward 之前 ≥2 个错误文档（证明黑障期重载确实发生了，不是 Chromium 自己的 30 s 退避重试）」。实际脚本断言（`:174-179`）只检查 `waitRes===true`、`waitAt<=timeout+5 s`、`errDocs>=1`、`errBeforeFlip>=2`、末采样、代理 `blackholed>=1 && forwarded>=1`，**没有任何 `navigate` 计数或调用观测**；`VERIFICATION.md:1964` 自己也承认「没给 navigate 单独计数」。6 s 跑的 `origin` 差：错误文档 1797685470609 → 1797685475621（差 5012 ms），https 文档 1797685476644 距第二个错误文档只有 1023 ms（距 proxy 日志 `run30.proxy.log:101` 的 `mode → forward` 1797685475910 只有 744 ms），且代理日志里 5 s 间隔的 CONNECT 串（`:92-94` 的 1797685470602-0614 到 `:98-100` 的 1797685475617-5625，间隔 5003 ms）与 Chromium 自身 5 s 退避重试（P8.26 已记 1 s / 5 s / 30 s）完全同形；P8.26 已记「错误页每次失败导航都是新文档（origin 变）」，所以 `errBeforeFlip>=2` 不能排除纯 Chromium 重试，也不能证明第二个错误文档来自 shell 的 5 s reload。文档把「这条错误文档来自哪次重载 / 最终恢复由 `wait_for_composer` 的 `navigate` 触发」写成事实，证据只到「观察到了 ≥2 个错误文档并最终恢复、`wait` 返回 true」。改法：主结论改成「观察到恢复 + 黑障期出现 ≥2 个错误文档；恢复由 shell 的 `navigate` 还是 Chromium 自身重试无法从本轮留档区分（未记录 navigate 次数）」，删「两次都证明…靠自身 navigate」，README 括号里的因果改成推断（与同段末尾「error-doc count is not a navigate count」一致），脚本头注释的「证明…不是 Chromium 自己…」改成「只保证黑障期至少有第二个错误文档（来源不区分）」。 |
+| 低 | `VERIFICATION.md:1942`、`verify-shell/builds.log:11` | 「重启后 PID 39720、主 CDP 62951，重启前 PID 37244、主 CDP 58402」中的两个 PID 只在主代理自写的 `builds.log` 第 11 行出现；`run30.cold.out:1` 写 `main cdp: 58402 pid arg n/a`，`run30b.errreal.out:1` / `run30b.errreal6.out:1` 只有 `main cdp: 62951`，脚本不记录壳 PID，原始留档无法独立复核 PID。CDP 58402 / 62951 可复核。改法：删 PID 或注明「PID 取自 `builds.log` 启动记录，`.out` 未记录 PID」。 |
+| 低 | `rust/README.md:1374`、`VERIFICATION.md:1946` | 写冷启动 `theater_wait_composer` 用「120 s budget / `timeoutMs: 120000`」，但 `run30.cold.out` 不打印实传 `timeoutMs`，留档只能证明脚本默认参数是 `120000`（`run30_cold_real_site.mjs:26`），无法证明实际调用传了这个值。改法：写「脚本默认 timeoutMs=120000（`.out` 未打印实参）」。 |
+
+### 对自审的复核
+
+- **数字核对（通过）**：`run30.cold.out` 与 `VERIFICATION.md:1948-1950`、`rust/README.md:1374-1377` 逐项一致：muse-A 旧 CDP 50463 → 新 CDP 58987，+464 / +585 / +2280 / +3363 / wait true 2687（返回 +3365）/ +3677；muse-B 旧 CDP 51901 → 新 CDP 50881，+413 / +459 / +2459 / +2666 / wait true 2466（返回 +3016）/ +3293；`errorDocs=0`、muse-B `evalErrs=1`、`final sample null` 的 v1 留档 `run30.cold.v1.out:4-9` 也一致。
+- **B 段数字核对（通过，除因果措辞）**：`run30b.errreal.out:5-19` 的 `+653 / +770 / +982（gap 212）/ +4024 / +6520 / +6939 / +7174 / wait true +7101 / blackholed 9 / forwarded 23 / connects 39`、`origin 1797685431318 / 1797685431547 / 1797685436571` 与文档一致；`run30b.errreal6.out:5-19` 的 `+733 / +5786（gaps 5053）/ +6002 / +10829 / +19218 / wait true +19271 / evalErrs=2 / blackholed 21 / forwarded 40 / connects 71`、`origin 1797685470609 / 1797685475621 / 1797685476644` 与文档一致。
+- **自审「已验证 vs 观察」口径**：A 段、代理配置、脚本存在性与参数、断言列表（`verify-shell/run30b_err_reload_realsite.mjs:174-179` 的六类断言；冷启动 `run30_cold_real_site.mjs:186-188` 的三条断言）都属实；问题只在 B 段把「恢复机制」和「5 s 间隔那次重载」写成已被断言/日志证明（见中 1），自审正文一边写「没给 navigate 单独计数」一边在主结论写「两次都证明…靠自身 navigate」，前后口径不一致。
+- **行尾与旧段（通过）**：`VERIFICATION.md` 2001 行全部 CRLF（无裸 LF、无 `\r\r`），`rust/README.md` 1554 行全部 CRLF；diff 仅新增 29 行 / 22 行加 1 行替换，rev44 及之前正文未动；`rust/README.md:1389` 的 `Launch note (this sandbox)` 仍在原位，`### Next (P7+)` 只替换了那一条 bullet（无重复旧句）；`REVIEW.md` 前 2727 行及首行 `<!-- reviewed-by: independent-subagent -->` 未动，本次仅追加本节（LF）。
+- **其它一致项**：`verify-shell/proxy_toggle.mjs`、`run30_cold_real_site.v1.bak` 存在；`run30.proxy.log:47` 的 `mode → forward` 与 errreal 的 flip `+4024 ms` 对应、`:101` 与 errreal6 的 `+6002 ms` 对应；`builds.log:11` 追加行存在且未改旧行。
+
+### 独立意见
+
+本轮工程动作本身（真站冷启动观测、4 s/6 s 黑障代理下恢复、文档数字誊写）完成度不低，行尾与旧段保护也干净；唯一实质问题是文档把「观察到恢复」升级成「证明了 `theater_wait_composer` 的 `navigate` 把页面带回来、且中间那次是 5 s reload」，而脚本没有观测 navigate、代理日志显示 Chromium 自己也会在 5 s 处重试并产生新错误文档（P8.26 已记录），6 s 跑的 https `origin` 距第二个错误文档仅 1023 ms，也看不出「第二个错误文档由 5 s reload 产生、然后再重载回站」的链条。建议按中 1 把措辞收回到「观察到 ≥2 个错误文档、wait 最终返回 true、恢复机制未单独观测（navigate 次数未计）」，并同步脚本头注释；两条低项顺手改掉即可 PASS。
+
+### 主线程处理（rev45 之后，commit 前）
+
+rev45 判 REVISIONS_REQUIRED（高 0 / 中 1 / 低 2）。三条都改在文档与仓外脚本里（仓库仍只动 3 份文档，源码零改动、build 32 未重编）：
+
+- **中（因果过度断言）** — 已改文档 + 脚本头注释：`VERIFICATION.md` B 段末条改为只列六条断言 + 新增「**未证的因果**」一段（壳 `win.navigate` 与 Chromium 自身重试没有计数断言；`errreal6` 第二个错误文档 origin …475621 → https 文档 origin …476644 仅 1023 ms，在 +6002 ms 切 forward 后约 0.7 s，不能凭「5 s 间隔」坐实重载是壳发的；「靠自身 navigate 恢复」属推断）；`errreal6` 那条「黑障期 5 s 间隔那次重载…」改为「仍处黑障期时又出现一张新错误文档，触发方未断言」；观察第 2 条补「恢复由壳 navigate 触发属推断」；`rust/README.md` 的 gap 5053 ms 括注改为 `a fresh error doc while still blackholed`，并补一段说明断言范围与推断；`verify-shell/run30b_err_reload_realsite.mjs` 头注释第 11–12 行「证明…不是 Chromium 自己 30 s 退避重试」改为「只证黑障期又出现了新错误文档；不区分由壳 navigate 还是 Chromium 自身重试触发」。
+- **低 1（PID 只见于自写 builds.log）** — `VERIFICATION.md` 第三十轮首段补 PID 来源：重启时 `tasklist` 与 builds.log；两份 `.out` 本身不带 PID（`run30.cold.out` 第 1 行 `pid arg n/a`，`run30b.*.out` 只记主 CDP）；rev45 复核当时 `tasklist` 仍见 PID 39720、`DevToolsActivePort` 首行 62951。`verify-shell/builds.log` 第 11 行的 PID 后标注「（tasklist）」。
+- **低 2（120 s 未在 .out 打印）** — `VERIFICATION.md` 改为「`theater_wait_composer{accountId, timeoutMs}`（timeoutMs 取脚本默认 `process.argv[4] || 120_000`；`.out` 不打印该实参，只能从脚本默认值确认 120 s）」；`rust/README.md` 改为 `script-default 120 s timeout; the .out does not print the argument`。
+
+改后未重跑（只改注释与文字，断言/产物未动）；行尾复核：`VERIFICATION.md` 2001 行纯 CRLF、`rust/README.md` 1557 行纯 CRLF、`REVIEW.md` 纯 LF、`run30b_err_reload_realsite.mjs` / `builds.log` 纯 LF。仓库改动：`VERIFICATION.md` `+29 -0`、`rust/README.md` `+25 -1`、`REVIEW.md` 追加 rev45 + 本段。
