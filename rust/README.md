@@ -1389,6 +1389,43 @@ proxy counters, not who issued each navigation (in `errreal6` the https doc orig
 1023 ms after the second error doc's origin), so 'the wait's own navigate recovered it' is
 inference. Still open: OS-level cold start (profile cleared); real-site concurrency / cancel.
 
+Thirty-first pass (P8.29 — real-site concurrency and cancel on muse.ai). Build 32, no rebuild;
+fresh shell PID 9568 (from `tasklist`; the `.out` files do not record the shell PID) / main CDP
+65043 (`run31.real31d.out:1`) without proxy args (the shell from the Thirtieth pass was killed). New script `verify-shell/run31_real_concurrency_cancel.mjs` drives real bots
+`real-bot-A` (`bot-1a288fa020f-0`, muse-A) / `real-bot-B` (`bot-1a288fa5bcc-1`, muse-B). Final
+run `run31.real31d.out` green: stage A (different accounts, same tick) P1 `proj-1a28e81f7ae-a`
+11.10 s / P2 `proj-1a28e81f7b9-b` 11.49 s (gap 389 ms, total 11.49 s), `out-1.md` `CONC-A` /
+`CONC-B`, all nodes attempt 1; stage B (both `real-bot-A`) P3 `proj-1a28e822b81-c` 14.47 s / P4
+`proj-1a28e822b90-d` 26.13 s (gap 11.66 s = one full turn, total 26.13 s), `CONC-C` / `CONC-D`,
+attempt 1; stage C (`in -> bot_chat{A} -> bot_chat{B} -> out`, `project_cancel` at +1.21 s while
+botA ran) ends `status=cancelled`, `in` / `botA` done, `botB` cancelled attempt 1, `out` cancelled
+attempt 0, only `botA-1.md` (no `botB-1.md` / `out-1.md`), events end `node.dispatched botB`
+then `project.cancelled "2 node(s) stopped"`, flag cleared. Shapes: `get_project().status` stays
+at its last persisted value (`idle`) during a step (`state.json` is written at step end), so
+"in flight" is read from disk (events has `node.dispatched botA`, no `node.completed botA`, no
+`state.json`); `project_cancel` returns `{ok, status:"idle"}` at once while the step is in flight
+(it builds a throwaway `Executor` at `bot_cmds.rs:1169` just for `emit_report`, no step runs) and
+the cancel fires at the next checkpoint (right after botA returns, +10.723 s -> +10.726 s);
+the event log still contains `node.dispatched botB` because `chain` records `EmitEvent` before
+`RunNode`'s `poll_cancel()` (`executor.rs:511`) — botB never ran. The first run used the shell
+launched with `--proxy-server=127.0.0.1:8795`; `run31.real31.out` only covers the first 120 s
+of polling (`status=idle disp=0 runs=null out=null`, events stop at `node.dispatched bot`; P5
+stops at `node.dispatched botA`, flag left on disk). The later disk state lives in the project
+dirs: `proj-1a28e77fb06-0/events.jsonl:5` has muse-A's `node.retrying "等待「muse-A」回复超时
+（240s）；发送前气泡 0 个；空快照重拍 2 次"`, `proj-1a28e77fb5f-1/events.jsonl:5` has the muse-B
+one and its `state.json` shows `bot` done on `attempt: 2` with `out="CONC-B"` (state.json mtime
+21:27:16, ~278.7 s after `project.started` ts 1797686557620; in-step event `ts` are pinned to
+step start at `executor.rs:349`, so the "~4 min" has no event timestamp to back it). The
+muse-A page texts `未确认送达` / `仍在发送中` were seen via the probe only and are not archived
+in any `.out`. A shell without proxy args ran all three stages in 10–16 s per turn, attempt 1
+— do not use the test proxy for real-site runs. Red runs were over-strict script assertions:
+`real31b` failed `C-botB-not-dispatched` (expected no `node.dispatched botB`), `real31c` failed
+`A-gap` (different-account gap <= 3 s; actual 6186 ms). Parallelism evidence is the timing
+contrast (different-account total
+~ one turn vs same-account total ~ two turns, same-account gap 11.6–12.5 s), not server-side
+send timestamps; different-account gaps varied 0.39–6.19 s. Still open: OS-profile-cleared cold
+start; a three-way / non-identical `merge_judge` set; rev42 low 1–4.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1407,7 +1444,7 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `proj-1a28c36b633-2`) with the same non-null diff and pinned the live side-chat panel
   behaviour (compose click hides the bubbles; its header chip is no longer read as the reply).
   The Twenty-ninth pass ran `bot_pool` / `merge_judge` / `subgraph` on the live site
-  (`run29.muse.out`); the Thirtieth pass ran the real-site cold start (`run30.cold.out`: hibernate -> activate fresh webview, wait true 2687 / 2466 ms) and `chrome-error` reload (`run30b.errreal.out` / `run30b.errreal6.out`: wait true at 7101 / 19271 ms after 4 s / 6 s of blackholed proxy then forward); still unrun on the live site: concurrency / cancel.
+  (`run29.muse.out`); the Thirtieth pass ran the real-site cold start (`run30.cold.out`: hibernate -> activate fresh webview, wait true 2687 / 2466 ms) and `chrome-error` reload (`run30b.errreal.out` / `run30b.errreal6.out`: wait true at 7101 / 19271 ms after 4 s / 6 s of blackholed proxy then forward); the Thirty-first pass ran concurrency / cancel (`run31.real31d.out`: different-account pair total 11.5 s, same-account pair gap 11.7 s, cancel at +1.2 s ends `cancelled` with botB not run); still unrun: OS-profile-cleared cold start, a three-way / non-identical `merge_judge` set.
 - **Reply guard is element-identity + content hash** (Seventeenth/Eighteenth pass): the pre-send snapshot stamps
   every assistant bubble (`data-muse-seen`) and the extractor tags the element it read
   (`data-muse-pick`), so `reply_is_stale` asks whether that element existed before the send and
