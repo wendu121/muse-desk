@@ -35,6 +35,29 @@ pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
   return 'none';
 })()"##;
 
+/// Returns the document's `performance.timeOrigin` (as a string) when the webview is sitting on
+/// Chromium's network-error document (`chrome-error://chromewebdata/` — what WebView2 shows after
+/// a failed navigation, e.g. muse.ai unreachable at cold start), and `""` on any real page.
+///
+/// Measured on builds 30/31 (2026-12-19) with an account pointed at a dead port: on the error page
+/// `location.protocol === 'chrome-error:'`, `document.title` = the host, a `#main-frame-error`
+/// element is in the body, plain `eval` still runs, and every failed navigation produces a **new**
+/// error document with a new `timeOrigin` (`probe_err_origin.b31.out`: …680.1 → …028.8 → …034.8 →
+/// …2051.8, one per reload). The origin is what tells "a fresh error page" apart from "the same
+/// error page still showing while its reload is in flight".
+pub const ERROR_PAGE_ORIGIN_SCRIPT: &str = r##"(() => {
+  try {
+    const err =
+      location.protocol === 'chrome-error:' ||
+      Boolean(document.getElementById('main-frame-error')) ||
+      Boolean(document.body && document.body.classList && document.body.classList.contains('neterror'));
+    if (!err) return '';
+    return String(performance.timeOrigin);
+  } catch (e) {
+    return '';
+  }
+})()"##;
+
 use serde::{Deserialize, Serialize};
 
 /// Mirrors `buildExtractLastReplyScript`: `Math.max(200, Math.floor(maxLength))`.

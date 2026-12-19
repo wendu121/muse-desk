@@ -8,7 +8,7 @@
 //! `WebviewRunner`, then report the resulting project + graph state back to the frontend.
 
 use crate::theater_cmds::{
-    activate_window, eval_value, inject_message, open_new_side_chat, wait_for_composer,
+    activate_window, eval_value, inject_message, open_new_side_chat, wait_for_composer, NO_RELOAD_URL,
 };
 use crate::{lock_err, now_ms, AppState};
 use musedesk_core::domain::{Bot, Project, ProjectEvent};
@@ -746,7 +746,7 @@ async fn run_prompt_in_webview(
 
     // Bring the account on stage (creates the webview if it was hibernated) and open a fresh chat.
     let win = activate_window(&app, &state, &account).await?;
-    if !wait_for_composer(&win, FIRST_COMPOSER_TIMEOUT_MS).await {
+    if !wait_for_composer(&win, FIRST_COMPOSER_TIMEOUT_MS, &account.url).await {
         return Err(format!(
             "「{}」输入框加载超时，请确认已登录并处于对话页",
             account.name
@@ -755,7 +755,7 @@ async fn run_prompt_in_webview(
     if is_muse_host(&account.url) {
         open_new_side_chat(&win).await;
         tokio::time::sleep(Duration::from_millis(SIDE_CHAT_SETTLE_MS)).await;
-        wait_for_composer(&win, SIDE_CHAT_COMPOSER_TIMEOUT_MS).await;
+        wait_for_composer(&win, SIDE_CHAT_COMPOSER_TIMEOUT_MS, NO_RELOAD_URL).await;
     }
 
     // Baseline = whatever the last assistant bubble says before we send; a reply that never
@@ -1654,7 +1654,7 @@ mod tests {
         assert!(!stall_resend_due(0, true, false, true, false), "too early to resend");
         let src = include_str!("bot_cmds.rs");
         assert!(src.contains(concat!("attempts < REPLY_STALL_MAX_RESENDS && muse && ", "!saw_streaming && candidate_empty && past_stall")));
-        assert!(src.contains(concat!("if !wait_for_composer(&win, FIRST_COMPOSER_", "TIMEOUT_MS).await {")));
+        assert!(src.contains(concat!("if !wait_for_composer(&win, FIRST_COMPOSER_", "TIMEOUT_MS, &account.url).await {")));
         assert!(!src.contains(concat!("wait_for_composer(&win, HANDOFF_COMPOSER_", "TIMEOUT_MS)")));
         // the stall watchdog runs after the send, right after the stale check inside the `other`
         // arm (the only place the full reply read happens), and feeds the helper the real state

@@ -1,4 +1,5 @@
-<!-- reviewed-by: independent-subagent (rev42: p8.25-resend-tail) -->
+<!-- reviewed-by: independent-subagent -->
+<!-- rev43: p8.26-chrome-error-reload -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2559,3 +2560,87 @@ rev42 判 PASS（高 0 / 中 0 / 低 8）。源码 / 构建零改动（`bot_cmds
 - **低 8（`run26` first 的 budget `90_000` 与断言 `< 90_000` 相等，真慢到 90 s 会先报 `res null`）** — 已改脚本：`verify-shell/run26_stall_resend.mjs` 的 first 预算 90 s → 100 s（断言仍 `< 90_000`）。
 
 本轮未改源码 / 未重编：构建仍是第 30 次构建（47.34 s，PID 3404，CDP 60612，`musedesk-desktop` 16 passed，runtime 1/23/13/4/26/13/10/0，smoke 26/26）。行尾复查：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md` 纯 CRLF（CR=LF=1878）、`rust/README.md` 纯 CRLF（CR=LF=1458）；`git diff --check` 无输出。
+
+## § rev43
+
+结论：**REVISIONS_REQUIRED**（高 0 / 中 1（阻断）/ 低 9）。P8.26 的改动面、行号、行尾、测试与仓外留档本身都对得上（desktop 17 passed、runtime 1/23/13/4/26/13/10/0、smoke 26、`git diff --check` 干净；`run28.b31.out` / `run28.b31.noreload.out` / `run27.b31.out` / 三份 probe 留档 / `builds.log` 的数字逐项核对一致；`theater_cmds.p8.26.bak` 与现文件 sha256 同为 `d5ba34ca7807d441…`，还原是字节级的），E1/E2/E3 的 panic 行号列号算术也与源码自洽。**但 `wait_for_composer` 的重载是电平触发、间隔 5 s，短于真站实测的导航超时（36 s 落到 chrome-error / `ERR_TIMED_OUT` 直连 49.7 s 超时），而重载后的待定导航期间旧的 chrome-error 文档仍是当前文档 → 探针继续为真 → 每 5 s 一次 `win.navigate()` 把进行中的导航掐掉重来。** 主机慢但可达（首字节 >5 s）时页面永远提交不了，`wait_for_composer` 只能等到超时——这正好是用户第 ② 项要解决的场景，三个相位都没覆盖（A/B 是毫秒级成功，C 是 RST 秒失败），文档却把「恢复压到 ≤5 s」写成了无条件结论。另有 9 条低。
+
+### 逐条核对
+
+- **`git status --short`**：6 个 ` M ` 文件，与声明一致（我跑 `cargo test` / `cargo check` 后仍只有这 6 个 + 我要写的 `REVIEW.md`）。
+- **`git diff --numstat`**：`52 1 VERIFICATION.md` / `34 1 rust/README.md` / `3 3 rust/apps/desktop/src/bot_cmds.rs` / `96 7 rust/apps/desktop/src/theater_cmds.rs` / `17 0 rust/crates/musedesk-runtime/src/theater.rs` / `5 0 rust/crates/musedesk-runtime/tests/p2_parity.rs`。`git show HEAD:<f> | wc -l`：theater_cmds **351**、theater.rs **209**、p2_parity **549**、bot_cmds **1783** → 351+96−7=440、209+17=226、549+5=554、1783 不变，行数与声明一致；**`theater_cmds.rs` 的「`+89 −10`」写错（见低 1）**。
+- **行尾**：`theater_cmds.rs` CR=440 / LF=440（纯 CRLF）、`VERIFICATION.md` CR=LF=1929、`rust/README.md` CR=LF=1491；`theater.rs` / `p2_parity.rs` / `bot_cmds.rs` 保持 LF（`git diff` 的 LF→CRLF 提示是 `core.autocrlf=true` 既有行为）。`git diff --check` 无输出、exit 0。
+- **`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline`**：实测 **17 passed**，含 `theater_cmds::tests::wait_for_composer_reloads_a_chrome_error_page`。
+- **`cargo test --manifest-path rust/Cargo.toml -p musedesk-runtime --offline`**：实测 1 / 23 / 13 / 4 / 26 / 13 / 10 / 0，全 0 failed。
+- **`node rust/scripts/extract_fences_smoke.mjs`**：`26 passed, 0 failed, 26 total`。
+- **`cargo check -p musedesk-desktop --offline`**：`Finished dev profile`，无 rustc 警告。
+- **源码行号**：`theater.rs:38-53` `IS_ERROR_PAGE_SCRIPT`、`p2_parity.rs:52-56`、`theater_cmds.rs:22` 导入 / `:104-107` 常量 / `:109-116` 纯函数 / `:118-144` `wait_for_composer` / `:126-128` composer 先判 / `:129` error 探针 / `:130-131` since_last / `:133` 打戳 / `:134-136` parse+navigate / `:139-142` deadline+250 ms / `:208-227` `theater_wait_composer`（`:211` State、`:216-225` 取 url、`:226` 调用）/ `:311`、`:318`、`:365`、`:377` 调用点 / `:392-440` 单测；`bot_cmds.rs:749`、`:758`、`:1657`。全部对得上。
+- **调用点齐全**：全仓 `grep wait_for_composer` 只有 theater_cmds 5 处 + bot_cmds 2 处（外加测试文本），无遗漏的两参调用；`theater_wait_composer` 只注册在 `main.rs:517`，无前端调用方，加 `State` 不改 JS 接口（run28 的 `invoke("theater_wait_composer", {accountId, timeoutMs})` 在 build 31 上成功返回 true）。
+- **E1 / E2 / E3**：受只读约束我没有改源码重跑，按源码核算 panic 位置：E1 删 `:129-138`（10 行）后 `i_err` 行 418 → 408，列 92 正好落在 `.unwrap()` 的 `.` 上；E2 `:400:9` 是 `assert_eq!` 起点；E3 `:423:96` 是 `i_set` 的 `.unwrap()`。三条与声明一致（**「前移 9 行」写错，见低 3**）。
+- **留档 `run28.b31.out`**：A `ageMs 55908 / quietMs 6194 / bursts 25`、`result true / elapsedMs 265`、页面 `http://127.0.0.1:8797/chat?tag=ERRREL` / title `mock-muse ERRREL` / `composer true`；B `ageMs 42079 / quietMs 20691 / bursts 14`、`elapsedMs 6658`、`status completed`、三节点 `["done",1,""]`、out 含 `[ERRREL] echo:`；C `result false / elapsedMs 6075`、页面仍 chrome-error；`ASSERTIONS all passed` / `EXIT 0`——与文档逐项一致。
+- **留档 `run28.b31.noreload.out`**：A `result false / 20067 ms`、仍 chrome-error；B `18431 ms` completed；C `6086 ms` false；`FAILURES` 4 条（A-result / A-elapsed / A-page / B-elapsed）、`EXIT 1`——与文档一致。
+- **留档 `run27.b31.out`**：turn1 45585 ms `SECOND-FAST#2`、turn2 5631 ms `SECOND-FAST#3`、`sends count 3 / gaps [31194, 13498]`、`ASSERTIONS all passed` ✓。
+- **留档 `probe_err_idle.b31.noreload.out`**：`recovered after 1554 ms`、页面变 `http://127.0.0.1:8797/chat?tag=IDLE` ✓。**`probe_err_retry150.b31.noreload.out`**：162 条连接 ✓、30 s 静默窗 39.55→69.57（30014 ms）与 91.82→121.83（30009 ms）✓；**「35 串」与留档不符（见低 2）**。
+- **`builds.log` build 31 行**：`88 s (无重载对照 99 s / 还原重编 112 s)`、`PID 39740`、`CDP 63319`、`run28.b31.out 全绿 (A true 265 ms / B 6658 ms / C false 6075 ms)`、`run28.b31.noreload.out 4 红 (A false 20067 ms / B 18431 ms)`、`run27.b31.out 45585 + 5631 ms` ✓（PID 归属见低 9）。
+- **判别力（静默窗假设）**：成立且有数据支撑。`probe_err_retry150` 的串间间隔只有 1 s / 5 s / 30 s 三档（串内相邻连接 1–31 ms），连续 6 s 无连接意味着已越过 1 s、5 s 两档、落进 30 s 档；两个无重载相位（A 20067 ms、B 18431 ms 才靠 Chromium 自己恢复）反证静默窗确实成立，所以「有重载 265 ms / 无重载 >20 s」的差异只能来自重载本身，不是 mock 起来后 Chromium 自己救回来的。
+- **`theater_cmds.p8.26.bak`**：sha256 `d5ba34ca7807d441db8fd736053a5c31f0687ad860f60eb2225fe8db5fbcafe7`，与现文件 `cmp` 一致（对照构建还原是字节级的）。
+
+### 高 / 中 / 低（新发现）
+
+高：无
+
+中（阻断 1 条）：
+
+1. **5 s 重载间隔短于实测导航超时，重载后的待定导航期间旧 chrome-error 文档仍是当前文档 → 每 5 s 一次 `win.navigate()` 把进行中的导航掐断重来**（`theater_cmds.rs:129-138`）
+   - 探针只读当前文档（`theater.rs:44-53`：`location.protocol` / `#main-frame-error` / `body.neterror`），区分不了「导航失败后的错误页」和「导航进行中、旧错误页仍在显示」。Chromium 在新文档提交前保留旧文档（在错误页上点重载时页面会一直显示旧错误页，直到新尝试有结果），所以待定导航期间 `IS_ERROR_PAGE_SCRIPT` 仍返回 true。
+   - `error_page_reload_due(Some(≥5000))` 为真（`:111-116`）→ 第 5 s 再 `navigate()`（`:132-136`），把上一个导航取消重来。
+   - 本项目自己的实测：P8.19 记「首次导航 36 s 落到 chrome-error」「muse.ai 不可达 `ERR_TIMED_OUT`，curl 直连 49.7 s 超时」（`VERIFICATION.md:1899` 长行）。即真站一次导航要几十秒才有结果，远大于 5 s。
+   - 三个相位都没覆盖 >5 s 的待定导航：相位 A/B 的 mock 在 265 ms / 6.6 s 内完成（`run28.b31.out:6`、`:13`），相位 C 是死端口 RST 秒失败（`:17`）；计数口也是 accept 即断（`run28_chrome_error_reload.mjs:55-58`）。
+   - 后果：(1) 主机慢但可达（首字节 >5 s）时，每次重载都掐断上一次，页面永远提交不了，`wait_for_composer` 只能等到超时——比不改还差（不改时那一次导航会完成，`probe_err_idle` 实测 mock 起来 1554 ms 自恢复）；(2) 主机 connect 挂住（21–50 s）时，90 s 预算里每 5 s 新开一条连接、每次都被自己掐断，是 18 次半截连接而不是 18 次完整重试（文档 `VERIFICATION.md:1890`「90 s 预算 ≈ 18 次」只数了次数，没算每次取消上一次）。
+   - 文档把「重载把恢复从最坏 ~30 s 压到 ≤5 s」当无条件结论（`VERIFICATION.md:1852`、`rust/README.md:1311-1313`），没限定「主机响应 <5 s」，也没进「未改 / 仍缺」（`VERIFICATION.md:1887-1894`）。
+   - 修法（二选一，均不影响现有断言）：(a) 电平触发改「新错误文档触发」——探针改成返回 `performance.timeOrigin`（新错误文档必变，非错误页返回 0），主机侧存 `last_error_origin: Option<f64>`，只有 `origin != last` 才 `navigate`（同文档还在显示 = 导航还在路上，不动），再叠 5 s 下限；(b) 一行止血——`ERROR_PAGE_RELOAD_GAP_MS` 5_000 → ≥40_000（大于实测 36 s 导航超时）。首次命中仍立即重载，相位 A 的 `elapsed < 8000` 与相位 C 的 `[6000, 12000]` 都不受影响（首次重载在 t=0，第二次落在 40 s 之外）。
+   - 另需补一个慢响应相位：TCP accept 后 sleep 8 s 再回 mock 页，断言有重载时页面仍能在 `wait_for_composer` 预算内提交——这是本轮唯一无法从现有留档判断的行为，我按只读约束没有在运行中的壳上做这个实验，属「无法独立验证」。
+
+低：
+
+1. **`+89 −10` 与 `git diff --numstat` 不符**（`VERIFICATION.md:1859`）— 实测 `96 7 rust/apps/desktop/src/theater_cmds.rs`（351+96−7=440）。改成「`+96 −7`」。
+2. **「35 串」与留档不符，且「串内 ~1 s 间距」说反了**（`VERIFICATION.md:1852`、`VERIFICATION.md:1899` 长行、`rust/README.md:1311`）— 按 `run28` 自己的 500 ms 归并规则（`run28_chrome_error_reload.mjs:71-75`），`probe_err_retry150.b31.noreload.out` 是 **47 串**（162 条连接、每串 3–4 条都对；串间间隔 1 s / 5 s / 30 s 三档，串内相邻连接 1–31 ms，median 1 ms）。改成「47 串」「串间 1 s / 5 s」。
+3. **「删块后行号前移 9 行」算错**（`VERIFICATION.md:1871`）— E1 删的是 `:129-138` 共 10 行，418 − 10 = 408 才与 `:408:92` 自洽。改成「10 行」。
+4. **侧聊等待把错误页重载回账号入口 URL，可能静默发错会话**（`theater_cmds.rs:318`、`:377`；`bot_cmds.rs:758` 传的是 `&target.url` / `&account.url`）— 若 `open_new_side_chat` 之后页面落到 chrome-error，重载会回到主对话，随后 `inject_message` 在主页找到输入框、把消息发进主对话并返回 `ok: true`（改之前错误页上没有输入框，`inject_message` 会失败并报 `ERR_SEND_FAILED`）。触发概率低（SPA 点击不产生顶层导航），但后果是静默发错会话；要么侧聊等待不重载（传 `None` / 空 url 跳过），要么重载后若 composer 来自别的 URL 就判失败。
+5. **每拍多一次 eval，拍距与超时上限都变长**（`theater_cmds.rs:126-142`）— 普通慢加载页上两次 `eval_value` 可能各吃满 2 s 超时 → 一拍 ~4.25 s（原来 ~2.25 s），composer 最多晚 ~2 s 才被发现；deadline 是事后判断（`:139`），实际超时 = `timeout_ms` + 最多 ~4.25 s（`:226` 的 12 s 预算最坏 ~16.3 s）。文档「deadline 判断与 250 ms 轮询照旧」没提这层放大。
+6. **单测把行尾、缩进和调用点计数钉死**（`theater_cmds.rs:427` 钉 `\r\n` + 16 空格；`:429` `count() == 5`；`:434` / `:438` `!contains("TIMEOUT_MS).await")`）— 文件一旦被规范化成 LF（或 rustfmt 动这一行）测试就红而行为没变；后两条对未来合法的第 6 处调用或 `tokio::time::timeout(TIMEOUT_MS).await` 也会误红。`:427` 改成只钉 `let _ = win.navigate(parsed);` 更稳。
+7. **`last_reload` 是单次调用内的局部变量**（`theater_cmds.rs:124`）— 同一流程里连着两次 `wait_for_composer`（`bot_cmds.rs:749`→`:758`、`theater_cmds.rs:311`→`:318`、`:365`→`:377`）各自从 `None` 起算，前一次刚重载过、下一次仍会立刻再导航一次；另外打戳（`:133`）在 `url.parse`（`:134`）之前，解析失败也占掉 5 s 窗口（当前 `validate_account` 强制 http(s)（`account.rs:121`），实际不会发生）。
+8. **两处「已实测」没有留档**（`VERIFICATION.md:1853`）— 「`run28` 首版实测 A 1315 ms、B 8194 ms 全绿」：`run28.out` 已被末次全绿跑覆盖（与 `run28.b31.out` 字节相同，2023 字节），首版数据无从核对；`probe_err_page.mjs` 的 build 30 输出也没落盘，所以第三个 needle `body.neterror` 只有前两个（`location.protocol` / `#main-frame-error`）在 run28 输出里有实证（`mainErr:true`、`proto:"chrome-error:"`）。
+9. **PID 39740 对应的是「还原重编 112 s」而不是「build 31 首次 88 s」**（`VERIFICATION.md:1879`、`:1899` 长行、`builds.log` build 31 行）— 39740 启动于 19:20:02，二进制 mtime 19:19:24；账号 id 时间戳也对得上：无重载对照 `acct-1a28e0314eb-6` = 19:14:56（早于 19:20:02），全绿跑 `acct-1a28e07eae0-0` = 19:20:13，`run27` `acct-1a28e09d630-3` = 19:22:19。文档把「首次 88 s」和 PID 39740 并排写容易读成同一个壳；建议写明「全绿跑用的是还原重编（112 s）那份二进制」。
+
+### 其它核查结果（相符，无问题）
+
+- 题目点名的几处：
+  - **重载目标用 `account.url` 会不会把用户从合法页拽走**：不会——只有探针为真（chrome-error 文档）才导航，正常页不触发；`account.url` 与建窗时的 `WebviewSpec.url` 是同一个字符串（`view_spec.rs:29` 直接 clone），且 `validate_account` 强制 `http://` / `https://`（`account.rs:121`），所以 `url.parse::<tauri::Url>()` 实际恒成功，`if let Ok(parsed)` 是兜底。
+  - **`HAS_COMPOSER_SCRIPT` 为真且页面是错误页**：不可能同时成立；代码先判 composer、`true` 直接 `return true`（`theater_cmds.rs:126-128`），错误页上没有 `textarea`（`run28.b31.out:3` `composer:false`）。
+  - **错误页上 eval 的耗时**：相位 C 6075 ms 里 24 拍 × 2 次 eval、250 ms 睡眠占 6000 ms ⇒ 每次 eval ≈ 1.5 ms，不拖拍。
+  - **`theater_wait_composer` 的 `lock()` 是否跨 await**：不跨——`let url = { … };` 在 `:216-225` 内结束（`?` 也在块内 return），`.await` 在 `:226`。
+  - **`win.navigate` 在 WebView2 上是否同步返回**：Tauri 的 `WebviewWindow::navigate` 投递后立即返回 `Result`，不阻塞；错误被 `let _ =` 吞掉，下一拍（≥5 s）再试——与文档「先打戳后导航」一致。
+  - **`last_reload` 成功后不重置**：函数 `return true` 即结束，无影响。
+  - **`url.parse::<tauri::Url>()` 对 `about:blank` / 非法 url**：`normalize_url` 会把无 scheme 的输入补成 `https://…`、带非 http(s) scheme 的直接拒（`account.rs:103-115`），持久化的 `account.url` 一定可 parse。
+- 单测的 needle 都拆成 `concat!` 两段，`include_str!` 不会自匹配（`:406-438`）；`error_page_reload_due` 四态断言覆盖 `None` / `0` / `4999` / `5000`。
+- `IS_ERROR_PAGE_SCRIPT` 手写在 `theater.rs`（不在 `theater_scripts.rs` 生成文件里），与既有 `NEW_SIDE_CHAT_SCRIPT` 的 Tauri 适配先例一致，不动 `gen_theater_scripts.py`。
+- 文档位置：`VERIFICATION.md:1846` 第二十八轮段到 `:1895`（`rev43 复审意见见 REVIEW.md`），缺口长行 `:1899` 末尾追加的第二十八轮句与轮次段数字一致；`rust/README.md:1293` Twenty-eighth pass 段、`:1424` Next 段尾追加句与正文一致。
+- 构建产物 / 工作区：我只跑了只读的 `cargo test` / `cargo check` / `node` 冒烟，未重编真壳、未杀进程；壳 PID 39740 仍在跑（StartTime 19:20:02），CDP 63319 由子进程 24768 持有，mock 端口未动。
+
+### 主线程处理（rev43 之后，commit 前）
+
+rev43 判 REVISIONS_REQUIRED（高 0 / 中 1 / 低 9）。中 1 按复审建议 (a) 改实现（并在壳上实测否证了它的前提），其余逐条处置：
+
+- **中 1（5 s 电平触发重载短于实测导航超时，担心每 5 s 把待定导航掐断）** — 已按建议 (a) 改实现；同时实测否证了「掐断」这一前提：`probe_slow14.b31.out`（build 31 旧逻辑，首字节 14 s 的慢主机）等待期间慢服务器只收到 **1 个请求**（atMs 18，14059 ms 提交，`theater_wait_composer` true）——5 s 一次的 `win.navigate(同 url)` 在这台 WebView2 上被去重、没发第二个请求也没掐断待定导航；相位 D（8 s 慢主机）在 build 31 上同样绿（true 8346 ms，hits 2）。改动仍落地：`IS_ERROR_PAGE_SCRIPT`（bool）换成 `ERROR_PAGE_ORIGIN_SCRIPT`（错误页返回 `String(performance.timeOrigin)`、真页 `""`；`probe_err_origin.b31.out` / `.b32.out` 实测每份错误文档一个新 origin），`error_page_reload_due` 改成「没见过的错误文档才重载（同文档 = 重载还在路上 → 不动）+ 5 s 下限 + 40 s 同文档兜底（> 36 s 导航超时）」，先 `parse` 成功再打戳（`:159-162`）。单测八态 + 八点顺序断言；E1（退回电平触发）/ E2（5_000→1_000）/ E3（40_000→10_000）/ E4（打戳挪到 parse 之前）实测红（`:435:9` / `:428:9` / `:429:9` / `:472:77`），恢复后 desktop 17 passed / runtime 1/23/13/4/26/13/10/0 / smoke 26。build 32（45 s，PID 32372，CDP 53005）：`run28.b32.out` A true 267 ms / B 6651 ms `[ERRREL] echo:` / C false 6080 ms / D slow true 8327 ms 全绿，`run27.b32.out` 45586 / 5632 ms 绿，`probe_err_origin.b32.out` false 16070 ms。文档同步重写（`VERIFICATION.md` 第二十八轮段 + 缺口长行、`rust/README.md` Twenty-eighth pass + Next 句），「未改 / 仍缺」补了前置条件（重载只在错误文档层面生效）与慢主机语义。
+- **低 1（`+89 −10` 与 numstat 不符）** — 已改文档：`theater_cmds.rs` 现在 `+155 −7`（351 + 155 − 7 = 499）；同时写明 `VERIFICATION.md` / `rust/README.md` / `bot_cmds.rs` / `theater.rs` / `p2_parity.rs` 的 numstat。
+- **低 2（「35 串」与留档不符、串内间距说反）** — 已改文档：按 run28 自己的 500 ms 归并是 **47 串**，串内相邻连接 1–31 ms、串间 1 s / 5 s / 30 s 三档（`VERIFICATION.md` 第二十八轮段、缺口长行、`rust/README.md` 三处一致）。
+- **低 3（E1「前移 9 行」算错）** — 已改文档：新 E1 不再是删块靠行号算，而是去掉 `last_origin != Some(origin)` 断在 `:435:9`；旧删块数字不再引用。
+- **低 4（侧聊等待把错误页重载回主对话 → 静默发错会话）** — 已改源码：新增 `NO_RELOAD_URL = ""`（`theater_cmds.rs:117`），`wait_for_composer` 在 `url.is_empty()` 时整段重载逻辑跳过（`:152`）；三处侧聊等待 `theater_cmds.rs:346` / `:405`、`bot_cmds.rs:758` 改传 `NO_RELOAD_URL`，主等待 `:254` / `:339` / `:393`、`bot_cmds.rs:749` 仍传账号 url。单测断言两份文件侧聊处是 `NO_RELOAD_URL` 且不再有 `SIDE_CHAT_COMPOSER_TIMEOUT_MS, &target.url` / `&account.url`。
+- **低 5（每拍多一次 eval，实际超时可超预算 ~4.25 s）** — 不改，入档：`VERIFICATION.md` 第二十八轮「未改 / 仍缺」新增一行（一拍最多 2 次 eval、各 2 s 超时、12 s 预算最坏 ~16.3 s），`rust/README.md` 同步一句。
+- **低 6（单测钉 `\r\n`、`count() == 5`、负断言）** — 已改测试：去掉多行 `\r\n` needle（改 `body[..i_due].contains("!origin.is_empty()")` 这类无行尾切片断言）、去掉 `count() == 5` 与 `!contains("TIMEOUT_MS).await")` 两条负断言；余下源码文本 needle 是本文件既有单测风格，入档。
+- **低 7（`last_reload` 局部变量 / 打戳先于 parse）** — 已改：打戳挪到 `parse` 成功之后（`:159-162`，E4 对照）；局部变量保持（每次等待独立起算才是正确语义），侧聊等待改传 `NO_RELOAD_URL` 后同流程「前一次刚重载、下一次立刻再重」的窗口消失，入档。
+- **低 8（`run28` 首版数据与 `probe_err_page` 未留档）** — 已改文档：不再把首版 1315 / 8194 ms 当证据，写明 `run28.out` 被末次覆盖、数字未留档；`body.neterror` 标明只在探针源码里、实际观测到的是 `location.protocol` 与 `#main-frame-error` 两个特征。
+- **低 9（PID 39740 对应「还原重编 112 s」而非「首次 88 s」）** — 已改文档与 `builds.log`：build 31 行改为「首次 88 s / 无重载对照 99 s / 还原重编 112 s，PID 39740 是还原重编那份」；新增 build 32 行（45 s，PID 32372，CDP 53005，run28 四相位全绿 / run27 绿 / probe_err_origin false 16070 ms）。
+
+本轮改 6 个仓库文件（`theater.rs` / `p2_parity.rs` / `theater_cmds.rs` / `bot_cmds.rs` / `VERIFICATION.md` / `rust/README.md`）+ `REVIEW.md`，重编真壳一次（build 32，45 s）。

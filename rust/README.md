@@ -1290,6 +1290,50 @@ old 70 s bound), so that assertion is now [55 s, 90 s]. Still open: the tail is 
 instant, an in-place rewrite of the settled bubble keeps the same element id (not `fresh_other`), and
 the resend itself has still never fired on the real site.
 
+Twenty-eighth pass (P8.26 — `wait_for_composer` reloads a `chrome-error` page). A cold-start
+account webview whose first navigation fails sits on Chromium's network-error document
+(`chrome-error://chromewebdata/`), where the old poll only waited for the composer and burned the
+whole budget. The poll now asks `HAS_COMPOSER_SCRIPT` first and, when that is false and the caller
+passed a url, `ERROR_PAGE_ORIGIN_SCRIPT` (the error document's `performance.timeOrigin` as a
+string, `""` on a real page; `location.protocol === 'chrome-error:'` || `#main-frame-error` ||
+`body.neterror`, theater.rs:38-59). Reloads are keyed on the error **document**:
+`error_page_reload_due(last_origin, origin, since_last_ms)` (theater_cmds.rs:127-135) reloads a
+never-seen document at once, a new document at most once per `ERROR_PAGE_RELOAD_GAP_MS = 5_000`,
+and leaves the document it already reloaded alone (its navigation is still in flight) until
+`ERROR_PAGE_STUCK_MS = 40_000` is reached (longer than the ~36 s navigation timeout measured for
+muse.ai). A hit navigates the webview back to the account url with `win.navigate(url)` after the
+url parses, stamping `last_reload` + `last_origin` first (:144-172). `wait_for_composer` gained a
+`url: &str` argument: 5 call sites pass the account url (theater_cmds.rs:254, :339, :393;
+bot_cmds.rs:749 — `theater_wait_composer` now takes `State` and reads `account.url` from the
+book, :237-254) and the 2 side-chat waits pass `NO_RELOAD_URL = ""` (theater_cmds.rs:346, :405;
+bot_cmds.rs:758) because reloading there would land on the main chat and post into the wrong one.
+Unit test `wait_for_composer_reloads_a_chrome_error_page` (:421-499) pins the three constants,
+nine states of the helper, the probe needles, the `composer -> guard -> origin -> due -> parse ->
+stamp -> navigate` order and every call site; `p2_parity.rs:54-59` pins the probe script.
+Counterfactuals: E1 (level trigger again) fails `:435:9`; E2 (5_000 -> 1_000) fails `:428:9`
+`left: 1000 right: 5000`; E3 (40_000 -> 10_000) fails `:429:9`; E4 (stamp before parse) fails
+`:472:77`; restored -> desktop 17 passed, runtime 1/23/13/4/26/13/10/0, smoke 26/26.
+Live: Chromium's own error page does retry the failed navigation but with backoff (counting
+socket: 162 connections in 47 bursts over 150 s, gap tiers 1 s / 5 s / 30 s, quiet windows up to
+30 s at 39.5 -> 69.5 s and 91.8 -> 121.8 s; an untouched error page recovered by itself 1554 ms
+after the mock came up), so the reload only matters when the host returns inside a quiet window.
+`probe_err_origin` shows every failed navigation is a new document with a new `timeOrigin`, and
+`probe_slow14` (build 31, 14 s slow host) shows the old 5 s re-navigate was de-duplicated by
+WebView2 (one request, commit at 14059 ms) — the rev43 hypothesis that it aborted the pending
+navigation did not hold here. `verify-shell/run28_chrome_error_reload.mjs` holds the error page
+until age >= 42 s and 6 s without a connection before swapping the counting socket for the mock:
+build 32 (45 s, PID 32372, CDP 53005, `MUSEDESK_TEST_MUSE_HOSTS=127.0.0.1:8799,127.0.0.1:8797`)
+phase A `theater_wait_composer(20000)` true in 267 ms with the page now the mock and its
+composer, phase B the bot turn completes in 6651 ms with `[ERRREL] echo:...#1`, phase C a dead
+port (8796) returns false in 6080 ms and stays on chrome-error, phase D a slow host (first byte
+after 8 s) commits in 8327 ms; the no-reload rebuild of the same script
+(`run28.b31.noreload.out`) goes red — phase A false after 20067 ms, phase B 18431 ms (Chromium's
+own retry), phase C green. Regression `run27` on build 32 (`run27.b32.out`): turn 1 45.59 s
+`SECOND-FAST#2`, turn 2 5.63 s `SECOND-FAST#3`, gaps `[31215, 13533]`. Still open: the reload
+always targets `account.url`, both gaps are constants, a site-served 5xx page is not an error
+page, each poll may cost two 2 s evals (timeout up to ~4.25 s over budget), and the real muse.ai
+cold start was not re-run.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1388,7 +1432,7 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `SECOND-FAST#3` (gaps 31201 / 13450), rerun 45.55 s / 5.64 s; the no-tail rebuild of the same
   script gives turn 2 `FIRST-LATE#1` (37.91 s, gap 5796 ms); `latefirst=36000` settled on the late
   reply in 71.68 s; `run26 first` 69.52 s (bound now [55 s, 90 s]). Still unrun on the real site:
-  the resend itself.
+  the resend itself. The Twenty-eighth pass makes `wait_for_composer` reload a `chrome-error` page once per error document (probe `ERROR_PAGE_ORIGIN_SCRIPT` returning `performance.timeOrigin`, 5 s gap + 40 s stuck fallback, `NO_RELOAD_URL` for side-chat waits); `run28` holds the error page inside Chromium's 30 s quiet window before the mock comes up: build 32 phase A true in 267 ms / phase B 6651 ms `[ERRREL] echo:` / phase C false 6080 ms / phase D slow host 8 s true 8327 ms; the no-reload rebuild fails phase A (false 20067 ms) and phase B (18431 ms). Chromium's own error page retries with backoff (quiet gaps up to 30 s), which is why the control needs the quiet window to tell the two apart.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble

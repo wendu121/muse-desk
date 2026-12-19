@@ -49,6 +49,14 @@ fn theater_scripts_keep_electron_selectors() {
     assert!(EXTRACT_LAST_REPLY_TEMPLATE.contains(r"\d{1,2}:\d{2}"));
     assert!(!EXTRACT_LAST_REPLY_TEMPLATE.contains(r"\\d"));
     assert!(EXTRACT_CONVERSATION_TEMPLATE.contains("hatch-chat-groupable-bubble"));
+    // P8.26: the chrome-error probe only looks at Chromium's error document, and identifies it
+    // by its own timeOrigin so a reload in flight is not mistaken for a new error page
+    assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("location.protocol === 'chrome-error:'"));
+    assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("document.getElementById('main-frame-error')"));
+    assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("classList.contains('neterror')"));
+    assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("String(performance.timeOrigin)"));
+    assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("return '';"));
+    assert!(!ERROR_PAGE_ORIGIN_SCRIPT.contains("textarea"));
 }
 
 #[test]

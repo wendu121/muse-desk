@@ -19,7 +19,8 @@ use musedesk_runtime::site::is_muse_host;
 use musedesk_runtime::theater::{
     conversation_from_raw, dom_set_composer_script, extract_conversation_script,
     extract_last_reply_script, fallback_context, ConversationContext, COMPOSER_NON_EMPTY_SCRIPT,
-    DISPATCH_ENTER_SCRIPT, FALLBACK_CLICK_SEND_SCRIPT, HAS_COMPOSER_SCRIPT, NEW_SIDE_CHAT_SCRIPT,
+    DISPATCH_ENTER_SCRIPT, ERROR_PAGE_ORIGIN_SCRIPT, FALLBACK_CLICK_SEND_SCRIPT, HAS_COMPOSER_SCRIPT,
+    NEW_SIDE_CHAT_SCRIPT,
 };
 use musedesk_runtime::view_spec::account_label;
 use serde::Serialize;
@@ -100,12 +101,68 @@ pub(crate) async fn activate_window(
     Ok(win)
 }
 
+/// Minimum gap between two `chrome-error` reload attempts inside one composer wait, so a host
+/// that refuses the connection is retried about every 5 s instead of on every 250 ms poll.
+const ERROR_PAGE_RELOAD_GAP_MS: u64 = 5_000;
+
+/// A navigation that has not replaced the error document (nor produced a composer) for this long
+/// is assumed stuck and gets one more `navigate` even though the same error document is showing.
+/// Longer than the ~36 s navigation timeout measured for muse.ai, so a slow-but-reachable host is
+/// never cut off mid-navigation.
+pub(crate) const ERROR_PAGE_STUCK_MS: u64 = 40_000;
+
+/// Side-chat waits pass this instead of the account URL: reloading a `chrome-error` page there
+/// lands on the main chat, and the `inject_message` that follows would silently post into the
+/// wrong conversation.
+pub(crate) const NO_RELOAD_URL: &str = "";
+
+/// Whether the error page should be reloaded. `last_origin` is the `timeOrigin` of the error
+/// document already reloaded, `origin` the one showing now, `since_last_ms` the time since the
+/// last reload (`None` = none yet).
+///
+/// A never-seen error document reloads immediately, then at most once per
+/// `ERROR_PAGE_RELOAD_GAP_MS`. The document that was already reloaded stays current while its
+/// navigation is in flight, so it is left alone until `ERROR_PAGE_STUCK_MS` — a navigation that
+/// never lands gets one more try instead of being re-issued every 5 s.
+fn error_page_reload_due(last_origin: Option<&str>, origin: &str, since_last_ms: Option<u64>) -> bool {
+    let Some(ms) = since_last_ms else {
+        return true;
+    };
+    if ms >= ERROR_PAGE_STUCK_MS {
+        return true;
+    }
+    last_origin != Some(origin) && ms >= ERROR_PAGE_RELOAD_GAP_MS
+}
+
 /// Polls `HAS_COMPOSER_SCRIPT` every 250 ms until the composer shows up or the budget expires.
-pub(crate) async fn wait_for_composer(win: &WebviewWindow, timeout_ms: u64) -> bool {
+/// A poll that lands on Chromium's network-error page (`ERROR_PAGE_ORIGIN_SCRIPT`) navigates the
+/// webview back to `url` — once per error document, at most once per `ERROR_PAGE_RELOAD_GAP_MS`
+/// — and keeps waiting, so a cold start that hit an unreachable host recovers without a manual
+/// click. A pending reload is never re-issued: the old error document stays current until that
+/// navigation commits (composer) or fails (a new document with a new `timeOrigin`). Pass
+/// `NO_RELOAD_URL` to disable reloads.
+pub(crate) async fn wait_for_composer(win: &WebviewWindow, timeout_ms: u64, url: &str) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut last_reload: Option<tokio::time::Instant> = None;
+    let mut last_origin: Option<String> = None;
     loop {
         if let Ok(Value::Bool(true)) = eval_value(win, HAS_COMPOSER_SCRIPT, 2_000).await {
             return true;
+        }
+        if !url.is_empty() {
+            if let Ok(Value::String(origin)) = eval_value(win, ERROR_PAGE_ORIGIN_SCRIPT, 2_000).await {
+                let since_last_ms = last_reload
+                    .map(|t| tokio::time::Instant::now().duration_since(t).as_millis() as u64);
+                if !origin.is_empty()
+                    && error_page_reload_due(last_origin.as_deref(), &origin, since_last_ms)
+                {
+                    if let Ok(parsed) = url.parse::<tauri::Url>() {
+                        last_reload = Some(tokio::time::Instant::now());
+                        last_origin = Some(origin);
+                        let _ = win.navigate(parsed);
+                    }
+                }
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
@@ -179,11 +236,22 @@ pub async fn theater_extract_reply(
 #[tauri::command]
 pub async fn theater_wait_composer(
     app: AppHandle,
+    state: State<'_, AppState>,
     account_id: String,
     timeout_ms: Option<u64>,
 ) -> Result<bool, String> {
     let win = account_window(&app, &account_id)?;
-    Ok(wait_for_composer(&win, timeout_ms.unwrap_or(12_000)).await)
+    let url = {
+        let inner = state.inner.lock().map_err(|_| lock_err())?;
+        inner
+            .book
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.url.clone())
+            .ok_or_else(|| format!("unknown account: {account_id}"))?
+    };
+    Ok(wait_for_composer(&win, timeout_ms.unwrap_or(12_000), &url).await)
 }
 
 #[tauri::command]
@@ -268,14 +336,14 @@ pub async fn broadcast_prompt(
                 continue;
             }
         };
-        if !wait_for_composer(&win, BROADCAST_COMPOSER_TIMEOUT_MS).await {
+        if !wait_for_composer(&win, BROADCAST_COMPOSER_TIMEOUT_MS, &target.url).await {
             results.push(BroadcastTargetResult::fail(&target.id, ERR_COMPOSER_NOT_READY));
             continue;
         }
         if plan.open_new_side_chat && is_muse_host(&target.url) {
             open_new_side_chat(&win).await;
             tokio::time::sleep(Duration::from_millis(SIDE_CHAT_SETTLE_MS)).await;
-            wait_for_composer(&win, SIDE_CHAT_COMPOSER_TIMEOUT_MS).await;
+            wait_for_composer(&win, SIDE_CHAT_COMPOSER_TIMEOUT_MS, NO_RELOAD_URL).await;
         }
         let ok = inject_message(&win, &plan.text, true).await;
         results.push(if ok {
@@ -322,7 +390,7 @@ pub async fn handoff_conversation(
         .ok_or_else(|| "target account missing".to_string())?;
 
     let win = activate_window(&app, &state, &target).await?;
-    if !wait_for_composer(&win, HANDOFF_COMPOSER_TIMEOUT_MS).await {
+    if !wait_for_composer(&win, HANDOFF_COMPOSER_TIMEOUT_MS, &target.url).await {
         return Ok(HandoffOutcome {
             ok: false,
             error: Some(format!(
@@ -334,7 +402,7 @@ pub async fn handoff_conversation(
     if plan.open_new_side_chat && is_muse_host(&target.url) {
         open_new_side_chat(&win).await;
         tokio::time::sleep(Duration::from_millis(SIDE_CHAT_SETTLE_MS)).await;
-        wait_for_composer(&win, SIDE_CHAT_COMPOSER_TIMEOUT_MS).await;
+        wait_for_composer(&win, SIDE_CHAT_COMPOSER_TIMEOUT_MS, NO_RELOAD_URL).await;
     }
 
     let ok = inject_message(&win, &plan.text, plan.auto_send).await;
@@ -348,4 +416,84 @@ pub async fn handoff_conversation(
         ok: true,
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_composer_reloads_a_chrome_error_page() {
+        // a never-seen error document reloads at once, then at most once every 5 s
+        assert_eq!(ERROR_PAGE_RELOAD_GAP_MS, 5_000);
+        assert_eq!(ERROR_PAGE_STUCK_MS, 40_000);
+        assert_eq!(NO_RELOAD_URL, "");
+        assert!(error_page_reload_due(None, "100", None), "the first error page reloads at once");
+        assert!(!error_page_reload_due(None, "100", Some(0)));
+        assert!(!error_page_reload_due(None, "100", Some(4_999)), "the gap throttles repeat reloads");
+        assert!(error_page_reload_due(None, "100", Some(5_000)));
+        assert!(
+            !error_page_reload_due(Some("100"), "100", Some(10_000)),
+            "the same error document still showing = its reload is in flight, leave it alone"
+        );
+        assert!(
+            error_page_reload_due(Some("100"), "100", Some(40_000)),
+            "a navigation that never lands gets one more try after 40 s"
+        );
+        assert!(
+            !error_page_reload_due(Some("100"), "200", Some(4_999)),
+            "a new error document still honours the 5 s gap"
+        );
+        assert!(
+            error_page_reload_due(Some("100"), "200", Some(5_000)),
+            "a brand-new error document reloads without waiting 40 s"
+        );
+        // the probe only matches Chromium's own error document and identifies it by timeOrigin
+        assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains(concat!("location.protocol === 'chrome-", "error:'")));
+        assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains(concat!("document.getElementById('main-frame-", "error')")));
+        assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("classList.contains('neterror')"));
+        assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("String(performance.timeOrigin)"));
+        assert!(!ERROR_PAGE_ORIGIN_SCRIPT.contains("textarea"));
+        let src = include_str!("theater_cmds.rs");
+        let i_sig = src
+            .find(concat!(
+                "pub(crate) async fn wait_for_composer(win: &WebviewWindow, ",
+                "timeout_ms: u64, url: &str) -> bool {"
+            ))
+            .unwrap();
+        let body = &src[i_sig..];
+        let i_composer = body.find(concat!("eval_value(win, HAS_COMPOSER_", "SCRIPT, 2_000)")).unwrap();
+        let i_empty = body.find(concat!("if !url.", "is_empty() {")).unwrap();
+        let i_origin = body.find(concat!("eval_value(win, ERROR_PAGE_ORIGIN_", "SCRIPT, 2_000)")).unwrap();
+        let i_due = body
+            .find(concat!("error_page_reload_due(last_origin.", "as_deref(), &origin, since_last_ms)"))
+            .unwrap();
+        let i_parse = body.find(concat!("if let Ok(parsed) = url.parse::<tauri::", "Url>() {")).unwrap();
+        let i_stamp = body.find(concat!("last_origin = Some(", "origin);")).unwrap();
+        let i_reload_stamp = body.find(concat!("last_reload = Some(tokio::time::Instant::", "now());")).unwrap();
+        let i_nav = body.find(concat!("let _ = win.navigate(", "parsed);")).unwrap();
+        assert!(
+            i_composer < i_empty
+                && i_empty < i_origin
+                && i_origin < i_due
+                && i_due < i_parse
+                && i_parse < i_reload_stamp
+                && i_reload_stamp < i_stamp
+                && i_stamp < i_nav,
+            "composer -> no-reload guard -> origin probe -> due -> parse -> stamp time+origin -> navigate"
+        );
+        assert!(body[..i_due].contains(concat!("let mut last_origin: Option<String> = ", "None;")));
+        assert!(body[..i_due].contains("!origin.is_empty()"), "a real page (empty origin) never triggers a reload");
+        // every caller hands wait_for_composer a url: 5 calls here, 2 in bot_cmds
+        assert!(src.contains(concat!("Ok(wait_for_composer(&win", ", timeout_ms.unwrap_or(12_000), ", "&url).await)")));
+        assert!(src.contains(concat!("if !wait_for_composer(&win", ", BROADCAST_COMPOSER_", "TIMEOUT_MS, &target.url).await {")));
+        assert!(src.contains(concat!("if !wait_for_composer(&win", ", HANDOFF_COMPOSER_", "TIMEOUT_MS, &target.url).await {")));
+        // side-chat waits never reload: that would land on the main chat and post there
+        assert!(src.contains(concat!("SIDE_CHAT_COMPOSER_", "TIMEOUT_MS, NO_RELOAD_URL).await;")));
+        assert!(!src.contains(concat!("SIDE_CHAT_COMPOSER_", "TIMEOUT_MS, &target.url")));
+        let bot = include_str!("bot_cmds.rs");
+        assert!(bot.contains(concat!("if !wait_for_composer(&win", ", FIRST_COMPOSER_", "TIMEOUT_MS, &account.url).await {")));
+        assert!(bot.contains(concat!("SIDE_CHAT_COMPOSER_", "TIMEOUT_MS, NO_RELOAD_URL).await;")));
+        assert!(!bot.contains(concat!("SIDE_CHAT_COMPOSER_", "TIMEOUT_MS, &account.url")));
+    }
 }
