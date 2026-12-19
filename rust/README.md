@@ -1047,7 +1047,7 @@ also true under the old hash), `data-copy-exclude` block change stays stale, and
 label change stays stale — the only fixture that exercises the `tagName === 'BUTTON'` rule on its
 own), runtime 0+23+13+4+26+13+10+0 and `graph_flow` 35 unchanged (no runtime/core edits this
 pass). Build-time PIDs / durations are terminal output and were not written to disk. Debug build
-18 (40.88 s, PID 16788, main CDP 57509): mock `run21` Debug build 18 (40.88 s, PID 16788, main CDP 57509): mock `run21`
+18 (40.88 s, PID 16788, main CDP 57509): mock `run21`
 `proj-1a28cccfc8c-0` 4.99 s, `run22` verbatim repeat 5.00 s / 5.00 s (`CONST-R-REPLY`), and a
 new mock mode `?inplace=1` in `mock_muse.py` plus `run23_inplace_rewrite.mjs`: the page keeps one
 `OLD-REPLY` bubble from load and rewrites that same element on every send, so the pre-send stamp
@@ -1075,6 +1075,51 @@ drops `picked` / `count`; the tick costs four extra `reply_is_streaming` evals p
 (mock runs unchanged at 4.96-5.02 s; live runs are dominated by site streaming time); `bodyKey`
 joins text nodes with a space, so at the 32 000-char clip the extra `nodes - 1` characters can
 move the cut-off (unseen: replies are far shorter).
+
+Twentieth pass (P8.18 — empty-snapshot retry + post-send late stamp, B1). A snapshot that
+reports zero assistant bubbles *or fails outright* is retaken before the send:
+`REPLY_EMPTY_SNAPSHOT_MS = [300, 500]`, the loop breaks on `!snapshot_needs_retry(&bubbles)` (a
+pure helper: `!(ok && count > 0)`), and the retry count `empty_retries` lands in the timeout
+diagnostics (`；空快照重拍 N 次`). The snapshot is split into `mark_assistant_bubbles` (mints the
+run token `m<now_ms>`, two tries) and `stamp_bubbles_once` (one try, no 400 ms retry window that
+could catch the real reply); after `inject_message`, every `muse.ai` send gets one more stamp pass
+with the **same** token — unconditional, because a snapshot that saw one bubble can still miss a
+later batch, and re-stamping is idempotent — and `absorb_late_bubbles` merges the keys (dedup),
+takes `max(count)` (the late pass sees a superset, never the sum) and clears a stale snapshot
+error. Mock hosts skip the pass, so a 200 ms mock reply is never stamped. Tests at build 20: `musedesk-desktop` 13 passed (two new:
+`late_stamp_pass_merges_keys_and_recovers_a_failed_snapshot` and
+`empty_snapshot_is_retried_and_a_late_bubble_is_stamped_after_send`),
+`extract_fences_smoke.mjs` 26/26 (templates untouched), runtime and `graph_flow` unchanged.
+After rev33 the tests were updated (count is `max`, `base.err` cleared, `snapshot_needs_retry`
+behaviour test, loop-body / single-attempt assertions) and the suite reports 14 passed. Build 20 (1m 02s, PID 35160,
+main CDP 49278): mock `run21` `proj-1a28cec0b76-0` 5.89 s, `run22` 5.95 / 4.98 s, `run23`
+`proj-1a28cec6e2c-3` 4.99 s (`INPLACE-b`), new `?late=<ms>` mock mode + `run24_late_bubble.mjs`
+(activate → immediately `project_start`): `late=400` `proj-1a28cec9316-4` 6.10 s and `late=700`
+`proj-1a28cece46b-5` 6.69 s, both `out = LATE-REPLY` with the late `OLD-LATE` bubble stamped by the
+pre-send retake (`data-muse-seen=m1797660645270` / `m1797660666579`; `data-muse-h=i9484l` and the
+reply's `data-muse-pick=3` were only sampled on the `late=400` run). Live `run25_switch_send.mjs`
+(switch to the other account, then activate target and start the project in one eval) reproduced
+B1 and showed the retry is **not enough**: muse-B cold window `proj-1a28ced42b5-6` 46.54 s
+(attempt 1 failed on the 15 s composer wait, attempt 2 `PONG-SW-B`), muse-A warm window
+`proj-1a28cee2bb3-7` 257.43 s (attempt 1 timed out at 240 s with `发送前气泡 0 个；空快照重拍 2 次`,
+attempt 2 `PONG-SW-A`; the thread afterwards holds two copies of the prompt and a single reply —
+observed facts only: the first prompt entered the thread, no assistant bubble for 240 s, and the
+snapshot stayed `ok && count == 0` after two retakes; whether the page was still painting, the new
+side chat was legitimately empty, or the site never answered the first prompt is not
+distinguished). After the rev33 review the post-send pass became unconditional on muse.ai and
+single-attempt, `count` became `max`, a successful late pass clears `base.err`, and
+`snapshot_needs_retry` got a behaviour test: build 21 (38.60 s, PID 8052, main CDP 57849, no
+dead-code warning), `musedesk-desktop` 14 passed (adds `snapshot_needs_retry_covers_failed_and_empty_snapshots_only`
+plus the updated assertions listed above); mock `run21` `proj-1a28cfd75d2-0` 5.93 s,
+`run22` 5.94 / 5.00 s, `run23` `proj-1a28cfdcc1c-3` 4.99 s (`INPLACE-b`), `run24` `late=400`
+`proj-1a28cfdf4b5-4` 6.33 s / `late=700` `proj-1a28cfe0e74-5` 6.64 s (`LATE-REPLY`); live
+`run20`: muse-A `proj-1a28cfe5403-6` 141.69 s (attempt 1 hit the 15 s composer wait on the cold
+window, attempt 2 `PONG-P89`), muse-B `proj-1a28d009b49-7` 39.70 s (`PONG-B89`) and muse-A warm
+`proj-1a28d014df2-8` 10.67 s (`PONG-A89`), both attempt 1 — the unconditional post-send stamp did
+not disturb a normal live turn. Still open: retries cap at 800 ms with no total budget and do not
+cover a page still painting after a switch; the post-send pass was never observed saving a live
+turn (no diagnostics on success) and cannot run on mock hosts; a cold window can still blow the
+15 s composer wait (2 of 3 cold activations).
 
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
@@ -1119,6 +1164,24 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `data-copy-exclude`, `.hatch-md-code-header`), with the in-place escape hatch now proven
   end-to-end in the shell against mock `?inplace=1` (`run23`, `proj-1a28cd06a92-7` 5.02 s,
   `out = INPLACE-b`) instead of fixtures only.
+  The Twentieth pass adds the B1 net: a snapshot that reports zero bubbles or fails is retaken
+  after 300 ms and 500 ms (`REPLY_EMPTY_SNAPSHOT_MS`, helper `snapshot_needs_retry`), and every
+  `muse.ai` send gets one post-send stamp pass with the same run token (`stamp_bubbles_once` +
+  `absorb_late_bubbles`). What mock `?late=400/700` + `run24_late_bubble.mjs` prove is the
+  **pre-send retake**: the late `OLD-LATE` bubble is stamped and the reply still reads
+  `LATE-REPLY` (`proj-1a28cec9316-4` 6.10 s / `proj-1a28cece46b-5` 6.69 s on build 20,
+  `proj-1a28cfdf4b5-4` 6.33 s / `proj-1a28cfe0e74-5` 6.64 s on build 21). The post-send pass is
+  host-gated to muse.ai, so it never runs on mock and was never observed saving a live turn
+  either (source assertions only). Still open after build 21: the live switch-then-send run
+  (`run25_switch_send.mjs`) reproduced B1 and the retry did not cover it — muse-A warm window
+  `proj-1a28cee2bb3-7` timed out at 240 s on attempt 1 with `发送前气泡 0 个；空快照重拍 2 次`
+  (first prompt in the thread, no assistant bubble for 240 s; not distinguished from a still
+  painting page or a legitimately empty side chat) and muse-B cold window `proj-1a28ced42b5-6`
+  failed attempt 1 on the 15 s composer wait; both succeeded on attempt 2. Build 21 live
+  `run20` runs: muse-A `proj-1a28cfe5403-6` 141.69 s (attempt 1 composer wait, attempt 2
+  `PONG-P89`), muse-B `proj-1a28d009b49-7` 39.70 s, muse-A warm `proj-1a28d014df2-8` 10.67 s
+  (both attempt 1).
+
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble
   `PONG-B89` because the page had not rendered its bubbles when `before_bubbles` was

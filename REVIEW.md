@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev32: p8.17-tick-streaming-flag-body-hash) -->
+<!-- reviewed-by: independent-subagent (rev34: p8.18-empty-snapshot-retry-late-stamp) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2111,3 +2111,55 @@ rev32 判定 PASS，10 条（0 高 / 0 中 / 6 低 / 4 极低）逐条处理；�
 - **10（极低，`parts.join(' ')` 截断边界）— 未改代码，已入档**：两份文档的「未改 / 仍缺」都写明「空格会被 `key()` 的 `WS` 去掉，但 32000 字符截断前会多算 `节点数 - 1` 个字符，正文 >32000 且重渲染改变节点数时两端哈希可能不同（未改成 `join('')`，见 rev32 发现 10）」，真站回复远短于 32000，未观测到。
 
 **rev32 修复后的复验**：`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` → **11 passed**；`node rust/scripts/extract_fences_smoke.mjs` → **26 passed, 0 failed**；`git diff --check` 无输出。因改了行为代码（`err_ticks`），重建第 19 次构建（**23.60 s**，PID **39176**，主窗 CDP **54939**）并复跑：mock `run21` `proj-1a28cd83131-0` 4998 ms、`run22` 4957 / 4962 ms（`CONST-R-REPLY`，attempt 1）、`run23` `proj-1a28cd87cad-3` 4976 ms（`INPLACE-b`）；真站 muse-A `proj-1a28cd8dfba-4` 34515 ms（`PONG-P89`）、muse-B `proj-1a28cd9a2a2-5` 41579 ms（`PONG-B89`），全部 `ASSERTIONS all passed` / `EXIT 0`、attempt 1。行尾：`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`REVIEW.md`、`bot_cmds.rs`、`extract_fences_smoke.mjs` 纯 LF。
+
+## § rev33
+
+结论：**FAIL**（高 0 / 中 3 / 低 6）。代码主体逻辑、测试断言字符串、文档里的数字 / 项目 id / 耗时、行尾格式都与实测一致；不通过的原因是发现 1–3（一处逻辑覆盖缺口 + 两处文档把未证实的事说成已证实 / 自相矛盾）。
+
+- **1（中，发送后补拍只覆盖空快照）** — `bot_cmds.rs` 补拍条件 `is_muse_host(&account.url) && (!bubbles.ok || bubbles.count == 0)`：换号后历史气泡分多批渲染时，快照先看到 1 个气泡就 break，之后才渲染出来的旧气泡没戳，抽取器取最新气泡 → `fresh=true` → 旧气泡被当回复。建议 muse.ai 上发送后无条件 `stamp_bubbles`（幂等），或同步修正注释与文档表述。
+- **2（中，「B1 已修」与正文矛盾）** — `VERIFICATION.md` 把上一版「B1 未复现」改成「B1 第二十轮修」，而同一文件第二十轮正文写「B1 在真站复现了，但重拍不足以覆盖它」，缺口段仍写「真站仍未修」。建议改为「做了缓解，真站 run25 仍复现」。
+- **3（中，「消息被吞」与「落进线程」冲突）** — 同一句既写两条 user 消息（说明首轮 prompt 已被接收）又写「发送时站点尚未就绪（消息被吞）」；且「800 ms 内还没渲染完」被紧随其后的「注」自己否掉（0 气泡也是新开旁聊的合法空态）。README 的「a page that is still painting」同属未证断言。建议只写观测到的，把三种解释并列。
+- **4（低，README Next 段说 mock `run24` 证了发送后补拍）** — mock 的 host 是 127.0.0.1，`is_muse_host` 为 false，补拍在 mock 上根本不跑；run24 的戳来自发送前 300/500 ms 重拍。建议改成「mock 证明的是发送前重拍；补拍只有源码断言覆盖」。
+- **5（低，`absorb_late_bubbles` 成功后不清 `base.err`）** — `base.ok=false` + late 成功时超时会同时输出「气泡快照失败（已重试 1 次）：旧错」和「发送前气泡 N 个」，诊断说错 pass。建议 late 成功清 err（或单列 `late_err`）。
+- **6（低，补拍复用带 400 ms 重试的 `stamp_bubbles`）** — 补拍首拍失败后 400 ms 重试窗内到达的真回复会被打戳并整轮判 stale；发送前重拍最坏路径 ≈25 s 且不在 240 s 预算内。建议补拍单次、发送前重拍加总上限。
+- **7（低，测试纯 grep、缺行为断言）** — 删生产行会 panic 不会误过，但掏空 `break;`、去掉循环里的重拍、`stamp_bubbles` 内部改用新 token 都测不出；补拍分支在 mock 被 host 闸挡、真站未观测到救回，零行为覆盖。建议把「是否需要重拍」抽纯函数并加行为断言 + 位置断言。
+- **8（低，`data-muse-h` / `data-muse-pick` 归属写成两跑都采到）** — 实测只在 `late=400` 采到 h / pick，`late=700` 只记了 seen。建议标注。
+- **9（低，run25 日志缺 attempt 1 error）** — 文档引用的 run25 attempt 1 错误串、事后 DOM 的 `data-muse-seen` / `data-muse-h`、线程 URL 只出现在 `_doc_p818.py`，`run25.<target>.out` 里没有（runs 的 error 字段是重试后终态空串），盘面无法独立复核。建议 run25 落盘时把 attempt 1 的 error 与事后 DOM 查询一并写入。
+
+核查过但不成立的疑点（空快照重拍循环的 break 位置与 `empty_retries` 计数、重拍换 token 的残留戳、`absorb_late_bubbles` 语义与测试一致、`baseline` 取在重拍之前不构成假通过、`inject_message` 失败时的戳无残留、mock 上 host 闸为 false、`run24 late=700` 的鉴别力（无重拍时 OLD-LATE 后入列成为最后一个气泡 → out 必为 OLD-LATE）、8 条断言串逐字命中、文档数字 / 项目 id / 耗时、常量 15 s / 450 ms / 4 s、行尾）均记录在案，未发现问题。
+
+## § rev34
+
+结论：**PASS**（高 0 / 中 0 / 低 4）。
+
+rev33 九条逐条状态：
+
+1. 已修 — `bot_cmds.rs` 在 `if is_muse_host(&account.url) {` 下无条件 `stamp_bubbles_once(&win, &bubbles.token)` + `absorb_late_bubbles`，不再以 `!ok || count == 0` 为条件，源码断言钉住。
+2. 已修 — `VERIFICATION.md` 改为「B1 第二十轮做了缓解（空快照重拍 + 发送后补拍），真站 run25 仍复现，见第二十轮」，与正文一致。
+3. 已修 — 第二十轮 muse-A 段改为 (a)(b)(c) 三种未区分解释并列；README 同步为 observed facts only。
+4. 已修 — README Next 段明确 mock `run24` 证的是发送前重拍，补拍 host-gated、mock 不跑、真站未观测到救回。
+5. 已修 — late 成功时 `base.ok = true`、`base.err = None`、`base.count = base.count.max(late.count)`；测试断言 count == 2 与 `base3.err.is_none()`。
+6. 已修 — 新增 `stamp_bubbles_once` → `stamp_bubbles_tries(win, token, 1)`，`mark_assistant_bubbles` → `stamp_bubbles_tries(win, &token, 2)`；旧包装无残留引用。
+7. 已修 — 新增 `snapshot_needs_retry` 纯函数 + 行为测试三态；循环体顺序 / `break;` / `stamp_bubbles_once` 体内单次 / `if attempt + 1 < tries` 才 sleep 均有断言。
+8. 已修 — 两处文档注明 `data-muse-h=i9484l` / `data-muse-pick=3` 只在 `late=400` 一跑采到。
+9. 已修 — 改引 `run20.b21.A.log` / `run20.b21.B.log` / `run20.b21.A2.log`（A 含 `node.retrying`「「muse-A」输入框加载超时…」原文）。
+
+新发现（均为低）：
+
+- **1（低，诊断文案对单次补拍不成立）** — `absorb_late_bubbles` 在 late（单次、未重试）失败时把 err 挂到 `base.err`，超时会输出「气泡快照失败（已重试 1 次）：{e}」且可能与「发送前气泡 N 个」同时出现。建议文案去掉「已重试 1 次」并按 `ok` / `err` 二选一，或单列 `late_err`。
+- **2（低，补拍无诊断）** — 补拍成功且 `late.count != base.count` 时没有记录，误打戳事后不可查（`inject_message` 内已有 140 ms sleep + 一次 eval，补拍 eval 再几十毫秒 → 回复前约 150–250 ms 内出现的气泡会被打戳；build 21 三个正常真站回合未观测到误打戳）。建议加 `；补拍气泡 {before}→{after}` 诊断。
+- **3（低，测试数与三条新测试的归属）** — 两处把 14 passed 与三条新测试写在 build 20 / 「改动」段，读起来像 build 20 就有 14 条；`snapshot_needs_retry` 与 count=max / 清 err 是 rev33 修订（build 21）才加的。建议把三条新测试与 14 passed 移到第 21 次构建段，或把 build 20 的测试数单独标出。
+- **4（低，`REPLY_EMPTY_SNAPSHOT_MS` 注释只提 0 气泡）** — 行为是 `!(ok && count > 0)`，快照失败同样触发重拍，注释未提。建议补「or fails outright」。
+
+其它核对结果（无问题）：build 21 数字与留档逐一相符（38.60 s / PID 8052 / CDP 57849；run21 5933 ms；run22 5936 / 4998 ms；run23 4990 ms `INPLACE-b`；run24 6331 ms / 6638 ms 均 `LATE-REPLY`；run20 真站 141689 ms / 39696 ms / 10668 ms 与三个 `PONG-*`）；14 条 `#[test]` 与「14 passed」一致；新增断言与源码缩进 / 子串逐条匹配；`bot_cmds.rs` 全 LF、两份文档全 CRLF、`git diff --check` 干净、工作区仅这三个文件被改。
+
+### 主线程处理（rev34 之后，commit 前）
+
+rev34 判定 PASS，4 条低；本轮处理：
+
+- **3（低，测试归属）— 已改文档**：`VERIFICATION.md` 的「改动」段测试条目改成 build 20 时点（**13 passed**，两条新测试、当时断言是 count 相加 / `if bubbles.ok && bubbles.count > 0 {`），把 `snapshot_needs_retry` 行为测试、count=max、清 `base.err`、14 passed 移到「rev33 复审后的修订（第 21 次构建）」段；`rust/README.md` 的 `Twentieth pass` 段改成「Tests at build 20: … 13 passed … After rev33 … reports 14 passed」，`Next` 段 14 passed 后面注明 adds `snapshot_needs_retry_covers_failed_and_empty_snapshots_only` + 更新的断言。
+- **1（低，诊断文案）— 未改，入档**：超时文案仍是「气泡快照失败（已重试 1 次）」+「发送前气泡 N 个」，已在 VERIFICATION「未改 / 仍缺」写明措辞不准、`ok` 与 `err` 可能同时输出。
+- **2（低，补拍无诊断）— 未改，入档**：`late.count != base.count` 时没有诊断，已在「未改 / 仍缺」写明误打戳事后不可查；下一轮候选（和 #1 一起改要动代码 → 需重编 + 复跑）。
+- **4（低，`REPLY_EMPTY_SNAPSHOT_MS` 注释）— 未改，入档**：注释只提 0 气泡；同样记入「未改 / 仍缺」（纯注释改动未重编，避免再起一次构建）。
+
+rev34 之后只改了 `VERIFICATION.md` / `rust/README.md` 两份文档（CRLF，`git diff --check` 无输出），未改源码 / 未重编 / 未重跑。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；两份文档纯 CRLF。

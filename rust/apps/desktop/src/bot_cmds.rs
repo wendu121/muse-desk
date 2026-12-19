@@ -279,6 +279,10 @@ const REPLY_TICKS_PER_POLL: u32 = (REPLY_POLL_MS / REPLY_TICK_MS) as u32;
 const REPLY_STABLE_POLLS: u32 = 2;
 /// One retry for the pre-send bubble snapshot before giving up on the identity guard.
 const REPLY_SNAPSHOT_RETRY_MS: u64 = 400;
+/// Re-snapshot delays when the page reports zero assistant bubbles: right after an account
+/// switch (or a new side chat) the old bubbles may still be on their way into the DOM, so an
+/// empty snapshot is not proof of an empty page (B1). Waits 300 ms, then 500 ms, re-stamping.
+const REPLY_EMPTY_SNAPSHOT_MS: [u64; 2] = [300, 500];
 /// Upper bound for one node dispatch (an LLM answer can take minutes).
 const REPLY_TIMEOUT_MS: u64 = 240_000;
 /// The DOM extractor clips the reply at this many chars before it reaches the contract parser.
@@ -579,9 +583,30 @@ async fn last_reply(win: &tauri::WebviewWindow) -> Option<(String, u64)> {
 /// everything), a missing snapshot is not — without it the identity guard is off for the turn.
 async fn mark_assistant_bubbles(win: &tauri::WebviewWindow) -> BubbleBaseline {
     let token = format!("m{}", now_ms());
-    let script = assistant_bubbles_script(REPLY_MAX_CHARS, &token);
+    stamp_bubbles_tries(win, &token, 2).await
+}
+
+/// True while the pre-send snapshot is still unusable: it failed, or it saw no bubble at all.
+/// Right after an account switch (or a new side chat) that is not proof of an empty page (B1).
+fn snapshot_needs_retry(b: &BubbleBaseline) -> bool {
+    !(b.ok && b.count > 0)
+}
+
+/// Same stamp, a single attempt. Used for the post-send pass: a retry there would wait another
+/// `REPLY_SNAPSHOT_RETRY_MS` and could stamp a reply that arrived in between (and a stamped
+/// reply is rejected for the rest of the turn).
+async fn stamp_bubbles_once(win: &tauri::WebviewWindow, token: &str) -> BubbleBaseline {
+    stamp_bubbles_tries(win, token, 1).await
+}
+
+async fn stamp_bubbles_tries(
+    win: &tauri::WebviewWindow,
+    token: &str,
+    tries: u32,
+) -> BubbleBaseline {
+    let script = assistant_bubbles_script(REPLY_MAX_CHARS, token);
     let mut last_err: Option<String> = None;
-    for attempt in 0..2 {
+    for attempt in 0..tries {
         match eval_value(win, &script, 4_000).await {
             Ok(Value::Object(o)) => {
                 let keys = o
@@ -597,7 +622,7 @@ async fn mark_assistant_bubbles(win: &tauri::WebviewWindow) -> BubbleBaseline {
                 let count = o.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
                 return BubbleBaseline {
                     ok: true,
-                    token,
+                    token: token.to_string(),
                     keys,
                     count,
                     err: None,
@@ -606,17 +631,39 @@ async fn mark_assistant_bubbles(win: &tauri::WebviewWindow) -> BubbleBaseline {
             Ok(other) => last_err = Some(format!("snapshot returned {other}")),
             Err(e) => last_err = Some(e),
         }
-        if attempt == 0 {
+        if attempt + 1 < tries {
             tokio::time::sleep(Duration::from_millis(REPLY_SNAPSHOT_RETRY_MS)).await;
         }
     }
     BubbleBaseline {
         ok: false,
-        token,
+        token: token.to_string(),
         keys: Vec::new(),
         count: 0,
         err: last_err,
     }
+}
+
+/// Fold the post-send stamp pass into the pre-send baseline. Everything the late pass sees
+/// existed when the prompt was sent, so its keys also count as "old" for the text fallback, and
+/// a late pass that succeeds after a failed pre-send snapshot still enables the identity guard
+/// (and clears the stale snapshot error). `count` is the larger of the two passes, never their
+/// sum: the late pass sees a superset of the bubbles the pre-send snapshot saw.
+fn absorb_late_bubbles(base: &mut BubbleBaseline, late: BubbleBaseline) {
+    if !late.ok {
+        if base.err.is_none() {
+            base.err = late.err;
+        }
+        return;
+    }
+    base.ok = true;
+    base.err = None;
+    for k in late.keys {
+        if !base.keys.iter().any(|x| *x == k) {
+            base.keys.push(k);
+        }
+    }
+    base.count = base.count.max(late.count);
 }
 
 async fn read_bubble_guard(
@@ -667,9 +714,32 @@ async fn run_prompt_in_webview(
     // that becomes visible again can never be accepted as the answer, while an answer that
     // repeats the previous text verbatim is still accepted (it is a new element).
     let baseline = last_reply(&win).await.map(|(s, _)| s).unwrap_or_default();
-    let bubbles = mark_assistant_bubbles(&win).await;
+    let mut bubbles = mark_assistant_bubbles(&win).await;
+    // B1: after switching accounts (or opening a new side chat) the old bubbles can still be on
+    // their way into the DOM — and the probe itself can still be talking to the previous page —
+    // so neither a zero-bubble snapshot nor a failed one proves the page is empty. Wait and
+    // re-stamp before sending; `empty_retries` goes into the timeout diagnostics.
+    let mut empty_retries = 0u32;
+    for delay in REPLY_EMPTY_SNAPSHOT_MS {
+        if !snapshot_needs_retry(&bubbles) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        bubbles = mark_assistant_bubbles(&win).await;
+        empty_retries += 1;
+    }
     if !inject_message(&win, &prompt, true).await {
         return Err(format!("「{}」写入输入框失败", account.name));
+    }
+    // Second net for the same late render: bubbles that show up between the snapshot and the
+    // send (or after a snapshot that already saw one bubble) are still old bubbles, so re-stamp
+    // everything with the same run token right after the send. Unconditional on muse.ai — a
+    // re-stamp is idempotent for already stamped bubbles and the pass is single-attempt (no
+    // 400 ms retry window that could catch the real reply). Mock hosts skip it, so a 200 ms mock
+    // reply can never be stamped.
+    if is_muse_host(&account.url) {
+        let late = stamp_bubbles_once(&win, &bubbles.token).await;
+        absorb_late_bubbles(&mut bubbles, late);
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(REPLY_TIMEOUT_MS);
@@ -752,6 +822,9 @@ async fn run_prompt_in_webview(
         }
         if bubbles.ok {
             suffix.push_str(&format!("；发送前气泡 {} 个", bubbles.count));
+        }
+        if empty_retries > 0 {
+            suffix.push_str(&format!("；空快照重拍 {empty_retries} 次"));
         }
         Err(format!(
             "等待「{}」回复超时（{}s）{}",
@@ -1205,7 +1278,8 @@ mod tests {
     #[test]
     fn bubble_snapshot_is_retried_once_and_reported_on_timeout() {
         let src = include_str!("bot_cmds.rs");
-        assert!(src.contains(concat!("for attempt in 0..", "2 {")));
+        assert!(src.contains(concat!("for attempt in 0..", "tries {")));
+        assert!(src.contains(concat!("stamp_bubbles_tries(win, &token, ", "2).await")));
         assert!(src.contains(concat!("Duration::from_millis(REPLY_SNAPSHOT", "_RETRY_MS)")));
         // a failed snapshot must leave a diagnostic in the timeout message, not vanish
         assert!(src.contains(concat!("气泡快照失败（已重试 1 次）", "：{e}")));
@@ -1277,5 +1351,122 @@ mod tests {
         let i_dl = src.find(concat!("if tokio::time::Instant::now() >= ", "deadline {")).unwrap();
         let i_flag = src.find(concat!("match reply_is_streaming(&win)", ".await {")).unwrap();
         assert!(i_dl < i_flag, "deadline must be checked before the flag probe");
+    }
+
+    #[test]
+    fn late_stamp_pass_merges_keys_and_recovers_a_failed_snapshot() {
+        let mut base = BubbleBaseline {
+            ok: true,
+            token: "m1".into(),
+            keys: vec!["OLD".into()],
+            count: 1,
+            err: None,
+        };
+        absorb_late_bubbles(
+            &mut base,
+            BubbleBaseline {
+                ok: true,
+                token: "m1".into(),
+                keys: vec!["OLD".into(), "LATE".into()],
+                count: 2,
+                err: None,
+            },
+        );
+        assert_eq!(base.keys, vec!["OLD".to_string(), "LATE".to_string()]);
+        // the late pass sees a superset of the same bubbles: count is the max, never the sum
+        assert_eq!(base.count, 2);
+        assert!(base.ok);
+
+        // a failed late pass leaves keys / count alone but keeps its error for the timeout message
+        let mut base2 = BubbleBaseline {
+            ok: true,
+            token: "m2".into(),
+            keys: vec!["A".into()],
+            count: 1,
+            err: None,
+        };
+        absorb_late_bubbles(
+            &mut base2,
+            BubbleBaseline {
+                ok: false,
+                token: "m2".into(),
+                keys: Vec::new(),
+                count: 0,
+                err: Some("boom".into()),
+            },
+        );
+        assert_eq!(base2.keys, vec!["A".to_string()]);
+        assert_eq!(base2.count, 1);
+        assert_eq!(base2.err.as_deref(), Some("boom"));
+
+        // a late pass that succeeds after a failed pre-send snapshot enables the identity guard
+        let mut base3 = BubbleBaseline {
+            ok: false,
+            token: "m3".into(),
+            keys: Vec::new(),
+            count: 0,
+            err: Some("snapshot returned null".into()),
+        };
+        absorb_late_bubbles(
+            &mut base3,
+            BubbleBaseline {
+                ok: true,
+                token: "m3".into(),
+                keys: vec!["X".into()],
+                count: 1,
+                err: None,
+            },
+        );
+        assert!(base3.ok);
+        assert!(base3.err.is_none(), "a successful late pass clears the pre-send snapshot error");
+        assert_eq!(base3.keys, vec!["X".to_string()]);
+        assert_eq!(base3.count, 1);
+    }
+
+    #[test]
+    fn snapshot_needs_retry_covers_failed_and_empty_snapshots_only() {
+        let mk = |ok: bool, count: usize| BubbleBaseline {
+            ok,
+            token: "m".into(),
+            keys: Vec::new(),
+            count,
+            err: None,
+        };
+        assert!(snapshot_needs_retry(&mk(false, 0)), "a failed snapshot is retried");
+        assert!(snapshot_needs_retry(&mk(true, 0)), "a zero-bubble snapshot is retried");
+        assert!(!snapshot_needs_retry(&mk(true, 1)), "one stamped bubble ends the retries");
+    }
+
+    #[test]
+    fn empty_snapshot_is_retried_and_a_late_bubble_is_stamped_after_send() {
+        assert_eq!(REPLY_EMPTY_SNAPSHOT_MS, [300, 500]);
+        let src = include_str!("bot_cmds.rs");
+        // the empty-snapshot retry runs before the send and stops once a bubble shows up
+        let i_retry = src.find(concat!("for delay in REPLY_EMPTY_", "SNAPSHOT_MS {")).unwrap();
+        let i_inject = src.find(concat!("if !inject_message(&win, &prompt, ", "true).await {")).unwrap();
+        assert!(i_retry < i_inject, "the retry must run before the prompt is sent");
+        assert!(src.contains(concat!("if !snapshot_needs_retry(&bubbles", ") {")));
+        assert!(src.contains(concat!("let mut empty_retries = ", "0u32;")));
+        assert!(src.contains(concat!("empty_retries", " += 1;")));
+        // the loop body really sleeps, re-snapshots (new token) and only then counts the retry
+        let i_body = src[i_retry..i_inject].to_string();
+        let i_sleep = i_body.find(concat!("tokio::time::sleep(Duration::from_millis(", "delay)).await;")).unwrap();
+        let i_restamp = i_body.find(concat!("bubbles = mark_assistant_bubbles(&win", ").await;")).unwrap();
+        let i_count = i_body.find(concat!("empty_retries", " += 1;")).unwrap();
+        assert!(i_sleep < i_restamp && i_restamp < i_count, "sleep -> re-snapshot -> count");
+        assert!(i_body.contains(concat!("if !snapshot_needs_retry(&bubbles", ") {\n            break;")));
+        // post-send pass: same run token, single attempt, muse.ai only (a 200 ms mock reply
+        // must never be stamped)
+        let i_late = src.find(concat!("let late = stamp_bubbles_once(&win, &bubbles", ".token).await;")).unwrap();
+        assert!(i_inject < i_late, "the late stamp must run after the send");
+        assert!(src.contains(concat!("if is_muse_host(&account.url", ") {\n        let late =")));
+        assert!(src.contains(concat!("absorb_late_bubbles(&mut bubbles", ", late);")));
+        assert!(src.contains(concat!("；空快照重拍 {", "empty_retries} 次")));
+        // the single-attempt variant must not sleep/retry, and only it is used after the send
+        let i_once = src.find(concat!("async fn stamp_bubbles_once(win: &tauri::WebviewWindow, ", "token: &str) -> BubbleBaseline {")).unwrap();
+        let once_body = src[i_once..i_once + 200].to_string();
+        assert!(once_body.contains(concat!("stamp_bubbles_tries(win, token, ", "1).await")));
+        assert!(src.contains(concat!("async fn stamp_bubbles_tries(", "\n    win: &tauri::WebviewWindow,")));
+        assert!(src.contains(concat!("if attempt + 1 < tries {", "\n            tokio::time::sleep(Duration::from_millis(REPLY_SNAPSHOT_RETRY_MS)).await;")));
     }
 }
