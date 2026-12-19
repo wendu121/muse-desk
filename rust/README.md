@@ -925,6 +925,55 @@ covered by the two equal polls (muse-A had no such tail), and `withFences` canno
 is done, so a >=1.5 s pause there can still be accepted as a truncated reply; the late-render
 gap (B1) is unchanged.
 
+Seventeenth pass (P8.15 — the reply guard now decides by element identity instead of bubble
+text). The Fourteenth-pass guard compared the reply text against the pre-send bubble keys, so a
+bot that answered with the same words twice was rejected as stale until `REPLY_TIMEOUT_MS`
+(240 s). Reproduced live on debug build 14: muse-A `proj-1a28c495bc9-1` (diff prompt, old
+bubble still on the page at send) hit `node.retrying bot 等待「muse-A」回复超时（240s）` on
+attempt 1 and only finished on attempt 2 (`probe_bubble_guard.muse-A.jsonl`: 4 old bubbles at
+t0 with the same 105-char text, stamped at t+1.9 s, new bubble t+2.7 s, streaming t+3.8 s,
+reply settled t+4.7 s, first guard id at t+15.8 s, then stale until the timeout). A first
+attempt that required the reply key to start with the fresh bubble's text still deadlocked
+because `withFences` re-inserts the ```diff fence that the bubble's `innerText` drops. Final
+shape: `extract_last_reply_script` tags the element it picked with `data-muse-pick="<seq>"`
+(`markPick`, `window.__musePick` counter; the returned text is unchanged) at all three return
+sites; `bot_cmds.rs` stamps every `[class*="hatch-agent-bubble-bg"]` with
+`data-muse-seen="<token>"` before the send (`mark_assistant_bubbles`), then `BUBBLE_GUARD_TEMPLATE`
+looks the picked element up by sequence number and reports `fresh` = no stamp on itself, an
+ancestor or a descendant (Tier 2 can pick a wrapper), plus a stable `data-muse-bid` per element
+so a React re-create resets the two-equal-poll count. `reply_is_stale` returns `!fresh` when the
+guard is present (text is not consulted at all) and falls back to the old text rules when the
+snapshot or the guard probe failed; the poll reads the reply first, then the guard.
+After rev30: `last_reply` returns `{ s, seq }` from one eval, the guard takes `SEQ` as an argument
+(`bubble_guard_script(token, seq)`), matches stamps by this round's token
+(`SEL = '[data-muse-seen="' + TOKEN + '"]'`) and only counts visible stamped descendants
+(`Array.from(el.querySelectorAll(SEL)).some((n) => vis(n))`); `extract_fences_smoke.mjs` now
+runs the guard template too (20 fixtures, four of them guard-specific).
+`theater_scripts.rs` regenerated (28913 B, 701 LF lines), Electron-side `new Function` parses
+and equals the Rust template (11237 chars); `p2_parity` 23, `extract_fences_smoke.mjs` 20/20,
+`musedesk-desktop` 9 passed (three new `bubble_guard_*` tests, the three `stale_reply_guard_*`
+tests updated to the 4-arg signature), runtime 0+23+13+4+26+13+10+0, `graph_flow` 35. Debug
+build 15 (26.23 s, main CDP 52679, PID 15132) ran mock `run21` green (`proj-1a28c50ee23-0`,
+4.98 s), the live diff prompt on muse-A `proj-1a28c512089-1` (11.87 s, attempt 1, non-null
+`output.diff`) and on muse-B `proj-1a28c523742-4` (7.35 s, attempt 1, non-null diff), plus
+`run20` on both accounts (`proj-1a28c519108-2` 9.20 s / `proj-1a28c51d33f-3` 20.44 s, both
+green). Caveat: in both build-15 live runs the old bubbles were unmounted by the side-chat
+switch before the send, so `data-muse-seen` never appeared and those runs only exercised
+"unstamped = fresh"; build 14's 240 s timeout is evidenced by its project event log
+(`node.retrying bot 等待「muse-A」回复超时（240s）`), not by a jsonl (that file was truncated by
+a later probe run). Debug build 16 (1m 23s, main CDP 50479, PID 24832) therefore adds a mock
+direct proof, `run22_verbatim_repeat.mjs`: a fresh mock-R account whose page always answers
+`CONST-R-REPLY` runs the same prompt twice, first 4.97 s / repeat 4.99 s, both attempt 1 and
+both `out = CONST-R-REPLY`; on the live site build 16 ran muse-A `proj-1a28c65e027-3` (8.86 s,
+attempt 1, non-null diff), muse-B `proj-1a28c67a4c2-4` (`run20`, 9.20 s, `PONG-B89`) and the
+muse-B diff probe (8.77 s, attempt 1, non-null diff), plus mock `run21` (`proj-1a28c654ada-0`,
+5.02 s). Still open: a list remount drops the stamps with the old nodes (inferred, not
+reproduced; when the pre-send snapshot fails `keys` is empty so only `current == baseline`
+remains; the guard matches stamps by this round's token, so a node that carries an older
+stamp but was skipped by this round's snapshot — only a BUTTON or a container holding an
+input — would read as fresh) and the ~316 ms tail after `streaming=false` is still only covered by the two equal
+polls.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -944,12 +993,17 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   behaviour (compose click hides the bubbles; its header chip is no longer read as the reply).
   Still unrun on the live site: `bot_pool` / `merge_judge` / `subgraph` / concurrency /
   cancel.
-- **Reply guard compares bubble text only** (Fourteenth pass): the pre-send bubble snapshot
-  stops old bubbles from being accepted even when `baseline` is blinded, but a genuinely new
-  reply that repeats an old bubble verbatim (whitespace ignored, clipping mirrored) is
-  rejected as stale until `REPLY_TIMEOUT_MS` (240 s). A bubble-count / element-identity guard
-  (or comparing against the prompt echo) would remove that trade-off; not run on the live site.
-  `open_new_side_chat` still has no asserted effect on muse.ai.
+- **Reply guard is element-identity based** (Seventeenth pass): the pre-send snapshot stamps
+  every assistant bubble (`data-muse-seen`) and the extractor tags the element it read
+  (`data-muse-pick`), so `reply_is_stale` only asks whether that element existed before the send
+  — a verbatim repeat of the previous answer is accepted (build 15: muse-A
+  `proj-1a28c512089-1` 11.87 s, muse-B `proj-1a28c523742-4` 7.35 s, both attempt 1; build 16:
+  muse-A `proj-1a28c65e027-3` 8.86 s, muse-B probe 8.77 s, and the mock verbatim-repeat proof
+  `run22` 4.97 s / 4.99 s on one account with a constant reply; build 14 timed out at 240 s,
+  `proj-1a28c495bc9-1`, evidenced by its event log). Still open: if React remounts
+  the message list the stamps go with the old nodes (inferred, not reproduced; the fallback then
+  is the old text rule only when the guard probe itself fails), and `open_new_side_chat` still
+  has no asserted effect on muse.ai.
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble
   `PONG-B89` because the page had not rendered its bubbles when `before_bubbles` was
@@ -965,7 +1019,9 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `pointer-events-none` ancestor**, so baseline/current are no longer chrome text and a real
   short reply outside the overlay is still taken. A wait for a stable bubble count / an
   unclosed-fence check / longer `REPLY_STABLE_POLLS` would still close the ~316 ms tail after
-  the flag clears.
+  the flag clears. Build 15 keeps the two-equal-poll rule and now also requires the same
+  `data-muse-bid` element across the two polls, but `withFences` still cannot know the body is
+  done.
 - **Rendered-diff fences restored** (Fifteenth pass): `electron/theater.ts` `withFences`
   rebuilds a ```lang fence per `<pre>` from `code.textContent` and the code-block header, so
   `parse_diff` sees a fence again on the live site (`output.diff` non-null on muse-A and

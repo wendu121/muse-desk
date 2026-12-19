@@ -41,6 +41,17 @@ function buildExtractLastReplyScript(maxLength: number): string {
     const formatOut = (chosen) =>
       chosen.length > MAX_LEN ? chosen.slice(0, MAX_LEN) + '…' : chosen;
 
+    // P8.15: tag the element the extractor read with a per-call sequence number, so the desktop
+    // poll loop can tell by element identity (not text) whether the reply came from a bubble that
+    // existed before the prompt was sent. Side-effect only; the returned text is unchanged.
+    const markPick = (el) => {
+      try {
+        const seq = (window.__musePick = (window.__musePick || 0) + 1);
+        el.setAttribute('data-muse-pick', String(seq));
+      } catch (e) {}
+      return el;
+    };
+
     // muse.ai renders a fenced code block to a hatch-md-code wrapper (header language label +
     // <pre> with display:block .chl-line spans); innerText drops the fence and doubles the line
     // breaks. Rebuild the fence from the <pre> textContent (single newlines), replacing the
@@ -147,9 +158,9 @@ function buildExtractLastReplyScript(maxLength: number): string {
       const inView = tier1.filter((item) => item.bottom > 60 && item.bottom <= window.innerHeight + 80);
       if (inView.length > 0) {
         inView.sort((a, b) => b.bottom - a.bottom || b.idx - a.idx);
-        return formatOut(withFences(inView[0].el, inView[0].text));
+        return formatOut(withFences(markPick(inView[0].el), inView[0].text));
       }
-      return formatOut(withFences(tier1[tier1.length - 1].el, tier1[tier1.length - 1].text));
+      return formatOut(withFences(markPick(tier1[tier1.length - 1].el), tier1[tier1.length - 1].text));
     }
 
     // Tier 2: Fallback heuristic bounded by composer column
@@ -271,7 +282,7 @@ function buildExtractLastReplyScript(maxLength: number): string {
       return b.text.length - a.text.length;
     });
 
-    return formatOut(withFences(candidates[0].el, candidates[0].text));
+    return formatOut(withFences(markPick(candidates[0].el), candidates[0].text));
   })()`;
 }
 

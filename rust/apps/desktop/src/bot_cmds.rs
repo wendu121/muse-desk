@@ -271,14 +271,23 @@ const REPLY_TIMEOUT_MS: u64 = 240_000;
 /// The DOM extractor clips the reply at this many chars before it reaches the contract parser.
 const REPLY_MAX_CHARS: usize = 32_000;
 
-/// Every assistant-bubble text currently in the page (visible or not), as whitespace-free keys
-/// of both `innerText` and `textContent`.
+/// Snapshot of the assistant bubbles already in the page, taken *before* the prompt is injected.
 ///
-/// A reply candidate that matches one of these was already on the page *before* the prompt was
-/// injected. On the live muse.ai site `open_new_side_chat` toggles the chat-switcher panel, which
-/// can make the extractor read an empty baseline; when the panel closes the old bubble would then
-/// count as a fresh reply while the real answer is still streaming (seen twice on muse-A:
-/// `proj-1a2894b9521-0`, `proj-1a2895336c2-0`).
+/// Every bubble is stamped with `data-muse-seen="<token>"`, so a later poll can tell "a bubble
+/// that was already here" from "a bubble this answer created" by element identity instead of
+/// text. The old rule compared the reply text against the pre-send keys and could not accept an
+/// answer that repeated the previous bubble word for word (it waited out the whole 240 s budget
+/// and returned a timeout).
+///
+/// On the live muse.ai site `open_new_side_chat` toggles the chat-switcher panel, which can make
+/// the extractor read an empty baseline; when the panel closes the old bubble would then count as
+/// a fresh reply while the real answer is still streaming (seen twice on muse-A:
+/// `proj-1a2894b9521-0`, `proj-1a2895336c2-0`). The stamp is what closes that hole: the old
+/// bubble still carries the token, so it can never be fresh again.
+///
+/// `keys` is only the fallback for when the guard probe itself fails: React remounting the list
+/// drops the stamp together with the old DOM node (inferred, not reproduced), and then the old
+/// text rules in `reply_is_stale` still apply. `count` is returned for diagnostics only.
 ///
 /// Each bubble text is trimmed and clipped exactly like `extract_last_reply_script` does
 /// (`slice(0, MAX_LEN) + '…'`), so an over-long old bubble still yields the same key as the
@@ -286,26 +295,82 @@ const REPLY_MAX_CHARS: usize = 32_000;
 /// matching Rust's `char::is_whitespace` in `reply_key` (JS `\s` differs on U+0085 / U+FEFF).
 const ASSISTANT_BUBBLES_TEMPLATE: &str = r##"(() => {
   const MAX_LEN = __MAX_LEN__;
+  const TOKEN = __TOKEN__;
   const WS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/g;
   const key = (s) => {
     const t = (s || '').trim();
     const clipped = t.length > MAX_LEN ? t.slice(0, MAX_LEN) + '…' : t;
     return clipped.replace(WS, '');
   };
-  const out = [];
+  const keys = [];
+  let count = 0;
   for (const el of document.querySelectorAll('[class*="hatch-agent-bubble-bg"]')) {
     if (!el || el.tagName === 'BUTTON') continue;
     if (el.querySelector('textarea, input')) continue;
+    count += 1;
+    try { el.setAttribute('data-muse-seen', TOKEN); } catch (e) {}
     const a = key(el.innerText);
     const b = key(el.textContent);
-    if (a) out.push(a);
-    if (b && b !== a) out.push(b);
+    if (a) keys.push(a);
+    if (b && b !== a) keys.push(b);
   }
-  return out;
+  return { count, keys };
 })()"##;
 
-fn assistant_bubbles_script(max_chars: usize) -> String {
-    ASSISTANT_BUBBLES_TEMPLATE.replace("__MAX_LEN__", &max_chars.to_string())
+fn assistant_bubbles_script(max_chars: usize, token: &str) -> String {
+    ASSISTANT_BUBBLES_TEMPLATE
+        .replace("__MAX_LEN__", &max_chars.to_string())
+        .replace("__TOKEN__", &format!("\"{token}\""))
+}
+
+/// Identity of the element the extractor just read.
+///
+/// `extract_last_reply_script` tags its chosen element with `data-muse-pick="<seq>"` on every
+/// call (`markPick`); `last_reply` reads that sequence number in the *same* eval as the reply
+/// text, so the guard looks up exactly the element that produced `current` even if another
+/// caller runs the extractor in between (if a later call re-tagged that element the lookup simply
+/// misses and the poll is stale for one tick). It then asks whether the element carries the
+/// pre-send `data-muse-seen="<token>"` stamp on itself, an ancestor, or a visible descendant
+/// (Tier 2 can pick a wrapper that contains a stamped bubble; hidden opacity-0 duplicates do not
+/// count). No text comparison is involved, which is what makes a verbatim repeat acceptable.
+///
+/// `id` is a per-element id stamped on first sight and stable across polls, so a bubble that
+/// React re-creates mid-answer resets the two-equal-poll count instead of being read as settled.
+/// `count` is returned for diagnostics only.
+const BUBBLE_GUARD_TEMPLATE: &str = r##"(() => {
+  const TOKEN = __TOKEN__;
+  const SEQ = __SEQ__;
+  const SEL = '[data-muse-seen="' + TOKEN + '"]';
+  const el = SEQ ? document.querySelector('[data-muse-pick="' + SEQ + '"]') : null;
+  let count = 0;
+  for (const b of document.querySelectorAll('[class*="hatch-agent-bubble-bg"]')) {
+    if (!b || b.tagName === 'BUTTON') continue;
+    if (b.querySelector('textarea, input')) continue;
+    count += 1;
+  }
+  if (!el) return { count, fresh: false, id: '', picked: false };
+  const vis = (n) => {
+    if (!n) return false;
+    if (n.checkVisibility) return n.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    const r = n.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const stamped =
+    Boolean(el.closest(SEL)) ||
+    Array.from(el.querySelectorAll(SEL)).some((n) => vis(n));
+  let id = el.getAttribute('data-muse-bid') || '';
+  if (!id) {
+    const n = (window.__museBidSeq = (window.__museBidSeq || 0) + 1);
+    id = 'bid-' + n;
+    try { el.setAttribute('data-muse-bid', id); } catch (e) {}
+  }
+  return { count, fresh: !stamped, id, picked: true };
+})()"##;
+
+fn bubble_guard_script(token: &str, seq: u64) -> String {
+    BUBBLE_GUARD_TEMPLATE
+        .replace("__TOKEN__", &format!("\"{token}\""))
+        .replace("__SEQ__", &seq.to_string())
 }
 
 fn reply_key(s: &str) -> String {
@@ -355,32 +420,115 @@ async fn reply_is_streaming(win: &tauri::WebviewWindow) -> Result<bool, String> 
     }
 }
 
-/// True when `current` cannot be this turn's answer yet: nothing there, unchanged from the
-/// pre-send baseline, or the text of a bubble that already existed before the prompt was
-/// injected (matched whitespace-free, because the extractor's `innerText` and the bubble keys
-/// differ in line breaks).
-fn reply_is_stale(current: &str, baseline: &str, before_bubbles: &[String]) -> bool {
-    if current.is_empty() || current == baseline {
-        return true;
-    }
-    let key = reply_key(current);
-    !key.is_empty() && before_bubbles.iter().any(|b| *b == key)
+/// Result of `BUBBLE_GUARD_TEMPLATE`: whether the element the extractor read is new this turn
+/// and a stable per-element id for the two-equal-poll check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BubbleGuard {
+    fresh: bool,
+    id: String,
 }
 
-async fn last_reply(win: &tauri::WebviewWindow) -> Option<String> {
-    match eval_value(win, &extract_last_reply_script(REPLY_MAX_CHARS), 4_000).await {
-        Ok(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+fn parse_bubble_guard(v: &Value) -> Option<BubbleGuard> {
+    let o = v.as_object()?;
+    Some(BubbleGuard {
+        fresh: o.get("fresh")?.as_bool()?,
+        id: o.get("id")?.as_str()?.to_string(),
+    })
+}
+
+/// Pre-send bubble snapshot: the stamp token and the keys of the bubbles that existed before the
+/// prompt was sent (only used when the guard probe itself fails).
+struct BubbleBaseline {
+    ok: bool,
+    token: String,
+    keys: Vec<String>,
+}
+
+/// True when `current` cannot be this turn's answer yet.
+///
+/// With a guard (`guard = Some`) the decision is purely by element identity: the bubble the
+/// extractor read must not carry the pre-send stamp. Text is never compared on this path, so a
+/// bot that answers with the same words as its previous bubble is still accepted (the old rule
+/// compared text and burned the whole 240 s budget on it).
+///
+/// Without a guard (the snapshot or the guard probe failed) the old text-only rules apply:
+/// empty, equal to the pre-send baseline, or the text of a bubble that existed before the send.
+fn reply_is_stale(
+    current: &str,
+    baseline: &str,
+    before_bubbles: &[String],
+    guard: Option<&BubbleGuard>,
+) -> bool {
+    if current.is_empty() {
+        return true;
+    }
+    match guard {
+        Some(g) => !g.fresh,
+        None => {
+            if current == baseline {
+                return true;
+            }
+            let key = reply_key(current);
+            !key.is_empty() && before_bubbles.iter().any(|b| *b == key)
+        }
+    }
+}
+
+/// Runs the extractor and reads `window.__musePick` in the same eval, so the returned sequence
+/// number is the `data-muse-pick` tag of the element that produced this exact text.
+async fn last_reply(win: &tauri::WebviewWindow) -> Option<(String, u64)> {
+    let script = format!(
+        "(() => {{ const s = {}; return {{ s: s == null ? '' : String(s), seq: window.__musePick || 0 }}; }})()",
+        extract_last_reply_script(REPLY_MAX_CHARS)
+    );
+    match eval_value(win, &script, 4_000).await {
+        Ok(Value::Object(o)) => {
+            let text = o.get("s").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let seq = o.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            if text.is_empty() {
+                None
+            } else {
+                Some((text, seq))
+            }
+        }
         _ => None,
     }
 }
 
-async fn assistant_bubble_keys(win: &tauri::WebviewWindow) -> Vec<String> {
-    match eval_value(win, &assistant_bubbles_script(REPLY_MAX_CHARS), 4_000).await {
-        Ok(Value::Array(items)) => items
-            .into_iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
+/// Stamps every assistant bubble currently in the page with `token` and snapshots their keys.
+async fn mark_assistant_bubbles(win: &tauri::WebviewWindow) -> BubbleBaseline {
+    let token = format!("m{}", now_ms());
+    match eval_value(win, &assistant_bubbles_script(REPLY_MAX_CHARS, &token), 4_000).await {
+        Ok(Value::Object(o)) => BubbleBaseline {
+            ok: true,
+            keys: o
+                .get("keys")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            token,
+        },
+        _ => BubbleBaseline {
+            ok: false,
+            token,
+            keys: Vec::new(),
+        },
+    }
+}
+
+async fn read_bubble_guard(
+    win: &tauri::WebviewWindow,
+    token: &str,
+    seq: u64,
+) -> Option<BubbleGuard> {
+    match eval_value(win, &bubble_guard_script(token, seq), 4_000).await {
+        Ok(v) => parse_bubble_guard(&v),
+        Err(_) => None,
     }
 }
 
@@ -416,17 +564,19 @@ async fn run_prompt_in_webview(
     }
 
     // Baseline = whatever the last assistant bubble says before we send; a reply that never
-    // changes from it is treated as "no answer yet". `before_bubbles` additionally pins every
-    // bubble that already existed (even ones the extractor cannot see right now), so an old
-    // bubble that becomes visible again can never be accepted as the answer.
-    let baseline = last_reply(&win).await.unwrap_or_default();
-    let before_bubbles = assistant_bubble_keys(&win).await;
+    // changes from it is treated as "no answer yet". `bubbles` stamps every bubble that already
+    // exists (even ones the extractor cannot see right now) with a run token, so an old bubble
+    // that becomes visible again can never be accepted as the answer, while an answer that
+    // repeats the previous text verbatim is still accepted (it is a new element).
+    let baseline = last_reply(&win).await.map(|(s, _)| s).unwrap_or_default();
+    let bubbles = mark_assistant_bubbles(&win).await;
     if !inject_message(&win, &prompt, true).await {
         return Err(format!("「{}」写入输入框失败", account.name));
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(REPLY_TIMEOUT_MS);
     let mut candidate = String::new();
+    let mut candidate_id = String::new();
     let mut stable = 0u32;
     let mut probe_err: Option<String> = None;
     loop {
@@ -441,21 +591,32 @@ async fn run_prompt_in_webview(
                 // once the streaming flag has cleared (see REPLY_STREAMING_TEMPLATE).
                 stable = 0;
                 candidate.clear();
+                candidate_id.clear();
             }
             other => {
                 if let Err(e) = other {
                     probe_err = Some(e);
                 }
-                let current = last_reply(&win).await.unwrap_or_default();
-                if reply_is_stale(&current, &baseline, &before_bubbles) {
+                // extractor first: it tags the element it read (`data-muse-pick`) and returns
+                // that tag with the text; the guard probe then asks whether that exact element
+                // carries the pre-send stamp
+                let (current, seq) = last_reply(&win).await.unwrap_or((String::new(), 0));
+                let guard = if bubbles.ok {
+                    read_bubble_guard(&win, &bubbles.token, seq).await
+                } else {
+                    None
+                };
+                let current_id = guard.as_ref().map(|g| g.id.clone()).unwrap_or_default();
+                if reply_is_stale(&current, &baseline, &bubbles.keys, guard.as_ref()) {
                     stable = 0;
-                } else if current == candidate {
+                } else if current == candidate && current_id == candidate_id {
                     stable += 1;
                     if stable >= REPLY_STABLE_POLLS {
                         return Ok(NodeOutput::reply(current));
                     }
                 } else {
                     candidate = current;
+                    candidate_id = current_id;
                     stable = 0;
                 }
             }
@@ -746,25 +907,26 @@ mod tests {
         // sees once the panel closes (proj-1a2894b9521-0, proj-1a2895336c2-0)
         let old = "好，记下了：zmin20133";
         let before = vec![reply_key(old)];
-        assert!(reply_is_stale(old, "", &before));
-        assert!(reply_is_stale("", "", &before));
-        assert!(!reply_is_stale("PONG-P89", "", &before));
+        assert!(reply_is_stale(old, "", &before, None));
+        assert!(reply_is_stale("", "", &before, None));
+        assert!(!reply_is_stale("PONG-P89", "", &before, None));
     }
 
     #[test]
     fn stale_reply_guard_matches_bubbles_ignoring_whitespace_and_keeps_the_baseline_check() {
         let before = vec![reply_key("ARTIFACT\nstatus: DONE\nfiles: -")];
         // innerText / textContent line breaks differ from the bubble key
-        assert!(reply_is_stale("ARTIFACT  status: DONE files:-", "", &before));
+        assert!(reply_is_stale("ARTIFACT  status: DONE files:-", "", &before, None));
         // a render that is still the baseline can never be a fresh answer
-        assert!(reply_is_stale("same", "same", &[]));
+        assert!(reply_is_stale("same", "same", &[], None));
         // a genuinely new bubble not in before_bubbles is accepted
         assert!(!reply_is_stale(
             "PONG-B89\n\nARTIFACT\nstatus: DONE\nfiles: -",
             "",
-            &before
+            &before,
+            None
         ));
-        assert!(!reply_is_stale("PONG-P89", "old baseline", &before));
+        assert!(!reply_is_stale("PONG-P89", "old baseline", &before, None));
     }
 
     #[test]
@@ -773,12 +935,96 @@ mod tests {
         // ("<first REPLY_MAX_CHARS chars>…") still matches its snapshot key
         let clipped = format!("{}…", "A".repeat(REPLY_MAX_CHARS));
         let before = vec![reply_key(&clipped)];
-        assert!(reply_is_stale(&clipped, "", &before));
-        let script = assistant_bubbles_script(REPLY_MAX_CHARS);
+        assert!(reply_is_stale(&clipped, "", &before, None));
+        let script = assistant_bubbles_script(REPLY_MAX_CHARS, "tok-1");
         assert!(script.contains(&format!("const MAX_LEN = {REPLY_MAX_CHARS};")));
         assert!(script.contains("t.slice(0, MAX_LEN) + '…'"));
         // Unicode White_Space (U+0085 included) — same set as Rust's char::is_whitespace
         assert!(script.contains("\\u0085"));
+    }
+
+    #[test]
+    fn bubble_guard_accepts_a_verbatim_repeat_from_a_new_element() {
+        // the old rule compared text: a bot answering the same words twice never passed
+        // `current == baseline` and ran into the 240 s timeout (live: proj-1a28c495bc9-1,
+        // "等待「muse-A」回复超时（240s）" then attempt 2 succeeded). Identity fixes it: the
+        // extractor read a bubble that was not stamped before the send.
+        let old = "好，记下了：zmin20133";
+        let before = vec![reply_key(old)];
+        let g = BubbleGuard {
+            fresh: true,
+            id: "bid-7".into(),
+        };
+        assert!(!reply_is_stale(old, old, &before, Some(&g)));
+        // text is not consulted at all on the identity path
+        assert!(!reply_is_stale("完全不同的文本", old, &before, Some(&g)));
+        // a reply that still equals the baseline is accepted only because it is a new element
+        assert!(!reply_is_stale("same", "same", &[], Some(&g)));
+    }
+
+    #[test]
+    fn bubble_guard_rejects_a_stamped_bubble_even_when_its_text_is_new() {
+        // side-chat toggle: baseline was read while the bubbles were hidden (""), the old bubble
+        // shows up again once the panel closes. It carries the pre-send stamp, so it is stale
+        // no matter what it says.
+        let old = "上一轮的旧回复";
+        let before = vec![reply_key(old)];
+        let g = BubbleGuard {
+            fresh: false,
+            id: "bid-1".into(),
+        };
+        assert!(reply_is_stale(old, "", &before, Some(&g)));
+        assert!(reply_is_stale("另一个文本", "", &before, Some(&g)));
+        // no picked element / no visible bubble at all -> not fresh either
+        let none = BubbleGuard {
+            fresh: false,
+            id: String::new(),
+        };
+        assert!(reply_is_stale("x", "", &[], Some(&none)));
+        // empty reply is always stale
+        let fresh = BubbleGuard {
+            fresh: true,
+            id: "bid-2".into(),
+        };
+        assert!(reply_is_stale("", "", &[], Some(&fresh)));
+    }
+
+    #[test]
+    fn bubble_guard_templates_stamp_and_report_element_identity() {
+        let base = assistant_bubbles_script(REPLY_MAX_CHARS, "m12345");
+        assert!(base.contains(r#"const TOKEN = "m12345";"#));
+        assert!(base.contains("el.setAttribute('data-muse-seen', TOKEN)"));
+        assert!(base.contains("return { count, keys };"));
+        let guard = bubble_guard_script("m12345", 7);
+        assert!(guard.contains(r#"const TOKEN = "m12345";"#));
+        assert!(guard.contains("const SEQ = 7;"));
+        // looks the picked element up by the sequence number the extractor handed back with the
+        // text (not "the last bubble in the DOM", not a global counter read in a second eval)
+        assert!(guard.contains(r#"[data-muse-pick="' + SEQ + '"]"#));
+        assert!(!guard.contains("window.__musePick"));
+        // the stamp is matched with the run token and only counts when visible
+        assert!(guard.contains(r#"const SEL = '[data-muse-seen="' + TOKEN + '"]';"#));
+        assert!(guard.contains("Boolean(el.closest(SEL))"));
+        assert!(guard.contains("Array.from(el.querySelectorAll(SEL)).some((n) => vis(n))"));
+        assert!(guard.contains("el.setAttribute('data-muse-bid', id)"));
+        assert!(guard.contains("return { count, fresh: !stamped, id, picked: true };"));
+        // the extractor must tag its chosen element on every call (theater.ts -> generated here)
+        let ex = musedesk_runtime::theater::extract_last_reply_script(32_000);
+        assert!(ex.contains("const markPick = (el) => {"));
+        assert_eq!(ex.matches("markPick(").count(), 3); // tier 1 (2 returns) + tier 2 return
+        assert_eq!(ex.matches("formatOut(withFences(markPick(").count(), 3);
+        // the poll loop takes text + seq from one eval, then the guard with that seq, and
+        // compares the element id across the two stable polls. Needles are split.
+        let src = include_str!("bot_cmds.rs");
+        assert!(src.contains(concat!("let (current, seq) = last_reply(&win)", ".await")));
+        assert!(src.contains(concat!("read_bubble_guard(&win, &bubbles", ".token, seq).await")));
+        assert!(src.contains(concat!("current_id == candidate", "_id")));
+        assert!(src.contains(concat!("mark_assistant_bubbles(&win)", ".await;")));
+        let i_cur = src.find("let (current, seq) = last_reply(&win)").unwrap();
+        let i_guard = src.find("read_bubble_guard(&win, &bubbles.token, seq).await").unwrap();
+        assert!(i_cur < i_guard, "extractor must run before the guard probe");
+        // last_reply must read window.__musePick inside the extractor eval
+        assert!(src.contains(concat!("seq: window.__musePick", " || 0")));
     }
 
     #[test]

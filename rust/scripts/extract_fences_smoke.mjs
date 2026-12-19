@@ -27,6 +27,23 @@ if (extractSrc.includes("__MAX_LEN__")) {
   process.exit(1);
 }
 
+// The P8.15 bubble-identity guard lives in the desktop crate (bot_cmds.rs): the pre-send
+// snapshot template + the guard probe. Loaded here so the two templates are executed against
+// the same DOM fixtures as the extractor.
+const botCmdsPath = join(here, "..", "apps", "desktop", "src", "bot_cmds.rs");
+const botCmds = readFileSync(botCmdsPath, "utf8");
+const grab = (name) => {
+  const re = new RegExp("const " + name + ": &str = r##\"([\\s\\S]*?)\"##;");
+  const hit = re.exec(botCmds);
+  if (!hit) {
+    console.error(name + " not found in " + botCmdsPath);
+    process.exit(1);
+  }
+  return hit[1];
+};
+const guardSrc = grab("BUBBLE_GUARD_TEMPLATE");
+const baseSrc = grab("ASSISTANT_BUBBLES_TEMPLATE");
+
 const BROWSERS = [
   process.env.CHROME_PATH,
   process.env.CHROME_BIN,
@@ -64,6 +81,8 @@ const RENDERED = `<div class="hatch-chat-groupable-bubble rounded-22 bg-[var(--h
 
 const TEST_SRC = `(async () => {
   const EXTRACT = ${JSON.stringify(extractSrc)};
+  const GUARD = ${JSON.stringify(guardSrc)};
+  const BASE = ${JSON.stringify(baseSrc)};
   const stage = document.getElementById("stage");
   const run = (html) => {
     stage.innerHTML = html;
@@ -241,6 +260,47 @@ const TEST_SRC = `(async () => {
     '<textarea style="position:fixed;left:40px;top:820px;width:300px;height:30px"></textarea>';
   const got14 = run(SHORT_REPLY);
   check("short_reply_outside_overlay_is_kept", got14 === "PONG", JSON.stringify(got14));
+
+  // 17-20) P8.15 bubble-identity guard: the extractor tags the element it read with
+  // data-muse-pick, the pre-send snapshot stamps every bubble with data-muse-seen=<token>,
+  // and the guard probe reports fresh only when the picked element is unstamped.
+  const mkGuard = (seq) => GUARD.replace("__TOKEN__", '"tok1"').replace("__SEQ__", String(seq));
+  const mkBase = () => BASE.replace("__MAX_LEN__", "32000").replace("__TOKEN__", '"tok1"');
+  const BUB = (id, txt, extra) =>
+    '<div class="hatch-agent-bubble-bg" id="' + id + '" style="margin:10px;padding:8px;width:300px;background:#eee;' + (extra || "") + '">' + txt + '</div>';
+
+  // 17) old bubble stamped before the send, new bubble appended after -> fresh
+  stage.innerHTML = BUB("old", "OLD-REPLY");
+  eval(mkBase());
+  stage.insertAdjacentHTML("beforeend", BUB("new", "NEW-REPLY"));
+  const got17 = run(stage.innerHTML);
+  const seq17 = window.__musePick;
+  const g17 = eval(mkGuard(seq17));
+  check("guard_fresh_for_new_bubble", got17 === "NEW-REPLY" && g17.fresh === true && g17.picked === true && !!g17.id, JSON.stringify({ got17, g17 }));
+
+  // 18) only the stamped bubble is readable -> stale
+  stage.innerHTML = BUB("old", "OLD-REPLY");
+  eval(mkBase());
+  const got18 = run(stage.innerHTML);
+  const g18 = eval(mkGuard(window.__musePick));
+  check("guard_stale_for_stamped_bubble", got18 === "OLD-REPLY" && g18.fresh === false && g18.picked === true, JSON.stringify({ got18, g18 }));
+
+  // 19) the guard looks up the seq it was given, not a later pick
+  stage.innerHTML = BUB("old", "OLD-REPLY");
+  eval(mkBase());
+  stage.insertAdjacentHTML("beforeend", BUB("new", "NEW-REPLY"));
+  run(stage.innerHTML);
+  const staleSeq = window.__musePick - 1;
+  const g19 = eval(mkGuard(staleSeq));
+  check("guard_stale_for_a_stale_seq", g19.fresh === false && g19.picked === false, JSON.stringify(g19));
+
+  // 20) a hidden stamped bubble inside a picked wrapper (Tier 2 shape) does not make it stale
+  stage.innerHTML = '<div id="wrap" style="margin:10px;padding:8px;width:300px">visible text' +
+    '<div class="hatch-agent-bubble-bg" data-muse-seen="tok1" style="display:none">HIDDEN-OLD</div></div>';
+  const wrap = document.getElementById("wrap");
+  wrap.setAttribute("data-muse-pick", "4242");
+  const g20 = eval(mkGuard(4242));
+  check("guard_ignores_hidden_stamped_descendant", g20.fresh === true && g20.picked === true, JSON.stringify(g20));
 
   return out;
 })()`;
