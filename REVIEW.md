@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev40: p8.23-rev39-lows) -->
+<!-- reviewed-by: independent-subagent (rev41: p8.24-stall-resend-live) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2426,3 +2426,63 @@ rev40 判 PASS（高 0 / 中 0 / 低 4）。四条低均不改源码 / 不重编
 - **低 4（`assert!(code_only.contains("stall_at"))` 独立鉴别力弱）** — 不改，入档：只作非空 / 范围检查，真正的鉴别力在 `compact.contains("stall_at=")` 与 `i_decl < i_stall < i_tail`。
 
 本轮未改源码 / 未重编：rev40 核实的构建仍是第 28 次构建（58.67 s、墙钟 59.13 s、无警告，PID 27332，CDP 59578，`musedesk-desktop` 15 passed，smoke 26/26，mock `run21` 6211 ms / `run24 late=700` 7050 ms，真站 `run20` muse-A `proj-1a28d866967-2` 31690 ms attempt 1 `PONG-C28A`，`verify-shell/builds.log` 追加 build 28）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。
+
+## § rev41
+
+结论：**PASS**（高 0 / 中 0 / 低 6）。P8.24 的 debug-only `MUSEDESK_TEST_MUSE_HOSTS` 覆盖逻辑边界清楚、release 确实忽略、单测两条关键断言经 E1 / E2 实测有鉴别力，真壳三模式与回归留档数字逐条对得上文档；只有 6 条不阻塞的低（测试缺口、默认端口措辞、mock 打戳窗口、文档两处措辞、缺口长行收录）。
+
+### 逐条核对
+
+- **`git status --short`**：实测 ` M VERIFICATION.md`、` M rust/README.md`、` M rust/crates/musedesk-runtime/src/site.rs` 三个文件，与声明一致。
+- **`git diff --stat -- rust/`「只有 `site.rs`」— 声明不准（低 5）**：实测两份文件——`rust/README.md`（35 行）+ `rust/crates/musedesk-runtime/src/site.rs`（`56 +…-`，整仓 89 增 2 删）；`git diff --numstat -- rust/crates/musedesk-runtime/src/site.rs` = `55 1`，文件 77 行、CR=0 / LF=77、结尾恰好一个 `\n`。「唯一源码改动」成立，stat 句本身不成立（`README.md` 就在 `rust/` 下）。
+- **`site.rs` 改动内容**：逐行核对与声明一致——`is_muse_host`（`:9-15`）debug 调 `test_muse_hosts()`、release 给空 `Vec`（`:12-13`）；`test_muse_hosts`（`:48-59`）`split(',')` + `trim` + `to_ascii_lowercase` + 丢空项；`is_muse_host_with`（`:17-46`）`starts_with("http")` 门（`:18-20`）→ 真 muse 域名与子域（`:24-32`）→ authority 精确匹配（`:35-39`）→ `Err` 回落 `contains`（`:41-44`）；单测 `:66-76` 共 8 条断言（`:68/:69/:70/:71/:72/:73/:74/:75`）。
+- **`cargo test -p musedesk-runtime --offline`**：实测 `1 passed` / `23 passed` / `13 passed` / `4 passed` / `26 passed` / `13 passed` / `10 passed` / doc-tests `0 passed`，全部 0 failed，与声明 1/23/13/4/26/13/10/0 一致。
+- **`cargo test -p musedesk-desktop --offline`**：实测 **15 passed**（0 failed）。
+- **`node rust/scripts/extract_fences_smoke.mjs`**：实测 `26 passed, 0 failed, 26 total`，exit 0。
+- **`cargo check -p musedesk-runtime --release --offline`**：在 `site.rs` mtime 变化后重编（`Checking musedesk-runtime … Finished release profile … in 1.50s`），通过；`rust/Cargo.toml` 的 `[profile.release]` 只有 `opt-level = "s"` / `lto` / `strip`，没开 `debug-assertions`，所以 release 下 `#[cfg(debug_assertions)]` 为假、`test_muse_hosts()` 不参与编译，环境变量被忽略成立。
+- **`git diff --check`**：无输出，exit 0（只有 git 自己的 LF→CRLF 提示，`core.autocrlf=true`、无 `.gitattributes`，属仓库既有配置）。
+- **E1**：把 `:39` 改成 `false && extra.iter().any(...)`（保持行数）→ 实测 `panicked at crates\musedesk-runtime\src\site.rs:68:9: assertion failed: is_muse_host_with("http://127.0.0.1:8799/chat?tag=NOREPLY&noreply=1", &extra)`，与声明一致（文档把 `:68:9` 简写成 `:68`，可接受）。
+- **E2**：改成 `entry.split(':').next() == Some(host.as_str())` + `let authority = host.clone()`（保持 5 行）→ 实测 `panicked at crates\musedesk-runtime\src\site.rs:69:9: other mock ports stay mock`，与声明一致。（我第一次补丁少写一行 filler，报错落在 `:68`；补齐行数后回到 `:69`——说明文档引用的行号对行数敏感，属正常。）
+- **恢复**：从仓外备份还原，`sha256` 前后同为 `34d229b70c6654f5fc55a0354b1d8114b5acaa7a7f2d1803c5589c79a34249c4`；`cargo test -p musedesk-runtime --offline --lib site::tests` 实测 `1 passed`；`git diff --numstat` 仍 `55 1`。
+- **留档 `run26.b29.first.out`**：`elapsedMs 38734`、`sends count 2`、`gaps [31218]`、两条 prompt 全文相同（脚本按全等断言通过，输出只截前 40 字）、`out = NOREPLY-REPLY`、`bot ["done",1,…]`（attempt 1）、`dispatches 3`、`events 10`、`ASSERTIONS all passed` / `EXIT 0`、`pid proj-1a28daa3129-6`、URL `?noreply=first&reply=NOREPLY-REPLY`。逐项与文档一致；`events.jsonl` 独立佐证 `1797673073076 send=1` 与 `1797673104294 send=2`（差 31218）。
+- **留档 `run26.b29.timeout.out`**：`elapsedMs 483364`、`sends count 4`、`gaps [31174, 210399, 31199]`、`bot ["failed",2,"等待「mock-NOREPLY-timeout」回复超时（240s）；发送前气泡 0 个；空快照重拍 2 次；停滞补发 1 次",""]`、`dispatches 3`、`events 8`、`ASSERTIONS all passed` / `EXIT 0`。error 同时含 `回复超时（240s）` 与 `；停滞补发 1 次`、不含 `停滞补发失败` ✓。`events.jsonl` 四条（`send` 5..8，ts `1797672493512` / `1797672524686` / `1797672735085` / `1797672766284`）差值正好 31174 / 210399 / 31199。
+- **留档 `run26.b29.negative.out`**：`elapsedMs 45420`、`res: null`（仍在跑）、`sends count 1`、`cancel: cancelled`、`ASSERTIONS all passed` / `EXIT 0`，URL `8798 ?tag=NEG&noreply=1`；`events.jsonl` 佐证 `NEG send=2`（账号复用，本次只 1 条新事件）✓。
+- **留档回归**：`run21.b29.out` `5912 ms` ✓；`run24.b29.700.log` `8238 ms` / `LATE-REPLY` ✓；`run20.b29.A.log` `proj-1a28dab9dc4-9`、`21005 ms`、`bot ["done",1,…]`（attempt 1）、`out-1.md = PONG-C29A` ✓。
+- **`builds.log` build 29 行**：`48.09 s (wall 48.32)`、`PID 28116`、`CDP 62982`、三模式与回归数字全部与文档一致 ✓。`warning-free`：本机重编 `cargo build -p musedesk-desktop --offline`（runtime + desktop 两个 crate，耗时 71 s）无任何 rustc 警告，只有 `~/.cargo/config` 弃用提示，与「warning-free」一致（耗时因负载不可比，不矛盾）。
+- **行尾**：`VERIFICATION.md` CR=1825 / LF=1825（纯 CRLF）、`rust/README.md` CR=1411 / LF=1411（纯 CRLF）、`site.rs` CR=0 / LF=77、`REVIEW.md` 改前 CR=0 / LF=2428 且结尾恰好一个 `\n` —— 与声明一致。
+- **文档行号**：`VERIFICATION.md:1754` 第二十六轮段 ✓、`rust/README.md:1227` Twenty-sixth pass ✓、`:1338` Next (P7+) 段尾追加 ✓；`site.rs` 全部引用行号（`:9-15` / `:12-13` / `:17-46` / `:18-20` / `:24-32` / `:35-39` / `:41-44` / `:48-59` / `:66-76` / `:68` / `:69` / `:70` / `:71-72` / `:73-74` / `:75`）逐一核对全对。
+- **「补发路径在真壳上首次跑通」**：成立——真壳二进制 + 8799 mock，第一发不回、31218 ms 后自动重发同一 prompt、第二发拿到 `NOREPLY-REPLY` 完成回合；同段与「未改 / 仍缺」都写明「真实 muse.ai 仍未触发」，`rust/README.md` 也写 "The resend still has not fired on the real site."，没把 mock 说成真站，措辞不夸大。
+- **脚本两个坑**：`run26_stall_resend.mjs` 实测确实 `window.__r26 = { pid, … }`（`:111-112`）+ 轮询 `j.pid === pid`（`:121`），first 模式 `fresh` 删该账号的 bot 再删号重建（`:56-67`）；`mock_muse.py` 确实 `send()` 开头 `sends += 1`、事件 JSON 带 `send`、`?noreply=1` / `?noreply=first`（`NOREPLY === 'first' && sends === 1` 只拦第一发）✓。坑 1 的串台盘面 `proj-1a28d99b4b7-2` 四条 send 在 `events.jsonl` 里差值为 31162 / 210576 / 31099，与文档一致；坑 2 措辞不准见低 4。
+
+### 高 / 中 / 低（新发现）
+
+高：无
+中：无
+低：
+
+1. **`test_muse_hosts()` 的解析完全无单测**（`site.rs:48-59`）— `split(',')` / `trim` / `to_ascii_lowercase` / 丢空项四件事只靠读代码；`is_muse_host` 的 debug / release 分支也无测试（单测只调 `is_muse_host_with` 传字面 slice）。触发条件：将来改坏任一环（例如漏 `trim`），`MUSEDESK_TEST_MUSE_HOSTS=" 127.0.0.1:8799"` 会静默不命中、真壳不补发，而 `cargo test` 仍全绿，只能靠 run26 的 `sends.length === 4 / 2` 断言兜底。把解析拆成纯函数并加一条 `" 127.0.0.1:8799 ,, MUSE.AI "` 的断言即可。
+2. **显式默认端口 URL 与文档「有端口 `host:port`，无端口裸 `host`」措辞不符**（`site.rs:35-38`）— `url::Url::port()` 对 scheme 默认端口返回 `None`（`http://HOST:80/x` → `port() == None`，`https://HOST:443` 同理），authority 退化成裸 `host`。触发条件：把 `MUSEDESK_TEST_MUSE_HOSTS` 写成 `HOST:80` 去覆盖 `http://HOST:80/` 页面 → 静默不命中；反过来写裸 `HOST` 则只命中无端口 / 默认端口 URL（显式非默认端口的 authority 仍是 `host:port`，不会误命中其他 mock 端口，方向安全）。mock 用 8799，不影响本轮验证；建议措辞改成「按 `Url::port()`（默认端口已归一）拼 authority」。
+3. **覆盖把 mock 8799 一并纳入「发送后打戳」路径，200 ms 回复落进打戳窗口**（`bot_cmds.rs:772-776` 与 `site.rs:5-7` 注释）— `is_muse_host` 一真，`bot_cmds` 三处 muse 门（`:739` side chat、`:776` 发送后打戳、`:866` 停滞补发）全开；`:772` 的注释明说 mock host 跳过打戳正是为了「a 200 ms mock reply can never be stamped」。触发条件：`run26` first 模式第二发后 200 ms 回复渲染，若 `stamp_bubbles_once` 的 eval 往返慢于 200 ms，回复气泡会被打上 run token → `reply_is_stale` 判 stale → 回合卡到 240 s 超时。本轮 first 38734 ms 正常收下（打戳跑在回复之前），属潜在 flake，文档未提。缓解：mock 侧加 `delay=1000`，或在文档写明这个 flake。
+4. **文档坑 2 措辞「mock 页里 `sends` 停在上次的 1」与 `events.jsonl` 不符**（`VERIFICATION.md:1784`）— 那次 5682 ms 重跑的 NOREPLY 事件是 `send=3`（`1797672986447`），页面此前已发 2 次（首跑 first 的 `send=1/2`），`sends` 停在 2 不是 1。结论（页面未重载、`noreply=first` 不再拦第一发）不变，只是数字错，改成「停在上次的 2」即可；另外 5682 ms 只有 `events.jsonl` 单条 `send=3` 旁证，对应 `.out` 已被覆盖，留档里查不到这个数。
+5. **`git diff --stat -- rust/` 声明不实 + timeout 留档尾多一行 `EXIT 0`** — `git diff --stat -- rust/` 实测是 `rust/README.md`（35 行）+ `site.rs`（56 行）两份，「唯一源码改动」才准确；另 `run26.b29.timeout.out` 末尾是 `ASSERTIONS all passed\nEXIT 0\nEXIT 0\n`（first / negative 只有一行 `EXIT 0`），疑似重复重定向 / 追加，不影响结论但留档不自洽。
+6. **缺口长行未收录本轮两条新缺口**（`VERIFICATION.md:1795` 末尾追加段）— 长行带了「停滞补发真站仍未触发」和全部数字，但没带轮次段「未改 / 仍缺」（`:1788-1790`）里的另外两条：(a) first 模式补发后第二次发送的回复被当本回合回复收下，第一次回复若晚到（如 35 s）会怎样未测；(b) `run26` first 依赖删号重建、timeout 约 8 分钟不宜频跑。而 `:1791` 写「其余缺口见下」，容易读成这两条也在下面长行里；长行补一句即自洽。
+
+### 其它核查结果（相符，无问题）
+
+- 单测断言质量：8 条无恒真项——`:68` 钉覆盖命中（E1 证红）、`:69` 钉端口精确（E2 证红）、`:70` 钉空覆盖不命中（防硬编码 localhost）、`:71/:72` 钉真 muse 域名与子域不受影响、`:73` 钉解析失败分支仍 false、`:74` 钉 `starts_with("http")` 门（去掉它 `contains("muse.ai")` 会命中）、`:75` 只比 `:68` 多一个无关项且把 `"x"` 放第二位（若实现改成只取首项仍绿，鉴别力弱但不恒真）。单测直接传 `&[String]` 调 `is_muse_host_with`，不受开发机 `MUSEDESK_TEST_MUSE_HOSTS` 影响，确定性好；代价是钉住 helper 名字与签名（同模块单测可接受）。
+- 覆盖逻辑边界推演（读代码 + `url` crate 语义）：`http://user:pass@127.0.0.1:8799/` → host `127.0.0.1` port 8799 命中（真 host 就是它，合理）；`http://127.0.0.1:8799@evil.com/` → host `evil.com`、无端口 → authority `evil.com` 不命中（安全方向）；`http://[::1]:8799/` → `host_str()` 带方括号，authority `[::1]:8799`，配置要按带括号写；URL host 已 `to_ascii_lowercase`，大写 URL 也命中；`https://127.0.0.1:8799` 同样命中（只看 authority 不看 scheme）；`https://muse.ai.evil.com` 仍 false（`ends_with(".muse.ai")` 不匹配）；解析失败分支仍是旧的 `contains`，与改动前一致。
+- 开销 / 一致性：回合循环里 `is_muse_host(&account.url)` 位于 `REPLY_TICKS_PER_POLL`（5 tick × 300 ms = 1.5 s）门之后（`bot_cmds.rs:837-866`），每 1.5 s 读一次环境变量，开销可忽略；同一回合内外部改环境变量会中途翻转 muse 判定，debug-only，无实际影响。
+- 工作区：写完本段后 `git status --short` 为 ` M VERIFICATION.md`、` M rust/README.md`、` M rust/crates/musedesk-runtime/src/site.rs`、` M REVIEW.md`；`rust/target` 未被跟踪，本轮重编未污染工作区。
+
+### 主线程处理（rev41 之后，commit 前）
+
+rev41 判 PASS（高 0 / 中 0 / 低 6）。源码 / 构建零改动（`site.rs` 不动、不重编），六条低全部只补文档 / 清理留档：
+
+- **低 1（`test_muse_hosts()` 解析与 debug / release 分支无单测）** — 不改，入档：`VERIFICATION.md` 第二十六轮「未改 / 仍缺」新增一行写明（改坏解析只会让 `run26` 的 `sends.length` 断言红）；下一轮可把解析拆成纯函数 `parse_muse_hosts(value)` 并加 `" 127.0.0.1:8799 ,, MUSE.AI "` 断言。
+- **低 2（`Url::port()` 默认端口归一，`http://HOST:80` 的 authority 退化成裸 `HOST`）** — 不改，入档：同段新增一行写明「覆盖表里写 `HOST:80` 会静默不命中」；本轮 mock 用 8799 不受影响。
+- **低 3（覆盖把 8799 一并纳入发送后打戳，200 ms 回复落进打戳窗口是潜在 flake）** — 不改，入档：同段新增一行写明（本轮 first 38734 ms 正常，未复现；要缓解可给 mock 加 `delay=1000`）。
+- **低 4（坑 2 措辞「`sends` 停在上次的 1」与 events.jsonl 不符，5682 ms 无 `.out` 留档）** — 已改文档：`VERIFICATION.md` 第二十六轮坑 2 改成「停在上次首跑留下的 2（那次的 send 事件是 `send=3`）」，并注明 5682 ms 那次输出被随后成功的重跑覆盖、只剩 `events.jsonl` 的 `send=3` 旁证；`rust/README.md` 同句改成「the page still held the earlier run's two sends (`send=3`)」。
+- **低 5（`git diff --stat -- rust/` 还有 `rust/README.md`；timeout 留档尾多一行 `EXIT 0`）** — 前者只是复审提示里的说法、文档正文写的是「唯一源码改动是 `site.rs`」（`git diff --stat -- rust/crates/.../site.rs` 为 `55 1`），不改；后者已清：`verify-shell/run26.b29.timeout.out` 末尾重复的 `EXIT 0` 行删掉（脚本自印 + shell `echo` 追加各一行所致）。
+- **低 6（缺口长行未收录 first 晚到回复 / 删号重建 / timeout 8 分钟）** — 已补：`VERIFICATION.md` 缺口长行第二十六轮段末尾加上「first 补发后第二次发送的回复被当本回合回复收下、第一次回复晚到（如 35 s）未测；`run26` first 依赖删号重建、timeout 约 8 分钟不宜频跑」，轮次段「其余缺口见下」同步改成指向长行已收录这两条。
+
+文档行尾复查：`VERIFICATION.md` 纯 CRLF（CR=LF=1828）、`rust/README.md` 纯 CRLF（CR=LF=1412）、`REVIEW.md` 纯 LF、结尾恰好一个 `\n`。本轮未改源码 / 未重编，构建仍是第 29 次构建（48.09 s、墙钟 48.32 s，PID 28116，CDP 62982）。

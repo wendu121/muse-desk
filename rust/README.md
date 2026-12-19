@@ -1224,6 +1224,34 @@ Build 28 (58.67 s, wall 59.13 s, warning-free; PID 27332, CDP 59578): mock `run2
 `run24 late=700` (7050 ms) green; live `run20` muse-A `proj-1a28d866967-2` 31.69 s attempt 1
 `PONG-C28A`. No production code changed this pass.
 
+Twenty-sixth pass (P8.24 — the stall resend, exercised live for the first time). Production code
+change is one function: `is_muse_host` (`rust/crates/musedesk-runtime/src/site.rs`) now honours a
+debug-only `MUSEDESK_TEST_MUSE_HOSTS` override (comma-separated `host[:port]` entries, matched
+against the URL authority exactly, so `127.0.0.1:8799` counts as a muse host while `8765` / `8798`
+stay mock; release builds pass an empty list and ignore the variable). The parsing moved into
+`is_muse_host_with(raw_url, extra)` and a unit test (`test_override_matches_only_the_listed_authority`,
+site.rs:66-76) pins: listed authority true, other mock port false, no override false, real muse hosts
+unaffected, unparsable / non-http false. Counterfactuals: E1 (override never consulted) fails
+site.rs:68; E2 (host-only compare, port ignored) fails site.rs:69 `other mock ports stay mock`;
+restored -> runtime 1/23/13/4/26/13/10/0 passed, desktop 15 passed, smoke 26/26, release check clean.
+Outside the repo the mock gained `?noreply=1` / `?noreply=first` (and a `send` sequence number in
+its event log) and `verify-shell/run26_stall_resend.mjs` runs three modes on the shell started with
+`MUSEDESK_TEST_MUSE_HOSTS=127.0.0.1:8799`. Build 29 (48.09 s, wall 48.32 s, warning-free; PID 28116,
+CDP 62982): `first` (8799, `?noreply=first&reply=NOREPLY-REPLY`, `proj-1a28daa3129-6`) 38.73 s,
+two sends 31.22 s apart with the same prompt, `out-1.md` = `NOREPLY-REPLY`, bot done attempt 1 —
+the 30 s stall resend re-injected the prompt and the second send got the reply; `timeout`
+(8799, `?noreply=1`, `proj-1a28da15c83-3`) 483.36 s, four sends (gaps 31.17 / 210.40 / 31.20 s),
+bot failed attempt 2 with error `等待「mock-NOREPLY-timeout」回复超时（240s）；发送前气泡 0 个；
+空快照重拍 2 次；停滞补发 1 次` (no `停滞补发失败`); `negative` (8798, not in the override) 45 s,
+one send, no resend, cancelled. Regressions on build 29: `run21` 5912 ms, `run24 late=700`
+8238 ms, live muse-A `proj-1a28dab9dc4-9` 21.01 s attempt 1 `PONG-C29A`. The script itself hit two
+traps, both fixed: `window.__r26` was overwritten by the previous (cancelled) project's late
+`project_start` promise, so results now carry the project id and the poll only accepts its own;
+and re-using the same account does not reload the mock page, so the page still held the earlier
+run's two sends (`send=3`) — the `first`
+mode now deletes and recreates its account each run. The resend still has not fired on the real
+site.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1308,7 +1336,13 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   guard into a comment-stripped, whitespace-insensitive scan from the declaration to the timeout
   branch (`stall_at=x` / multi-space / `Ok(true)`-arm assignments all fail, full-line comments do
   not); build 28: mock `run21` (6211 ms) / `run24 late=700` (7050 ms) green, live muse-A
-  `proj-1a28d866967-2` 31.69 s `PONG-C28A`.
+  `proj-1a28d866967-2` 31.69 s `PONG-C28A`. The Twenty-sixth pass adds a debug-only
+  `MUSEDESK_TEST_MUSE_HOSTS` override in `site.rs` and mock `?noreply=1` / `?noreply=first` so the
+  resend is now exercised live on the mock: build 29 (`MUSEDESK_TEST_MUSE_HOSTS=127.0.0.1:8799`)
+  `run26` `first` 38.73 s (two sends 31.22 s apart, `NOREPLY-REPLY`, attempt 1), `timeout`
+  483.36 s (four sends, bot failed attempt 2 with `；停滞补发 1 次`), `negative` (8798) one send no
+  resend; live muse-A `proj-1a28dab9dc4-9` 21.01 s `PONG-C29A`. Still unrun on the real site: the
+  resend itself.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble
