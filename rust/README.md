@@ -1208,6 +1208,22 @@ PID 25476, CDP 56191): mock `run21` (6195 ms) and `run24 late=700` (7149 ms) gre
 muse-A `proj-1a28d74f1ea-2` 12.74 s attempt 1 `PONG-C27A`. Build timings / PIDs are now recorded in
 `verify-shell/builds.log` (builds 25–27). No production code changed this pass.
 
+Twenty-fifth pass (P8.23 — the rev39 lows 2 and 3, test-only). The redundant arm-order check
+`i_other < i_stall` and its `i_other` needle are gone (the upper-bound assertion already places the
+resend block inside the `other` arm), and the `stall_at` check is now a scan from the declaration to
+the timeout branch (`after_decl = &src[i_decl + decl.len()..i_tail]`): full-line `//` comments are
+dropped (`code_only`), the slice must still reach `stall_at`, and after stripping all whitespace the
+text must not contain `stall_at=`. So `stall_at = x`, `stall_at=x` and `stall_at   = x` all fail,
+and an assignment anywhere before the resend block (e.g. in the `Ok(true)` arm) fails too, while
+`>= stall_at,` and a full-line comment mentioning `stall_at =` stay green. Counterfactuals: D1
+(no-space assignment, `mut` restored) and D2 (multi-space) fail `nothing after the declaration may
+reassign stall_at`; D3 (assignment in the `Ok(true)` arm) fails the same; D4 (block moved out of
+the `other` arm) still fails the upper-bound assertion; D5 (a full-line comment spelling `stall_at
+=`) stays green; restored → `musedesk-desktop` 15 passed, smoke 26/26, `git diff --check` clean.
+Build 28 (58.67 s, wall 59.13 s, warning-free; PID 27332, CDP 59578): mock `run21` (6211 ms) and
+`run24 late=700` (7050 ms) green; live `run20` muse-A `proj-1a28d866967-2` 31.69 s attempt 1
+`PONG-C28A`. No production code changed this pass.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1288,6 +1304,11 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   `resend_block` check (must hold `resend_failed += 1;`, must not hold `stall_at = `); build 27:
   mock `run21` (6195 ms) / `run24 late=700` (7149 ms) green, live muse-A `proj-1a28d74f1ea-2`
   12.74 s `PONG-C27A`, build timings recorded in `verify-shell/builds.log`.
+  The Twenty-fifth pass drops the redundant `i_other < i_stall` check and turns the `stall_at`
+  guard into a comment-stripped, whitespace-insensitive scan from the declaration to the timeout
+  branch (`stall_at=x` / multi-space / `Ok(true)`-arm assignments all fail, full-line comments do
+  not); build 28: mock `run21` (6211 ms) / `run24 late=700` (7050 ms) green, live muse-A
+  `proj-1a28d866967-2` 31.69 s `PONG-C28A`.
 
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble

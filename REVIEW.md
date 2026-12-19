@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev39: p8.22-rev38-lows) -->
+<!-- reviewed-by: independent-subagent (rev40: p8.23-rev39-lows) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2386,3 +2386,43 @@ rev39 判 PASS（高 0 / 中 0 / 低 4）。只改文档两处（不动源码、
 - **低 4（`VERIFICATION.md:1698` 写「`git diff --stat` 只有 `bot_cmds.rs`」不准）— 已改文档**：改成「`git diff --stat -- rust/` 只有 `rust/apps/desktop/src/bot_cmds.rs`，13 增 7 删，全在测试函数内（整仓 stat 另列 `VERIFICATION.md` 与 `rust/README.md` 两份文档，不含生产代码）」。
 
 本轮未改源码 / 未重编：rev39 核实的构建仍是第 27 次构建（28.68 s、墙钟 28.99 s、无警告，PID 25476，CDP 56191，`musedesk-desktop` 15 passed，smoke 26/26，mock `run21` 6195 ms / `run24 late=700` 7149 ms，真站 `run20` muse-A `proj-1a28d74f1ea-2` 12745 ms attempt 1 `PONG-C27A`，`verify-shell/builds.log` 留档 build 25–27）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。
+
+## § rev40
+
+结论：**PASS**（高 0 / 中 0 / 低 4）。rev39 低 2 / 低 3 已收口：`i_other` 变量与 `i_other < i_stall` 断言删除后，上界断言（`:1608-1614`）仍唯一钉住补发块紧跟 `other` 臂 if/else 链；`stall_at` 检查改为「声明之后到超时分支之前」去整行 `//` 注释 + 去全部空白的扫描（`:1635-1646`），无空格 / 多空格 / `Ok(true)` 臂赋值都能拦下，整行注释提及不误报。生产代码零改动；实测 `cargo test` 15 passed、smoke 26 passed、`git diff --check` 干净、行尾符合；文档数字 / 行号 / 留档逐条对得上；无高 / 中。
+
+### 逐条核对
+
+- **rev39 低 2（删与上界断言重叠的 `i_other < i_stall`）— 已收口**。`bot_cmds.rs:1602-1605` 只剩 `i_inject < i_stall`，`let i_other` 与 `assert!(i_other < i_stall, …)` 均已删（全文不再有 `i_other`）；上界 needle（`:1608-1614`，`candidate = current;\n…}\n                if stall_resend_`）全文件命中 1，位置 37851，位于 `other => {`（`:829`）之后、`if stall_resend_due(`（`:864`，命中 1）之前，因此 `i_stall` 必在 `other` 臂内，删掉的断言确实被上界蕴含，无鉴别力损失。搬迁对照 D4（块移到 `match` 之后）在我按测试同款字节切片的模拟里 `upper=False`，仍红在 `:1608` 文案 `the resend block must close the other arm's if/else chain`。
+- **rev39 低 3（`stall_at` 局部单空格检查覆盖收窄）— 已收口**。`:1635-1646`：`decl = concat!("stall_at", " = ")`、`i_decl = src.find(decl).unwrap()`、`assert!(i_decl < i_stall && i_stall < i_tail)`、`after_decl = &src[i_decl + decl.len()..i_tail]`、`code_only` 丢整行 `//`、`assert!(code_only.contains("stall_at"))`、`compact` 去空白后 `assert!(!compact.contains(concat!("stall_at", "=")))`。实跑当前源码：`i_decl=35162`（`:807` 声明，`decl` 全文件 2 命中，见低 1）、`i_stall=38005`（`:864`）、`i_tail=38876`（`:884`），切片 3703 字节，边界均为 ASCII（`i_decl+11` 落在 ` = ` 之后、`i_tail` 在 `    if candidate...` 行首），含中文注释也不破 UTF-8 边界（模拟切片可正常 decode）。旧 `let resend_block` 与两条断言已删，无 unused 警告。
+- **对照实验（不落盘改源码，用 Python 按测试同款字节 `find` / `lines` / `trim_start` / `join` / 去 `is_whitespace` 逻辑在内存副本上复算）**：BASE 绿（`upper=True`、`i_decl<i_stall<i_tail`、`code_only` 含 `stall_at`、`compact` 不含 `stall_at=`）；D1（`let mut stall_at` + 补发块内 `stall_at=tokio::time::Instant::now();`）→ `compact` 命中 `stall_at=`（断言 `:1646`，加一行后 `:1647`），红；D2（`stall_at   = …`）→ 同红；D3（`Ok(true)` 臂 `saw_streaming = true;` 后赋值）→ 同红（旧局部切片确实会漏）；D4 → 上界断言红（`:1608`）；D5（`Ok(true)` 臂整行注释 `// stall_at = never assigned here`）→ `code_only` 丢行后绿。逻辑与主线程所述一致。
+- **文档数字与留档**：`verify-shell/builds.log` build 28 行（`58.67 s (wall 59.13)`、PID 27332、CDP 59578、`run21.b28.out 6211 ms`、`run24.b28.700.log 7050 ms`、`run20.b28.A.log proj-1a28d866967-2 31690 ms PONG-C28A`）与 `VERIFICATION.md:1743-1749`、`rust/README.md:1222-1225`、`VERIFICATION.md:1755` 缺口长行（31.69 s、`PONG-C28A`）一致。我逐份读了 `run21.b28.out`（elapsedMs 6211、`ASSERTIONS all passed` / `EXIT 0`）、`run24.b28.700.log`（7050、`LATE-REPLY`、`ASSERTIONS all passed` / `EXIT 0`）、`run20.b28.A.log`（31690、`PONG-C28A`、bot `["done",1,…]` 即 1 次 dispatch = attempt 1、`ASSERTIONS all passed` / `EXIT 0`）。
+- **文档引用行号**：`:1608-1614`（上界断言）、`:1631-1646`（`stall_at` 检查段）、`:1635-1636`（`decl` / `i_decl`）、`:1637`（位置断言）、`:1638`（`after_decl`）、`:1639-1643`（`code_only`）、`:1644`（`code_only.contains`）、`:1645-1646`（`compact` + 断言）逐一对照当前源码全对；`VERIFICATION.md:1720` 第二十五轮段在 `:1753`「未验证 / 已知缺口」之前，`rust/README.md:1211` `Twenty-fifth pass` 在 `:1227` `Launch note` 之前、`:1307` 段尾追加，位置正确；缺口长行 `…；第二十五轮（P8.23）…` 衔接完整。
+- **生产代码零改动**：`git diff` 的 `bot_cmds.rs` 两个 hunk（`@@ -1600,12 +1600,11 @@`、`@@ -1625,15 +1624,26 @@`）全在 `mod tests` 的 `cold_start_wait_and_stall_resend_are_wired_into_the_turn`（`:1583-1664`）内，numstat 18 增 8 删，与文档「18 增 8 删」一致；`stall_resend_due`（`:704-712`）与调用点（`:864-880`）未动。
+
+### 低（新发现，均不阻塞）
+
+1. **`decl = "stall_at = "` 全文件 2 命中，`i_decl` 依赖 `find` 顺序** — 命中在 `:807` 声明与本轮新注释 `:1629`（`stall_at = x`）。当前声明在前所以 `i_decl` 正确；若将来在 `:807` 之前加一条含 `stall_at = ` 的注释，`i_decl` 会指向注释，切片会把真正的 `let stall_at = …` 包进来，`compact` 命中 `stall_at=` 直接误红（方向安全、会响，但文案会指向错误的赋值）。文档未提这个 2 命中。
+2. **名字与 `=` 之间插块注释可绕过 `compact`** — 模拟 D6：`let mut stall_at` + `stall_at /* x */ = tokio::time::Instant::now();` → `compact` 为 `stall_at/*x*/=…`，不含 `stall_at=`，仍绿。需先恢复 `mut` 才过编，属理论盲区；去注释再压缩或按 token 匹配可关。
+3. **`i_tail` 之后（`:884+`）仍不扫** — 文档「未改 / 仍缺」已披露；那里是超时分支与函数尾，`let mut` 时可塞赋值逃检，当前无实际影响，属已接受的残留。
+4. **`assert!(code_only.contains("stall_at"))` 独立鉴别力弱** — 在 `i_decl < i_stall < i_tail` 且 `:1617` 的 `>= stall_at,` needle 唯一位于切片内的前提下几乎必真，只能防切片取空 / 用点被挪到 `i_tail` 之后；作非空 sanity 可以，别当覆盖证据（文档 `:1731` 的定位「切片真的够到用点、非空」措辞还算克制）。
+
+### 其它核查结果（相符，无问题）
+
+- `cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` 实测 **15 passed**（0 failed），无源码警告（只有 `~/.cargo/config` 弃用提示）。
+- `node rust/scripts/extract_fences_smoke.mjs` 实测 **26 passed, 0 failed, 26 total**，exit 0。
+- `git diff --check` 无输出（exit 0）；行尾：`bot_cmds.rs` CR=0 / LF=1666（纯 LF）、`REVIEW.md` 改前 CR=0 / LF=2388 且结尾恰好一个换行、`VERIFICATION.md` 1785/1785、`rust/README.md` 1378/1378（纯 CRLF，裸 LF=0、裸 CR=0）；工作区改动只有 `VERIFICATION.md` / `rust/README.md` / `rust/apps/desktop/src/bot_cmds.rs` 三个文件。
+- 关键 needle 全文件命中数：`if inject_message(&win, &prompt, true).await {` 1（`i_inject` 字节 32881）、`if stall_resend_due(` 1（38005）、`Ok(true) => {
+                // Still writing` 1（35550）、`i_tail` needle 1（38876）、上界 needle 1（37851）、`stall_at = ` 2（35162 与测试注释）。
+- `stall_at` 全文件引用：声明 `:807`（`let stall_at`）、实参 `:869`（`>= stall_at,`）、注释 `:878`、测试 `:1617/:1629/:1630/:1635/:1644/:1646`，无第二处赋值；`resend_ok` / `resend_failed` 只在 `:874` / `:876` 各 +1，`REPLY_STALL_MAX_RESENDS = 1` 语义未变。
+
+### 主线程处理（rev40 之后，commit 前）
+
+rev40 判 PASS（高 0 / 中 0 / 低 4）。四条低均不改源码 / 不重编，入档为下一轮候选；只补了一行文档把其中两条写明：
+
+- **低 1（`decl = "stall_at = "` 全文件命中 2 处：声明 `:807` + 本轮测试注释里的写法示例，`i_decl = src.find(decl)` 依赖声明排在前）** — 不改，入档：`VERIFICATION.md` 第二十五轮「未改 / 仍缺」补了一行写明；下一轮可把测试注释里的写法示例改成不含 `stall_at = ` 字面量（如写 `stall_at=` / `stall_at<sp>=`），或把锚点改成只认行首缩进的 `let stall_at = ` / `let mut stall_at = `。
+- **低 2（`stall_at /* x */ = …` 在名字与 `=` 之间插块注释可绕过 `compact` 检查）** — 不改，入档：须先恢复 `let mut` 才过编，理论盲区；下一轮若要堵，可先剥掉 `/* … */` 块注释再 compact，或按 token 判定（名字后第一个非空白非注释字符是否 `=`）。
+- **低 3（`i_tail` 之后仍不扫描）** — 不改：`VERIFICATION.md` 第二十五轮「未改 / 仍缺」已披露（那里只有超时分支与函数尾，且 `let stall_at` 不可变才过编）。
+- **低 4（`assert!(code_only.contains("stall_at"))` 独立鉴别力弱）** — 不改，入档：只作非空 / 范围检查，真正的鉴别力在 `compact.contains("stall_at=")` 与 `i_decl < i_stall < i_tail`。
+
+本轮未改源码 / 未重编：rev40 核实的构建仍是第 28 次构建（58.67 s、墙钟 59.13 s、无警告，PID 27332，CDP 59578，`musedesk-desktop` 15 passed，smoke 26/26，mock `run21` 6211 ms / `run24 late=700` 7050 ms，真站 `run20` muse-A `proj-1a28d866967-2` 31690 ms attempt 1 `PONG-C28A`，`verify-shell/builds.log` 追加 build 28）。行尾：`REVIEW.md`、`bot_cmds.rs` 纯 LF；`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`git diff --check` 无输出。

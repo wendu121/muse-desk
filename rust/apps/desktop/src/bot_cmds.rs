@@ -1600,12 +1600,11 @@ mod tests {
         // the stall watchdog runs after the send, right after the stale check inside the `other`
         // arm (the only place the full reply read happens), and feeds the helper the real state
         let i_inject = src.find(concat!("if !inject_message(&win, &prompt, ", "true).await {")).unwrap();
-        let i_other = src.find(concat!("other => {", "\n                if let Err(e) = other {")).unwrap();
         let i_stall = src.find(concat!("if stall_resend_", "due(")).unwrap();
         let i_ok_arm = src.find(concat!("Ok(true) => {", "\n                // Still writing")).unwrap();
         assert!(i_inject < i_stall, "the stall resend must run after the first send");
-        assert!(i_other < i_stall, "the stall resend must run after the other arm");
-        // ... and directly after the if/else chain of that arm (upper bound, not just "after other")
+        // ... and directly after the if/else chain of the `other` arm; the upper bound below also
+        // puts the block inside that arm, so no separate arm-order check is needed
         assert!(src.contains(concat!(
             "                    candidate = current;\n",
             "                    candidate_id = current_id;\n",
@@ -1625,15 +1624,26 @@ mod tests {
             "                        resend_failed += 1;\n",
             "                    }\n"
         )), "the resend block counts a success and a failure apart");
-        // the resend block never reassigns the stall clock (checked inside the block only,
-        // so a stray mention in a comment elsewhere can not trip it)
+        // the stall clock is assigned once, at its declaration: everything from there to the
+        // timeout branch (loop body, both match arms, the resend block) is checked with full-line
+        // comments dropped and the whitespace stripped, so `stall_at = x`, `stall_at=x` and
+        // `stall_at   = x` all trip it while `>= stall_at,` and a comment mentioning it do not
         let i_tail = src.find(concat!(
             "    if candidate.is_empty() {\n",
             "        let mut suffix = String::new();"
         )).unwrap();
-        let resend_block = &src[i_stall..i_tail];
-        assert!(resend_block.contains(concat!("resend_failed", " += 1;")), "the local check must look at the real block");
-        assert!(!resend_block.contains(concat!("stall_at", " = ")), "the resend block must not reassign stall_at");
+        let decl = concat!("stall_at", " = ");
+        let i_decl = src.find(decl).unwrap();
+        assert!(i_decl < i_stall && i_stall < i_tail, "the declaration must come before the loop and the timeout branch after it");
+        let after_decl = &src[i_decl + decl.len()..i_tail];
+        let code_only: String = after_decl
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(code_only.contains("stall_at"), "the slice must reach the stall clock use");
+        let compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!compact.contains(concat!("stall_at", "=")), "nothing after the declaration may reassign stall_at");
         // Ok(true) arm marks saw_streaming (once) before it defers the full read
         let i_stream = i_ok_arm;
         let i_flag = src.find(concat!("saw_streaming", " = true;")).unwrap();
