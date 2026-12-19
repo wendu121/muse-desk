@@ -1015,6 +1015,67 @@ interval is missed and keeps two polls; a snapshot that fails twice only adds a 
 weak `current == baseline` rule stays); a React remount still drops the stamps (inferred); B1
 unreproduced.
 
+Nineteenth pass (P8.17 — 300 ms streaming-flag tick, body-text-only content hash). Closes
+the two gaps rev31 left. The poll loop is now a tick loop: every `REPLY_TICK_MS` (300 ms) it
+only calls `reply_is_streaming`, and a full reply read (`last_reply` + `read_bubble_guard` +
+`reply_is_stale` + the two-equal-read settle) happens every `REPLY_TICKS_PER_POLL` ticks
+(`REPLY_POLL_MS / REPLY_TICK_MS` = 5, asserted divisible in a test). `Ok(true)` still sets
+`need_stable = REPLY_STABLE_POLLS + 1`, clears `candidate` / `candidate_id` / `stable` and now
+also resets `ticks_since_reply`, so the full read is deferred a whole poll from the tick that saw
+the flag; a probe `Err` is recorded in `probe_err` without triggering a reply read, and a
+separate `err_ticks` counter (incremented on `Err`, cleared on `Ok(false)`, full after
+`REPLY_TICKS_PER_POLL` errors) forces a read so an alternating ok/err probe cannot starve it
+(rev32). Because the flag is sampled every 300 ms instead of every 1.5 s, a streaming window
+longer than one tick (~316 ms measured: 300 ms sleep + one probe round-trip) now lands in
+`Ok(true)` (build 18 live observations: muse-A 488 ms, muse-B 253 ms — the latter is below the
+tick and is confirmed through the settle gap, see below; both would have been missed before). Both templates now hash **body text only**: `bodyKey(el)` walks
+the bubble's text nodes and skips `BUTTON`, any element with `data-copy-exclude`, and any element
+whose class contains `hatch-md-code-header`, then `key(parts.join(' '))`; the snapshot writes
+`data-muse-h = hash(bodyKey(el))` and the guard computes `hNow = hash(bodyKey(owner))` (replacing
+`key(innerText) + '\u0001' + key(textContent)`), so a copy button flipping to 已复制 or a
+re-rendered code header no longer reads as an in-place rewrite. (The extractor itself still reads
+button / header text into the reply; the narrowing applies to the hash only.)
+Tests: `musedesk-desktop` 11 passed (template test now asserts `bodyKey` + `hash(bodyKey(el))` +
+`hash(bodyKey(owner))` and that the old a+b string is gone; the poll test asserts the tick
+constants, `sleep(...REPLY_TICK_MS)`, `ticks_since_reply += 1`, the `< REPLY_TICKS_PER_POLL`
+gate before the reply read, exactly two resets of `ticks_since_reply` plus a position check that
+the `Ok(true)` arm resets it right after `need_stable`, `err_ticks`, the `continue` behind the gate
+and the deadline check ahead of the flag probe; the two `src.find` needles are `concat!`-split so
+a deleted production line cannot match the test itself), `extract_fences_smoke.mjs` 26/26 (four
+new fixtures: button + code-header change stays stale, body text node change is fresh (control,
+also true under the old hash), `data-copy-exclude` block change stays stale, and a bare `<button>`
+label change stays stale — the only fixture that exercises the `tagName === 'BUTTON'` rule on its
+own), runtime 0+23+13+4+26+13+10+0 and `graph_flow` 35 unchanged (no runtime/core edits this
+pass). Build-time PIDs / durations are terminal output and were not written to disk. Debug build
+18 (40.88 s, PID 16788, main CDP 57509): mock `run21` Debug build 18 (40.88 s, PID 16788, main CDP 57509): mock `run21`
+`proj-1a28cccfc8c-0` 4.99 s, `run22` verbatim repeat 5.00 s / 5.00 s (`CONST-R-REPLY`), and a
+new mock mode `?inplace=1` in `mock_muse.py` plus `run23_inplace_rewrite.mjs`: the page keeps one
+`OLD-REPLY` bubble from load and rewrites that same element on every send, so the pre-send stamp
+and its `data-muse-h` are on the bubble that becomes the answer — the guard's hash mismatch
+accepts it, `proj-1a28cd06a92-7` 5.02 s, `out = INPLACE-b` (the first end-to-end proof of the
+in-place escape hatch in the shell; before it was fixture-only). Live: muse-A probe 29.82 s
+(249 samples, streaming flag `true` only 23145→23633 ms = 488 ms observed span, last body change
+24154 ms, done 5771 ms later), muse-A `run20` `proj-1a28ccf2457-5` 11.15 s (`PONG-P89`), muse-B
+probe `proj-1a28cce899c-4` 11.36 s (109 samples, flag `true` 4792→5045 ms = 253 ms span, done
+6255 ms after the last body change), muse-B `run20` `proj-1a28ccf70f0-6` 10.15 s (`PONG-B89`).
+Both probes hold the body / guard id / extractor length constant after the first `data-muse-bid`
+(58 samples each), so `doneWall - first bid` = `need_stable × P_eff`: 4749 ms / 4729 ms → the
+effective full-read period is `P_eff ≈ 1.58 s` (300 ms tick + probe round-trip). With `P_eff`,
+`need_stable = 2` covers (3.17, 4.75] s of silence and cannot explain 5.77 s / 6.26 s, while
+`need_stable = 3` covers (4.75, 6.33] s and holds both — i.e. the tick loop did see both
+sub-second windows (muse-B's 253 ms window is below one tick, so it is this gap, not a sample,
+that proves it was caught); all runs attempt 1. After the rev32 fixes the shell was rebuilt (build 19, 23.60 s, PID 39176, main CDP
+54939): mock `run21` `proj-1a28cd83131-0` 5.00 s, `run22` 4.96 s / 4.96 s, `run23`
+`proj-1a28cd87cad-3` 4.98 s (`INPLACE-b`), live muse-A `proj-1a28cd8dfba-4` 34.52 s (`PONG-P89`)
+and muse-B `proj-1a28cd9a2a2-5` 41.58 s (`PONG-B89`), all attempt 1. Still open: both live probes still
+show `lastSeen` empty (old bubbles unmount with the side-chat switch), so an in-place rewrite is
+still unreproduced on muse.ai (mock only); a snapshot that fails twice only adds a diagnostic; a
+React remount still drops the stamps (inferred); B1 unreproduced; `parse_bubble_guard` still
+drops `picked` / `count`; the tick costs four extra `reply_is_streaming` evals per poll interval
+(mock runs unchanged at 4.96-5.02 s; live runs are dominated by site streaming time); `bodyKey`
+joins text nodes with a space, so at the 32 000-char clip the extra `nodes - 1` characters can
+move the cut-off (unseen: replies are far shorter).
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -1051,6 +1112,13 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   text change counts, including copy-button labels or a markdown re-render), and a third equal
   read for turns that saw the streaming flag (4.5 s of silence instead of 3.0 s, +1.5 s
   latency; a streaming window shorter than the 1.5 s poll can still be missed).
+  The Nineteenth pass adds: the streaming flag is sampled on a 300 ms tick (the reply is still
+  read every 1.5 s), so sub-second streaming windows count — live build 18 windows of 488 ms
+  (muse-A) and 253 ms (muse-B) both pushed `need_stable` to 3 (`done - first bid` = 4749 / 4729 ms
+  ≈ 3 × `P_eff`, `P_eff` ≈ 1.58 s) — and the content hash covers body text only (text nodes minus buttons,
+  `data-copy-exclude`, `.hatch-md-code-header`), with the in-place escape hatch now proven
+  end-to-end in the shell against mock `?inplace=1` (`run23`, `proj-1a28cd06a92-7` 5.02 s,
+  `out = INPLACE-b`) instead of fixtures only.
 - **Streaming / late-render windows on the live site** (Fifteenth pass observations, inferred,
   not fixed): after switching accounts the first send was answered with the previous bubble
   `PONG-B89` because the page had not rendered its bubbles when `before_bubbles` was

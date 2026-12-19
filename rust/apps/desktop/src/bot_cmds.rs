@@ -264,12 +264,18 @@ pub fn project_artifact_text(
 
 /// How often the last assistant reply is re-read while waiting for the bot to answer.
 const REPLY_POLL_MS: u64 = 1_500;
+/// The streaming flag is sampled every tick, the reply only every `REPLY_POLL_MS`. A live
+/// streaming window can be shorter than the reply cadence (muse-A build 17: ~0.68 s, which fell
+/// between two 1.5 s polls and was never seen), so `REPLY_POLL_MS / REPLY_TICK_MS` ticks of the
+/// cheap flag probe sit between two reply reads. `REPLY_POLL_MS % REPLY_TICK_MS` must be 0.
+const REPLY_TICK_MS: u64 = 300;
+/// Cheap streaming-flag probes between two full reply reads (`REPLY_POLL_MS / REPLY_TICK_MS`).
+const REPLY_TICKS_PER_POLL: u32 = (REPLY_POLL_MS / REPLY_TICK_MS) as u32;
 /// Identical consecutive reads count as "the reply has settled": the candidate read plus
 /// `need_stable` equal reads, i.e. `need_stable * REPLY_POLL_MS` of silence (3.0 s with two
 /// polls). A turn that saw the streaming flag on needs one more equal read
 /// (`REPLY_STABLE_POLLS + 1` = 4.5 s): live muse-B showed the body still growing ~316 ms after
-/// `data-hatch-markdown-streaming` cleared. A streaming window shorter than `REPLY_POLL_MS` can
-/// be missed entirely, in which case the turn keeps two polls.
+/// `data-hatch-markdown-streaming` cleared.
 const REPLY_STABLE_POLLS: u32 = 2;
 /// One retry for the pre-send bubble snapshot before giving up on the identity guard.
 const REPLY_SNAPSHOT_RETRY_MS: u64 = 400;
@@ -297,11 +303,13 @@ const REPLY_MAX_CHARS: usize = 32_000;
 /// text rules in `reply_is_stale` still apply. `count` is returned for diagnostics only (it goes
 /// into the timeout message).
 ///
-/// Each bubble also gets `data-muse-h` = a 32-bit FNV-1a hash of its pre-send `key(innerText)` and
-/// `key(textContent)`. The guard recomputes that hash on the stamp owner and reports a stamped
-/// element as fresh when the content changed since the send (the answer was written into an
-/// existing bubble). Both hashes are taken from the same DOM properties, so the ```diff fence the
-/// extractor rebuilds (and `innerText` drops) cannot skew the comparison — a text comparison
+/// Each bubble also gets `data-muse-h` = a 32-bit FNV-1a hash of its pre-send **body text**
+/// (`bodyKey`: text nodes of the bubble minus buttons, `data-copy-exclude` blocks and
+/// `.hatch-md-code-header` labels — a copy button flipping to 已复制 or a re-rendered code header
+/// must not look like a rewritten answer). The guard recomputes that hash on the stamp owner and
+/// reports a stamped element as fresh only when the body changed since the send (the answer was
+/// written into an existing bubble). Both sides hash the same text nodes, so the ```diff fence
+/// the extractor rebuilds (and `innerText` drops) cannot skew the comparison — a text comparison
 /// against the extractor output would have read a fenced old bubble as "new".
 ///
 /// Each bubble text is trimmed and clipped exactly like `extract_last_reply_script` does
@@ -322,6 +330,18 @@ const ASSISTANT_BUBBLES_TEMPLATE: &str = r##"(() => {
     for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(36);
   };
+  const bodyKey = (el) => {
+    const parts = [];
+    const skip = (n) => n.nodeType === 1 && (n.tagName === 'BUTTON' || n.getAttribute('data-copy-exclude') !== null || (n.getAttribute('class') || '').indexOf('hatch-md-code-header') >= 0);
+    const walk = (n) => {
+      if (n.nodeType === 3) { parts.push(n.nodeValue); return; }
+      if (n.nodeType !== 1) return;
+      if (skip(n)) return;
+      for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+    };
+    walk(el);
+    return key(parts.join(' '));
+  };
   const keys = [];
   let count = 0;
   for (const el of document.querySelectorAll('[class*="hatch-agent-bubble-bg"]')) {
@@ -332,7 +352,7 @@ const ASSISTANT_BUBBLES_TEMPLATE: &str = r##"(() => {
     const b = key(el.textContent);
     try {
       el.setAttribute('data-muse-seen', TOKEN);
-      el.setAttribute('data-muse-h', hash(a + '\u0001' + b));
+      el.setAttribute('data-muse-h', hash(bodyKey(el)));
     } catch (e) {}
     if (a) keys.push(a);
     if (b && b !== a) keys.push(b);
@@ -355,8 +375,8 @@ fn assistant_bubbles_script(max_chars: usize, token: &str) -> String {
 /// misses and the poll is stale for one tick). It then looks for the pre-send stamp
 /// `data-muse-seen="<token>"` on the element, an ancestor, or a visible descendant (Tier 2 can
 /// pick a wrapper that contains a stamped bubble; hidden opacity-0 duplicates do not count) and
-/// compares that owner's content hash: unchanged = the old bubble (stale), changed = the answer
-/// was written into an existing element (fresh). No comparison against the extractor output is
+/// compares that owner's body hash: unchanged = the old bubble (stale), changed = the answer was
+/// written into an existing element (fresh). No comparison against the extractor output is
 /// involved, which is what makes a verbatim repeat acceptable.
 ///
 /// `id` is a per-element id stamped on first sight and stable across polls, so a bubble that
@@ -380,6 +400,18 @@ const BUBBLE_GUARD_TEMPLATE: &str = r##"(() => {
     for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(36);
   };
+  const bodyKey = (el) => {
+    const parts = [];
+    const skip = (n) => n.nodeType === 1 && (n.tagName === 'BUTTON' || n.getAttribute('data-copy-exclude') !== null || (n.getAttribute('class') || '').indexOf('hatch-md-code-header') >= 0);
+    const walk = (n) => {
+      if (n.nodeType === 3) { parts.push(n.nodeValue); return; }
+      if (n.nodeType !== 1) return;
+      if (skip(n)) return;
+      for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+    };
+    walk(el);
+    return key(parts.join(' '));
+  };
   const el = SEQ ? document.querySelector('[data-muse-pick="' + SEQ + '"]') : null;
   let count = 0;
   for (const b of document.querySelectorAll('[class*="hatch-agent-bubble-bg"]')) {
@@ -398,7 +430,7 @@ const BUBBLE_GUARD_TEMPLATE: &str = r##"(() => {
   let fresh = true;
   if (owner) {
     const hOld = owner.getAttribute('data-muse-h') || '';
-    const hNow = hash(key(owner.innerText) + '\u0001' + key(owner.textContent));
+    const hNow = hash(bodyKey(owner));
     fresh = hOld !== '' && hOld !== hNow;
   }
   let id = el.getAttribute('data-muse-bid') || '';
@@ -647,8 +679,13 @@ async fn run_prompt_in_webview(
     // a turn that saw the streaming flag on needs one extra equal read before settling
     let mut need_stable = REPLY_STABLE_POLLS;
     let mut probe_err: Option<String> = None;
+    // ticks of the cheap flag probe since the last full reply read; `err_ticks` counts probe
+    // failures so an alternating ok/err probe can never starve the full read (Ok(true) resets
+    // `ticks_since_reply`, an Err does not)
+    let mut ticks_since_reply = 0u32;
+    let mut err_ticks = 0u32;
     loop {
-        tokio::time::sleep(Duration::from_millis(REPLY_POLL_MS)).await;
+        tokio::time::sleep(Duration::from_millis(REPLY_TICK_MS)).await;
         // deadline first: no eval round-trip starts once the budget is gone
         if tokio::time::Instant::now() >= deadline {
             break;
@@ -658,15 +695,28 @@ async fn run_prompt_in_webview(
                 // Still writing: drop the candidate so the two stable polls only start counting
                 // once the streaming flag has cleared (see REPLY_STREAMING_TEMPLATE). One extra
                 // equal read covers the ~300 ms tail that can still land after the flag clears.
+                // The flag is sampled every REPLY_TICK_MS, so a streaming window shorter than
+                // REPLY_POLL_MS still lands in this arm; the full reply read is then deferred a
+                // whole poll from here (same cadence as before, just aligned to the flag).
                 need_stable = REPLY_STABLE_POLLS + 1;
                 stable = 0;
                 candidate.clear();
                 candidate_id.clear();
+                ticks_since_reply = 0;
             }
             other => {
                 if let Err(e) = other {
                     probe_err = Some(e);
+                    err_ticks += 1;
+                } else {
+                    err_ticks = 0;
                 }
+                ticks_since_reply += 1;
+                if ticks_since_reply < REPLY_TICKS_PER_POLL && err_ticks < REPLY_TICKS_PER_POLL {
+                    continue;
+                }
+                ticks_since_reply = 0;
+                err_ticks = 0;
                 // extractor first: it tags the element it read (`data-muse-pick`) and returns
                 // that tag with the text; the guard probe then asks whether that exact element
                 // carries the pre-send stamp
@@ -1070,7 +1120,17 @@ mod tests {
         let base = assistant_bubbles_script(REPLY_MAX_CHARS, "m12345");
         assert!(base.contains(r#"const TOKEN = "m12345";"#));
         assert!(base.contains("el.setAttribute('data-muse-seen', TOKEN)"));
-        assert!(base.contains("el.setAttribute('data-muse-h', hash(a + '\\u0001' + b))"));
+        // the hash covers body text only: text nodes minus buttons, data-copy-exclude and
+        // .hatch-md-code-header labels, so a copy button flipping to 已复制 or a re-rendered code
+        // header cannot look like a rewritten answer
+        assert!(base.contains("el.setAttribute('data-muse-h', hash(bodyKey(el)))"));
+        assert!(base.contains("const bodyKey = (el) => {"));
+        assert!(base.contains("n.tagName === 'BUTTON'"));
+        assert!(base.contains("n.getAttribute('data-copy-exclude') !== null"));
+        assert!(base.contains("indexOf('hatch-md-code-header') >= 0"));
+        assert!(base.contains("if (n.nodeType === 3) { parts.push(n.nodeValue); return; }"));
+        assert!(base.contains("return key(parts.join(' '));"));
+        assert!(!base.contains("hash(a + '\\u0001' + b)"));
         assert!(base.contains("return { count, keys };"));
         let guard = bubble_guard_script("m12345", 7, REPLY_MAX_CHARS);
         assert!(guard.contains(r#"const TOKEN = "m12345";"#));
@@ -1087,7 +1147,10 @@ mod tests {
             "const owner = el.closest(SEL) || Array.from(el.querySelectorAll(SEL)).find((n) => vis(n)) || null;"
         ));
         assert!(guard.contains("const hOld = owner.getAttribute('data-muse-h') || '';"));
+        assert!(guard.contains("const hNow = hash(bodyKey(owner));"));
         assert!(guard.contains("fresh = hOld !== '' && hOld !== hNow;"));
+        assert!(guard.contains("const bodyKey = (el) => {"));
+        assert!(!guard.contains("hash(key(owner.innerText)"));
         assert!(guard.contains("el.setAttribute('data-muse-bid', id)"));
         assert!(guard.contains("return { count, fresh, id, picked: true };"));
         // the extractor must tag its chosen element on every call (theater.ts -> generated here)
@@ -1102,8 +1165,8 @@ mod tests {
         assert!(src.contains(concat!("read_bubble_guard(&win, &bubbles", ".token, seq).await")));
         assert!(src.contains(concat!("current_id == candidate", "_id")));
         assert!(src.contains(concat!("mark_assistant_bubbles(&win)", ".await;")));
-        let i_cur = src.find("let (current, seq) = last_reply(&win)").unwrap();
-        let i_guard = src.find("read_bubble_guard(&win, &bubbles.token, seq).await").unwrap();
+        let i_cur = src.find(concat!("let (current, seq) = last_reply(&win)", ".await")).unwrap();
+        let i_guard = src.find(concat!("read_bubble_guard(&win, &bubbles", ".token, seq).await")).unwrap();
         assert!(i_cur < i_guard, "extractor must run before the guard probe");
         // last_reply must read window.__musePick inside the extractor eval
         assert!(src.contains(concat!("seq: window.__musePick", " || 0")));
@@ -1176,5 +1239,43 @@ mod tests {
         assert!(src.contains(concat!("let mut need_stable = REPLY_", "STABLE_POLLS;")));
         assert!(src.contains(concat!("need_stable = REPLY_STABLE_", "POLLS + 1;")));
         assert!(src.contains(concat!("if stable >= need_", "stable {")));
+        // the streaming flag is sampled on a REPLY_TICK_MS tick while the reply is only read every
+        // REPLY_POLL_MS (= REPLY_TICKS_PER_POLL ticks), so a streaming window shorter than the
+        // reply cadence still lands in the Ok(true) arm and still costs the extra equal read
+        assert_eq!(REPLY_POLL_MS % REPLY_TICK_MS, 0);
+        assert_eq!(REPLY_TICKS_PER_POLL, 5);
+        assert_eq!(REPLY_TICK_MS, 300);
+        assert!(src.contains(concat!("sleep(Duration::from_millis(REPLY_TICK", "_MS))")));
+        assert!(src.contains(concat!("let mut ticks_since_reply = ", "0u32;")));
+        assert!(src.contains(concat!("ticks_since_reply", " += 1;")));
+        assert!(src.contains(concat!("if ticks_since_reply < REPLY_TICKS", "_PER_POLL &&")));
+        // reset once in the Ok(true) arm, once after a full reply read
+        assert_eq!(src.matches(concat!("ticks_since_reply = ", "0;")).count(), 2);
+        // ...and the Ok(true) arm resets it right after need_stable (position, not just count)
+        let i_need = src.find(concat!("need_stable = REPLY_STABLE_", "POLLS + 1;")).unwrap();
+        let i_reset = src.find(concat!("ticks_since_reply = ", "0;")).unwrap();
+        assert!(
+            i_need < i_reset && i_reset - i_need < 300,
+            "the Ok(true) arm must reset the tick counter"
+        );
+        // an Err does not starve the full read: a full poll of probe errors forces it
+        assert!(src.contains(concat!("let mut err_ticks = ", "0u32;")));
+        assert!(src.contains(concat!("err_ticks", " += 1;")));
+        assert!(src.contains(concat!("&& err_ticks < REPLY_TICKS", "_PER_POLL {")));
+        // the full reply read must sit behind the tick gate (no read on every tick)
+        let i_gate = src.find(concat!("if ticks_since_reply < REPLY_TICKS", "_PER_POLL &&")).unwrap();
+        let i_read = src.find(concat!("let (current, seq) = last_reply(&win)", ".await")).unwrap();
+        assert!(i_gate < i_read, "the reply read must follow the tick gate");
+        // the gate skips with `continue`, and the deadline check runs before the flag probe
+        let i_cont = src
+            .find(concat!(
+                "&& err_ticks < REPLY_TICKS_PER_POLL {",
+                "\n                    continue;"
+            ))
+            .unwrap();
+        assert!(i_gate < i_cont && i_cont < i_read);
+        let i_dl = src.find(concat!("if tokio::time::Instant::now() >= ", "deadline {")).unwrap();
+        let i_flag = src.find(concat!("match reply_is_streaming(&win)", ".await {")).unwrap();
+        assert!(i_dl < i_flag, "deadline must be checked before the flag probe");
     }
 }

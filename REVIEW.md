@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev31: p8.16-snapshot-retry-content-hash-settle) -->
+<!-- reviewed-by: independent-subagent (rev32: p8.17-tick-streaming-flag-body-hash) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -2053,3 +2053,61 @@ rev31 判定 PASS，5 条（0 高 / 0 中 / 4 低 / 1 极低）逐条处理；�
 - **5（极低，`bubble_snapshot_is_retried_once_and_reported_on_timeout` 里 `assert!(!b.ok)` / `assert_eq!(b.count, 3)` 恒真，且没有断言挡住把 `bubbles.count` 传进 `reply_is_stale`）— 已改测试**：删掉恒真断言与无用的 `BubbleBaseline` 字面量，改成三条源码断言——`reply_is_stale(&current, &baseline, &bubbles.keys, guard.as_ref())` 存在、`reply_is_stale(&current, &baseline, &bubbles.count` 不存在、`if let Some(e) = &bubbles.err {` 存在（needle 仍用 `concat!` 拆开）。
 
 **rev31 修复后的复验**：`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` → **11 passed**；`node rust/scripts/extract_fences_smoke.mjs` → **22 passed, 0 failed**；`git diff --check` 无输出；`git status --short` 为 5 个文件（`REVIEW.md`、`VERIFICATION.md`、`rust/README.md`、`rust/apps/desktop/src/bot_cmds.rs`、`rust/scripts/extract_fences_smoke.mjs`）。行尾：`VERIFICATION.md` LF 1554 = CR 1554、`rust/README.md` LF 1119 = CR 1119（纯 CRLF）；`REVIEW.md` LF 2043 / CR 0、`bot_cmds.rs` LF 1180 / CR 0（纯 LF）。本轮行为代码在 rev31 后只改了注释与测试断言，未重编，第 17 次构建的直证（run21 4997 ms、run22 5013/4962 ms、muse-A 8853 ms、muse-B 13394 ms、run20 A 9218 ms / B 11793 ms）仍对应同一行为。
+
+## § rev32
+
+复审对象：工作区未提交的 P8.17（`git diff`）：`rust/apps/desktop/src/bot_cmds.rs`（300 ms tick 轮询 + `bodyKey` 正文哈希 + 测试）、`rust/scripts/extract_fences_smoke.mjs`（fixture 23–25）、`VERIFICATION.md`（第十九轮 + 缺口段）、`rust/README.md`（Nineteenth pass + Next）。仓外证据：`verify-shell/run21.b18.out`、`run22.b18.out`、`run23.b18.log`、`probe.b18.museA.log`、`probe.b18.museB.log`、`probe_bubble_guard.{muse-A,muse-B}.jsonl`、`run20.b18.{A,B}.log`、`mock_muse.py`、`run23_inplace_rewrite.mjs`。
+
+### 逐项核对
+
+| 项 | 事实 | 结论 |
+| --- | --- | --- |
+| tick 首读时机 | `ticks_since_reply = 0u32`（`bot_cmds.rs:683`）、`sleep(REPLY_TICK_MS)`（`:685`）、`< REPLY_TICKS_PER_POLL(5)` 就 `continue`（`:709-710`）、第 5 拍才读（`:716`）→ 首次回复读仍在 1.5 s（名义），只多 4 次探针往返 | 一致 |
+| `Ok(true)` 后整拍后延 | `:698-702` 置 `need_stable = REPLY_STABLE_POLLS + 1`、清 `stable` / `candidate` / `candidate_id`、`ticks_since_reply = 0` → 下一次完整读在该拍后第 5 拍（1.5 s 名义），与旧节奏等价 | 一致 |
+| deadline 位置 | `:685` sleep → `:687` `>= deadline` break → `:690` eval；`continue` 回循环头必先过 deadline；超时过冲从 ≤1.5 s 降到 ≤300 ms | 一致（完整读那两拍仍不复查 deadline，旧行为） |
+| 两模板 `bodyKey` 是否逐字相同 | 脚本抽取比较：`key`（165 B）/ `hash`（178 B）/ `bodyKey`（462 B）/ `skip` 单行两处 `identical: true`（`:333-344` vs `:403-414`）；快照 `hash(bodyKey(el))`（`:355`）与 guard `hash(bodyKey(owner))`（`:433`）同一元素、同一 `key`/`hash` | 一致 |
+| 跳过规则 | `getAttribute('data-copy-exclude') !== null` 覆盖无值 / `="true"` / `="1"`；`walk` 在 `skip(n)` 处 `return` 不收集子树，`<span class="contents"><button>` 的 button 会被截断；`indexOf('hatch-md-code-header')` 是子串匹配（可接受） | 一致 |
+| 抽取器仍读 button/header | fixture 23/25 的 `got` 以 `OLD-REPLY\n已复制 · 12 行\n已复制` 开头，收窄只作用于哈希，文档已如实写明（`VERIFICATION.md:1533`） | 一致 |
+| `ticks_since_reply = 0;` count 断言非套套 | 该字面量全文 2 处（`:702`、`:712`）都在生产代码；测试用 `concat!` 拆针不自匹配 | 非套套（位置断言见发现 5） |
+| `src.find` 顺序断言 | 针未拆，但生产行在文件前部（偏移 ~30025 / ~30411）先命中 → 当前有效；生产行被删时两针都会命中测试自身且顺序仍成立 → 会空过 | 见发现 5 |
+| smoke 23/24/25 | 实跑 `26 passed, 0 failed, 26 total`（主线程补 fixture 26 后）；23 在旧哈希下必挂（改 header/button 文案改变 `innerText`/`textContent` 哈希）、24 旧哈希下也 `fresh=true`（反向对照）、25 旧哈希下必挂；`run(stage.innerHTML)` 重解析保留 attribute（`data-muse-seen` / `data-muse-h` 随 innerHTML 序列化） | 一致（24 为对照项；26 补裸 button） |
+| 文档数字 vs 证据 | 29819 / 249 / 488 ms（4 采样）/ 253 ms（3 采样）/ 11355 / 109 / 5769→5771 见发现 3 / 6255 / 4987 / 5003+4996 / 5017 / `INPLACE-b` / `proj-1a28cd06a92-7` / `proj-1a28ccf2457-5` 11152 / `proj-1a28ccf70f0-6` 10154 / `CONST-R-REPLY` / `cleanup deleted:true` / `ASSERTIONS all passed` `EXIT 0`：逐项与 `.out` / `.log` / `.jsonl` 对上（唯一错数是 5769） | 见发现 3 |
+| 行尾 / 空白 | `git diff --check` 无输出；`git ls-files --eol`：`VERIFICATION.md` / `rust/README.md` = `w/crlf`（CR = LF 无混合），`bot_cmds.rs` / `extract_fences_smoke.mjs` = `w/lf`（CR 0） | 干净 |
+
+### 非阻断发现
+
+- **1（低，探针在 `Ok(true)` 与 `Err` 之间交替时完整读会被饿死）** — `bot_cmds.rs:691-712`：`Ok(true)` 臂把 `ticks_since_reply` 清 0，`Err` 只 `+= 1`，若两者交替（例如页面在重载与流式之间抖动），`ticks_since_reply` 永远到不了 5，`last_reply` 一次都不跑直到 240 s 超时；旧实现 `Err` 当拍就触发一次完整读。**建议**：加独立 `err_ticks`（`Err` 累加、`Ok(false)` 清零、满 5 拍强制读一次并清零），或 `Err` 臂不清 `ticks_since_reply`。
+- **2（低，稳定窗时长缺拍距漂移，`4.5 s + 1.5 s = 6.0 s` 解释不了 6.255 s）** — `VERIFICATION.md:1540` 与 `rust/README.md` Nineteenth pass：拍距 = 300 ms + 一次探针 eval 往返，实测 `P_eff ≈ 1.58 s`（两份 jsonl 的 `doneWall − 首个 bid` = 4749 / 4729 ms = `need_stable × P_eff`，期间 len / id / exLen 全程恒定无候选重置）。`need_stable = 2` 的区间 (3.17, 4.75] s 装不下 5771 ms（要 `P_eff ≥ 1.92 s`），3 的区间 (4.75, 6.33] s 两个值都在内——结论不变，但文档的算式要补 `P_eff`。
+- **3（低，一处数字算错）** — muse-A「距末次正文变化 5769 ms」应为 **5771**（`doneWall 1797658648066 − 24157`；文档锚点 +3 ms 后 29925 − 24154 = 5771）。`VERIFICATION.md:1540` 与 `rust/README.md` Nineteenth pass 同错；muse-B 的 6255 自洽。
+- **4（低，「流式窗 ≥300 ms 必被采到」偏强）** — 采样间隔 ~127 ms，观测跨度 488 ms 的上一拍 23010 / 下一拍 23762 为 false → 真窗 ∈ (488, 752) ms；muse-B 253 ms 的上一拍 4674 / 下一拍 5177 为 false → 真窗 ∈ (253, 503) ms。拍距实测 ≈316 ms，253 ms 的窗**不保证**被采到，muse-B 那跑是靠 `done − 首个 bid` 反推确认的。**建议**：文档改成「长于一个拍距（≈300 ms + 探针往返）才保证采到」，并把 `done − bid ≈ 3 × 1.58 s` 这条更硬的证据写进去。
+- **5（低，新增/沿用的断言强度）** — (a) `ticks_since_reply = 0;` 只数个数（count == 2），删掉 `Ok(true)` 臂的重置、在别处补一个仍会过；建议加位置断言（在 `need_stable = REPLY_STABLE_POLLS + 1;` 后 300 字节内）；(b) `src.find("if ticks_since_reply < REPLY_TICKS_PER_POLL")` 与 `src.find("let (current, seq) = last_reply(&win)")`（`bot_cmds.rs:1248-1249`）及 `:1148-1149` 两处 `find` 的针未拆，生产行被删时会命中测试自身且顺序仍成立 → 空过；改 `concat!` 拆开；(c) 缺 `continue` 分支与「deadline 在 `match reply_is_streaming` 之前」的顺序断言；(d) 缺「`Err` 不再立即触发读」的断言。
+- **6（低，fixture 23 没独立触发 `tagName === 'BUTTON'` 规则）** — fixture 23 的 `<button>` 包在 `data-copy-exclude="1"` 里，祖先 skip 先命中；`BUTTON` 规则与无值 `data-copy-exclude` 都没被任何 fixture 独立覆盖。**建议**：补一条「无 `data-copy-exclude` 包裹的裸 `<button>` 改文案仍 stale」。
+- **7（极低，jsonl 时间锚点未说明）** — 文档毫秒数把首个采样当 t=0，比 `wall` 原值小 3 ms（muse-A，`firstNewAt=3`）/ 6 ms（muse-B，`firstNewAt=6`）；建议在真壳复验段注明锚点。
+- **8（极低，构建期数字无落盘 + 两处表述不精确）** — `40.88 s` / PID `16788` / CDP `57509` / PID `28860` 在 `verify-shell/` 下 grep 不到（终端输出）；`mock_muse.py` 的 mtime（13:39:27）晚于 `run21`/`run22`（13:36），即 `?inplace=1` 只在 `run23` 生效，文档把「mock 服务重启」写在 setup 行容易误读；`rust/README.md` 的「runtime 0+23+13+4+26+13+10+0, graph_flow 35」是沿用上一轮（本轮未动 runtime/core）；「真站实测回合耗时没变长」证据不足（muse-A 9.22→11.15 s、muse-B 13.39→10.15 s，被站点流式时长主导）。
+- **9（极低，`.gitattributes` 缺，非本轮引入）** — `core.autocrlf=true` 且无 `.gitattributes`，别人重新 checkout 会把 `bot_cmds.rs` / `extract_fences_smoke.mjs` 变 CRLF，破坏「代码 LF」约定；建议另开一轮加 `*.rs` / `*.mjs` `eol=lf`、`*.md` `eol=crlf`。
+- **10（极低，`parts.join(' ')` 在 32000 截断边界会多算空格）** — `key()` 先去空白再截断，空格本身被 `WS` 去掉，但 `join(' ')` 让 `t.length` 多出 `节点数 - 1`，正文 >32000 且重渲染改变节点数时两端哈希可能不同 → 假 fresh；改 `join('')` 零成本消除该边界。真站回复远短于 32000，未观测到。
+
+### 未改 / 状态
+
+`REVIEW.md` 仅第一行 `reviewed-by` 注释改为 rev32 + 本 § 追加（python 二进制读 → decode → 写回；写后复核 CR = 0、结尾恰好一个 `\n`）；未改任何源码 / 文档 / 仓外脚本；未 commit、未 push、未 stash；未重启 / 未 kill 壳（只读 `verify-shell/` 的 `.out` / `.log` / `.jsonl`）。
+
+实际跑过：`git diff` / `--stat` / `--check`、`git ls-files --eol`、`node rust/scripts/extract_fences_smoke.mjs`（25 passed / 0 failed，主线程补 fixture 26 后 26/26）、python 逐字符比较两模板的 `key`/`hash`/`bodyKey`/`skip`、python 核对 12 条模板断言与 5 条源码断言针、python 解析 `probe_bubble_guard.{muse-A,muse-B}.jsonl`（249 / 109 行）重算时间线与 `done − 首个 bid`、`cat`/`grep` 各 `.out` / `.log`、`grep -rn` 核构建期数字无落盘。`cargo test` 未跑（只读约束，不写 `target/`），但 11 条 `#[test]` 与「11 passed」数目相符。
+
+未复核 / 无法复核：`cargo build` 的 40.88 s 与 PID / 端口（无构建日志）；`run23` 之前的 mock 实例是否与新 `mock_muse.py` 一致（mtime 推断只 `run23` 用了新代码）；真站「就地改写」场景（两号 `lastSeen` 仍全空）。
+
+### 主线程处理（rev32 之后，commit 前）
+
+rev32 判定 PASS，10 条（0 高 / 0 中 / 6 低 / 4 极低）逐条处理；改了一处行为代码（`err_ticks`）、测试、smoke fixture 与文档，并重编第 19 次构建复跑：
+
+- **1（低，`Err` 与 `Ok(true)` 交替饿死完整读）— 已改代码**：`bot_cmds.rs` 新增 `let mut err_ticks = 0u32;`（`:684-685` 注释写明 `Ok(true)` 清 `ticks_since_reply` 而 `Err` 不清）；`Err` 臂 `err_ticks += 1`、`Ok(false)` 臂 `err_ticks = 0`；tick 门改成 `if ticks_since_reply < REPLY_TICKS_PER_POLL && err_ticks < REPLY_TICKS_PER_POLL { continue; }`，过门后两者一起清 0。
+- **2（低，稳定窗缺拍距漂移）— 已改文档**：`VERIFICATION.md` 第十九轮 muse-A / muse-B 两段补 `P_eff ≈ 1.58 s`（`doneWall − 首个 bid` = 4749 / 4729 ms = `need_stable × P_eff`）、`need_stable = 2` 的 (3.17, 4.75] s 装不下 5771 ms、3 的 (4.75, 6.33] s 两者都在内；`rust/README.md` Nineteenth pass 同步（同一算式 + `P_eff`）。
+- **3（低，5769 → 5771）— 已改**：`VERIFICATION.md` 第十九轮 muse-A 段与 `rust/README.md` Nineteenth pass 都改成 5771 ms。
+- **4（低，「≥300 ms 必被采到」偏强）— 已改文档**：改动段改成「长于一个拍距（300 ms + 一次探针 eval 往返，实测 ≈316 ms）」；muse-A 段写明观测跨度 488 ms、相邻采样 23010 / 23762 为 false → 真窗 ∈ (488, 752) ms；muse-B 段写明 253 ms 短于拍距、靠 `done − 首个 bid` 反推；缺口段那句「均被 tick 采到」补上「（muse-B 的 253 ms 短于拍距，靠 `done − 首个 bid` 反推）」。
+- **5（低，断言强度）— 已改测试**：`reply_poll_waits_for_the_streaming_flag_to_clear` 加 `Ok(true)` 臂重置的位置断言（`need_stable = … + 1;` 之后 300 字节内出现 `ticks_since_reply = 0;`）、`err_ticks` 三条断言（声明 / `+= 1` / `&& err_ticks < REPLY_TICKS_PER_POLL {`）、tick 门后紧跟 `continue` 的跨行断言、deadline 检查在 `match reply_is_streaming(&win)` 之前的顺序断言；`:1148-1149` 与新增的两处 `src.find` 针全部改成 `concat!` 拆开；`if ticks_since_reply < REPLY_TICKS_PER_POLL {` 旧断言同步成 `… _PER_POLL &&`。
+- **6（低，裸 button fixture）— 已加**：`extract_fences_smoke.mjs` 新增 fixture 26 `guard_stale_when_only_a_bare_button_label_changes`（`OLD-REPLY<button>复制</button>` → 改按钮文案 → `fresh=false`），实跑 **26 passed, 0 failed**；fixture 24 注释标明是反向对照（旧哈希下也成立）。
+- **7（极低，锚点）— 已注明**：`VERIFICATION.md` 真壳复验段头加「jsonl 的 `wall` 以首个采样为 t=0，两号 `firstNewAt` 分别 3 / 6 ms，故下文毫秒数比 probe 日志里的 wall 原值小 3–6 ms」。
+- **8（极低，构建期数字 / 重启位置 / 沿用 / 真站耗时）— 已改文档**：VERIFICATION 真壳复验段头注明「构建期 PID / 耗时 / 端口来自终端输出，未落盘」；「重启 mock 服务（PID 28860）」移到 `run23` 那一句（`mock_muse.py` 的 `?inplace=1` 只对 `run23` 生效）；`rust/README.md` 写「runtime 0+23+13+4+26+13+10+0 and `graph_flow` 35 unchanged (no runtime/core edits this pass)」与「Build-time PIDs / durations are terminal output and were not written to disk」；「实测回合耗时没变长」改成「mock 5 次跑同值（4.99–5.02 s），真站耗时被站点流式时长主导，分不出 tick 开销」。
+- **9（极低，`.gitattributes`）— 未改（非本轮范围）**：记入下一轮候选（`*.rs` / `*.mjs` `eol=lf`、`*.md` `eol=crlf`）。
+- **10（极低，`parts.join(' ')` 截断边界）— 未改代码，已入档**：两份文档的「未改 / 仍缺」都写明「空格会被 `key()` 的 `WS` 去掉，但 32000 字符截断前会多算 `节点数 - 1` 个字符，正文 >32000 且重渲染改变节点数时两端哈希可能不同（未改成 `join('')`，见 rev32 发现 10）」，真站回复远短于 32000，未观测到。
+
+**rev32 修复后的复验**：`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` → **11 passed**；`node rust/scripts/extract_fences_smoke.mjs` → **26 passed, 0 failed**；`git diff --check` 无输出。因改了行为代码（`err_ticks`），重建第 19 次构建（**23.60 s**，PID **39176**，主窗 CDP **54939**）并复跑：mock `run21` `proj-1a28cd83131-0` 4998 ms、`run22` 4957 / 4962 ms（`CONST-R-REPLY`，attempt 1）、`run23` `proj-1a28cd87cad-3` 4976 ms（`INPLACE-b`）；真站 muse-A `proj-1a28cd8dfba-4` 34515 ms（`PONG-P89`）、muse-B `proj-1a28cd9a2a2-5` 41579 ms（`PONG-B89`），全部 `ASSERTIONS all passed` / `EXIT 0`、attempt 1。行尾：`VERIFICATION.md`、`rust/README.md` 纯 CRLF；`REVIEW.md`、`bot_cmds.rs`、`extract_fences_smoke.mjs` 纯 LF。

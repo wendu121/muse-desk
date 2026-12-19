@@ -261,7 +261,7 @@ const TEST_SRC = `(async () => {
   const got14 = run(SHORT_REPLY);
   check("short_reply_outside_overlay_is_kept", got14 === "PONG", JSON.stringify(got14));
 
-  // 17-22) P8.15 bubble-identity guard: the extractor tags the element it read with
+  // 17-22) P8.15/P8.16 bubble-identity guard: the extractor tags the element it read with
   // data-muse-pick, the pre-send snapshot stamps every bubble with data-muse-seen=<token> and
   // records its content hash in data-muse-h, and the guard probe reports fresh only when the
   // picked element is unstamped or the stamped owner was rewritten in place.
@@ -327,6 +327,69 @@ const TEST_SRC = `(async () => {
     "guard_stale_for_a_stamp_without_a_hash",
     got22 === "OLD-REPLY" && g22.fresh === false && g22.picked === true,
     JSON.stringify({ got22, g22 })
+  );
+
+  // 23-26) P8.17 the content hash covers body text only (text nodes minus buttons,
+  // data-copy-exclude blocks and .hatch-md-code-header labels), so a copy button flipping to
+  // 已复制 or a re-rendered code header does not read as a rewritten answer, while a change to
+  // the body text itself still does.
+
+  // 23) copy button + code header labels change after the stamp -> body hash unchanged -> stale
+  stage.innerHTML = BUB(
+    "old",
+    'OLD-REPLY<div class="hatch-md-code-header">copy</div>' +
+      '<div data-copy-exclude="1"><button>复制</button></div>'
+  );
+  eval(mkBase());
+  document.querySelector("#old .hatch-md-code-header").textContent = "已复制 · 12 行";
+  document.querySelector("#old button").textContent = "已复制";
+  const got23 = run(stage.innerHTML);
+  const g23 = eval(mkGuard(window.__musePick));
+  check(
+    "guard_stale_when_only_button_and_code_header_change",
+    typeof got23 === "string" && got23.startsWith("OLD-REPLY") && g23.fresh === false && g23.picked === true,
+    JSON.stringify({ got23, g23 })
+  );
+
+  // 24) the body text node itself changes -> body hash differs -> fresh (in-place rewrite)
+  stage.innerHTML = BUB(
+    "old",
+    'OLD-REPLY<div class="hatch-md-code-header">copy</div>' +
+      '<div data-copy-exclude="1"><button>复制</button></div>'
+  );
+  eval(mkBase());
+  document.getElementById("old").firstChild.nodeValue = "NEW-ANSWER";
+  const got24 = run(stage.innerHTML);
+  const g24 = eval(mkGuard(window.__musePick));
+  check(
+    "guard_fresh_when_only_the_body_text_node_changes",
+    typeof got24 === "string" && got24.includes("NEW-ANSWER") && g24.fresh === true && g24.picked === true,
+    JSON.stringify({ got24, g24 })
+  );
+
+  // 25) only a data-copy-exclude block changes (e.g. a line counter) -> still stale
+  stage.innerHTML = BUB("old", 'OLD-REPLY<span data-copy-exclude="1">1/2</span>');
+  eval(mkBase());
+  document.querySelector("#old [data-copy-exclude]").textContent = "2/2";
+  const got25 = run(stage.innerHTML);
+  const g25 = eval(mkGuard(window.__musePick));
+  check(
+    "guard_stale_when_only_a_copy_excluded_block_changes",
+    typeof got25 === "string" && got25.startsWith("OLD-REPLY") && g25.fresh === false && g25.picked === true,
+    JSON.stringify({ got25, g25 })
+  );
+
+  // 26) a bare <button> inside the bubble (no data-copy-exclude wrapper) whose label changes
+  //     still leaves the body hash alone -> stale
+  stage.innerHTML = BUB("old", "OLD-REPLY<button>复制</button>");
+  eval(mkBase());
+  document.querySelector("#old button").textContent = "已复制";
+  const got26 = run(stage.innerHTML);
+  const g26 = eval(mkGuard(window.__musePick));
+  check(
+    "guard_stale_when_only_a_bare_button_label_changes",
+    typeof got26 === "string" && got26.startsWith("OLD-REPLY") && g26.fresh === false && g26.picked === true,
+    JSON.stringify({ got26, g26 })
   );
 
   return out;
