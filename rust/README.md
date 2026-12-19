@@ -882,6 +882,49 @@ build 11 (1m00s, main CDP 52417) was verified again: mock `run21` green
 truncated body from being closed into a fence; accepting a truncated reply as "stable" is still
 open.
 
+Sixteenth pass (P8.14 — frame-by-frame live stream capture, a streaming gate in the reply poll,
+a Tier-2 filter for the side-chat header chip, and template escaping that lets the Electron-side
+script parse). `verify-shell/probe_stream_timeline.mjs` sampled both logged-in accounts every
+~150 ms after a diff prompt (muse-A `proj-1a28c187737-4` 8.93 s, muse-B `proj-1a28c18eb72-5`
+8.86 s, both green; archives `probe_stream_timeline.muse-A.1.jsonl` / `.muse-B.1.jsonl`). It
+showed `data-hatch-markdown-streaming="true"` and `aria-busy="true"` during the answer (muse-A
+t+4.7..5.0 s, muse-B t+4.4..4.5 s), muse-B growing ~316 ms past `streaming=false` (extractor
+already closing a partial ```diff fence at t+4.7 s, exLen 101 -> 106 -> 111), and while the
+bubbles were hidden the extractor returned panel chrome (`wendy` / `haha` for 1.6-1.7 s sample
+spans). `probe_tier2_choice.mjs` located the winner as the side-chat header chip
+(`DIV.relative.shrink-0.flex.w-28...min-h-[88px].pointer-events-auto.mt-1`, rect 296,12,112,98,
+text `wendy\n空闲中`) inside a `pointer-events-none` top overlay. `bot_cmds.rs` adds
+`REPLY_STREAMING_TEMPLATE` (visible `[data-hatch-markdown-streaming="true"]` or
+`[aria-busy="true"]`; `checkVisibility({ opacityProperty: true, visibilityProperty: true })`
+plus an ancestor-opacity walk) and `reply_is_streaming -> Result<bool, String>`; the poll checks
+the deadline first, then resets `stable` / clears `candidate` while streaming (a failed probe
+falls through to the old rules and is reported in the timeout message). `electron/theater.ts`
+Tier 2 skips `HEADER_CHIP_RE` (`name\n空闲中` or a bare presence word) and short single-line
+text **only under a `pointer-events-none` ancestor** (real bubbles on muse-B have none, and a
+bare status word / `PONG` outside the overlay is still taken). The same template had 11
+single-backslash `\n`/`\s` escapes and 6 raw ``` ``` ``` backticks that made the produced
+Electron-side script a SyntaxError (already at HEAD); they are now `\\n...` / `` \` `` and
+`gen_theater_scripts.py::ts_unescape` maps `` \` `` back to a backtick, so `theater_scripts.rs`
+bytes are unchanged. `theater_scripts.rs` regenerated, `p2_parity` 23 passed,
+`extract_fences_smoke.mjs` 16/16 (parse check, header chip ignored, bare status word and short
+reply outside the overlay kept, plain column reply kept), `musedesk-desktop` 6 passed
+(`reply_poll_waits_for_the_streaming_flag_to_clear`), and `new Function(produced)` now parses
+with the Electron-side string equal to the Rust template. Debug build 12 (34.3 s, main CDP
+59631, PID 38144) ran mock `run21` green (`proj-1a28c296fed-0`, 5.28 s) and the live diff
+prompt on muse-A `proj-1a28c29a0a5-1` (14.76 s) / muse-B `proj-1a28c29f1d6-2` (9.18 s) with
+`runs.bot.output.diff` = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new`; with the side chat
+opened (0 visible bubbles) the new template returned `null` on both accounts. After the rev29
+review (PASS, 6 findings: template escaping, overlay scoping, probe visibility / error /
+deadline, tautological test, three doc corrections, archived live proof) debug build 13 (32.2 s,
+main CDP 51636, PID 31296) re-ran everything: mock `proj-1a28c3640da-0` 5.02 s, muse-A
+`proj-1a28c366037-1` 20.25 s, muse-B `proj-1a28c36b633-2` 10.71 s, all green with the same
+non-null `output.diff` (`run20.muse-A.out` / `run20.muse-B.out`, 8 lines each), and
+`probe_chip_live2.mjs` archived `bubbles:0` + extractor `null` on both accounts
+(`probe_chip_live.<port>.out`). Still open: the ~316 ms tail after streaming=false is only
+covered by the two equal polls (muse-A had no such tail), and `withFences` cannot know the body
+is done, so a >=1.5 s pause there can still be accepted as a truncated reply; the late-render
+gap (B1) is unchanged.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
@@ -895,9 +938,12 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   pre-send bubbles (muse-A 3 runs + muse-B 2 runs green on build 9); the Fifteenth pass restores
   ```diff fences from the rendered DOM and both accounts produce a non-null `output.diff`
   (`proj-1a28a0d5ff2-0` / `proj-1a28a0f051a-3` on build 10, `proj-1a28a1b8c80-1` /
-  `proj-1a28a1bff2a-2` on build 11). Still unrun on the live site: whether
-  `open_new_side_chat` opens a new side-chat panel, side-chat scroll / reply selectors,
-  `bot_pool` / `merge_judge` / `subgraph` / concurrency / cancel.
+  `proj-1a28a1bff2a-2` on build 11); the Sixteenth pass also ran both accounts on build 12
+  (`proj-1a28c29a0a5-1` / `proj-1a28c29f1d6-2`, build 13: `proj-1a28c366037-1` /
+  `proj-1a28c36b633-2`) with the same non-null diff and pinned the live side-chat panel
+  behaviour (compose click hides the bubbles; its header chip is no longer read as the reply).
+  Still unrun on the live site: `bot_pool` / `merge_judge` / `subgraph` / concurrency /
+  cancel.
 - **Reply guard compares bubble text only** (Fourteenth pass): the pre-send bubble snapshot
   stops old bubbles from being accepted even when `baseline` is blinded, but a genuinely new
   reply that repeats an old bubble verbatim (whitespace ignored, clipping mirrored) is
@@ -912,8 +958,14 @@ main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳�
   truncated text `…files: a.txt\ndiff`, leaving `output.diff = None` while
   `output.status = done`. Build 11 now leaves a streaming body unfenced, so that second case
   yields no diff instead of a truncated one, but the reply is still accepted as soon as its text
-  is stable twice. A wait for a stable bubble count / an unclosed-fence check / longer
-  `REPLY_STABLE_POLLS` would close both.
+  is stable twice. Builds 12/13 add the streaming gate (`reply_is_streaming`: while
+  `data-hatch-markdown-streaming="true"` or `aria-busy="true"` is visible the poll resets and
+  drops the candidate), which removes the whole flagged part of the stream, and Tier 2 skips
+  the side-chat header chip (`wendy` / `wendy\n空闲中`) or short single-line text **under a
+  `pointer-events-none` ancestor**, so baseline/current are no longer chrome text and a real
+  short reply outside the overlay is still taken. A wait for a stable bubble count / an
+  unclosed-fence check / longer `REPLY_STABLE_POLLS` would still close the ~316 ms tail after
+  the flag clears.
 - **Rendered-diff fences restored** (Fifteenth pass): `electron/theater.ts` `withFences`
   rebuilds a ```lang fence per `<pre>` from `code.textContent` and the code-block header, so
   `parse_diff` sees a fence again on the live site (`output.diff` non-null on muse-A and

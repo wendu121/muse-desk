@@ -72,6 +72,15 @@ const TEST_SRC = `(async () => {
   const out = [];
   const check = (name, pass, extra) => out.push({ name, pass, extra });
 
+  // 0) the script produced by the generator must parse as JavaScript
+  let parseErr = "";
+  try {
+    new Function(EXTRACT);
+  } catch (e) {
+    parseErr = String(e);
+  }
+  check("extract_script_parses", parseErr === "", parseErr);
+
   // 1) live-rendered diff block: fence rebuilt from <pre> textContent, header label dropped
   stage.innerHTML = ${JSON.stringify(RENDERED)};
   const rawText = stage.querySelector('[class*="hatch-agent-bubble-bg"]').innerText;
@@ -198,6 +207,40 @@ const TEST_SRC = `(async () => {
     typeof got10 === "string" && !got10.includes("\`\`\`") && got10.includes("--- a/a.txt"),
     JSON.stringify(got10)
   );
+
+  // 11) side-chat panel header chip (name + presence word) is not an assistant reply
+  //     (live 2026-12-19: rect 296,12,112,98 in the 560-wide panel, text wendy + 空闲中)
+  const CHIP =
+    '<div class="pointer-events-none absolute" style="position:fixed;left:40px;top:100px;width:140px;height:120px">' +
+    '<div style="width:112px;height:98px"><div>wendy</div><div>空闲中</div></div></div>' +
+    '<textarea style="position:fixed;left:40px;top:820px;width:300px;height:30px"></textarea>';
+  const got11 = run(CHIP);
+  check("header_chip_is_not_a_reply", got11 === null, JSON.stringify(got11));
+
+  // 12) a plain-text block in the same column still passes Tier 2
+  const PLAIN_COL =
+    '<div style="position:fixed;left:40px;top:100px;width:280px;height:80px">PONG-B89<div>second line</div></div>' +
+    '<textarea style="position:fixed;left:40px;top:820px;width:300px;height:30px"></textarea>';
+  const got12 = run(PLAIN_COL);
+  check(
+    "plain_column_reply_still_selected",
+    typeof got12 === "string" && got12.includes("PONG-B89") && got12.includes("second line"),
+    JSON.stringify(got12)
+  );
+
+  // 13) a bare presence word outside the pointer-events-none overlay is still a reply
+  const STATUS_REPLY =
+    '<div style="position:fixed;left:40px;top:100px;width:280px;height:40px">空闲中</div>' +
+    '<textarea style="position:fixed;left:40px;top:820px;width:300px;height:30px"></textarea>';
+  const got13 = run(STATUS_REPLY);
+  check("bare_status_word_outside_overlay_is_kept", got13 === "空闲中", JSON.stringify(got13));
+
+  // 14) a short single-line reply outside the overlay is still a reply
+  const SHORT_REPLY =
+    '<div style="position:fixed;left:40px;top:100px;width:280px;height:40px">PONG</div>' +
+    '<textarea style="position:fixed;left:40px;top:820px;width:300px;height:30px"></textarea>';
+  const got14 = run(SHORT_REPLY);
+  check("short_reply_outside_overlay_is_kept", got14 === "PONG", JSON.stringify(got14));
 
   return out;
 })()`;

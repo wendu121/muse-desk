@@ -312,6 +312,49 @@ fn reply_key(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// True while muse.ai is still writing the reply.
+///
+/// Live probes (2026-12-19, muse-A `proj-1a28c187737-4`, muse-B `proj-1a28c18eb72-5`) show
+/// `data-hatch-markdown-streaming="true"` on the `.prose` and `aria-busy="true"` on the bubble
+/// container while the answer streams, both back to `false` before the last tokens land
+/// (muse-B: `streaming=false` at t+4.7 s while the reply grew 101 -> 111 chars until t+5.0 s).
+/// While the flag is on the extractor leaves a half-written ```lang body unfenced; once it
+/// clears, `withFences` closes the fence on whatever body exists, so a read that lands there is
+/// a syntactically complete but truncated reply. Polling this flag keeps those reads from
+/// counting toward the two stable polls; the trailing ~300 ms is still covered by the two-poll
+/// rule. Neither attribute is `true` on an idle chat page (checked on both accounts).
+const REPLY_STREAMING_TEMPLATE: &str = r##"(() => {
+  const vis = (el) => {
+    if (!el) return false;
+    if (el.checkVisibility) {
+      if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    } else {
+      const st0 = window.getComputedStyle(el);
+      if (st0.display === 'none' || st0.visibility === 'hidden' || parseFloat(st0.opacity) === 0) return false;
+    }
+    // opacity-0 ancestors (muse.ai has an `opacity-0 pointer-events-none` duplicate column in the
+    // side-chat panel): checkVisibility above already walks them, this covers older runtimes.
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      if (parseFloat(window.getComputedStyle(node).opacity) === 0) return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  if (Array.from(document.querySelectorAll('[data-hatch-markdown-streaming="true"]')).some(vis)) return true;
+  return Array.from(document.querySelectorAll('[aria-busy="true"]')).some(vis);
+})()"##;
+
+/// `Ok(true)` while streaming, `Ok(false)` when settled. `Err` means the probe itself failed
+/// (eval timeout / script error): the poll then falls through to the stale + two-equal-poll
+/// rules and keeps the error for the timeout message.
+async fn reply_is_streaming(win: &tauri::WebviewWindow) -> Result<bool, String> {
+    match eval_value(win, REPLY_STREAMING_TEMPLATE, 4_000).await {
+        Ok(Value::Bool(b)) => Ok(b),
+        Ok(other) => Err(format!("streaming probe returned {other}")),
+        Err(e) => Err(e),
+    }
+}
+
 /// True when `current` cannot be this turn's answer yet: nothing there, unchanged from the
 /// pre-send baseline, or the text of a bubble that already existed before the prompt was
 /// injected (matched whitespace-free, because the extractor's `innerText` and the bubble keys
@@ -385,29 +428,49 @@ async fn run_prompt_in_webview(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(REPLY_TIMEOUT_MS);
     let mut candidate = String::new();
     let mut stable = 0u32;
+    let mut probe_err: Option<String> = None;
     loop {
         tokio::time::sleep(Duration::from_millis(REPLY_POLL_MS)).await;
-        let current = last_reply(&win).await.unwrap_or_default();
-        if reply_is_stale(&current, &baseline, &before_bubbles) {
-            stable = 0;
-        } else if current == candidate {
-            stable += 1;
-            if stable >= REPLY_STABLE_POLLS {
-                return Ok(NodeOutput::reply(current));
-            }
-        } else {
-            candidate = current;
-            stable = 0;
-        }
+        // deadline first: no eval round-trip starts once the budget is gone
         if tokio::time::Instant::now() >= deadline {
             break;
         }
+        match reply_is_streaming(&win).await {
+            Ok(true) => {
+                // Still writing: drop the candidate so the two stable polls only start counting
+                // once the streaming flag has cleared (see REPLY_STREAMING_TEMPLATE).
+                stable = 0;
+                candidate.clear();
+            }
+            other => {
+                if let Err(e) = other {
+                    probe_err = Some(e);
+                }
+                let current = last_reply(&win).await.unwrap_or_default();
+                if reply_is_stale(&current, &baseline, &before_bubbles) {
+                    stable = 0;
+                } else if current == candidate {
+                    stable += 1;
+                    if stable >= REPLY_STABLE_POLLS {
+                        return Ok(NodeOutput::reply(current));
+                    }
+                } else {
+                    candidate = current;
+                    stable = 0;
+                }
+            }
+        }
     }
     if candidate.is_empty() {
+        let suffix = match &probe_err {
+            Some(e) => format!("；流式探针失败：{e}"),
+            None => String::new(),
+        };
         Err(format!(
-            "等待「{}」回复超时（{}s）",
+            "等待「{}」回复超时（{}s）{}",
             account.name,
-            REPLY_TIMEOUT_MS / 1000
+            REPLY_TIMEOUT_MS / 1000,
+            suffix
         ))
     } else {
         // Partial reply: let the contract parser mark it (usually status = unknown).
@@ -716,5 +779,23 @@ mod tests {
         assert!(script.contains("t.slice(0, MAX_LEN) + '…'"));
         // Unicode White_Space (U+0085 included) — same set as Rust's char::is_whitespace
         assert!(script.contains("\\u0085"));
+    }
+
+    #[test]
+    fn reply_poll_waits_for_the_streaming_flag_to_clear() {
+        // live muse.ai: data-hatch-markdown-streaming="true" on .prose + aria-busy="true" on
+        // the bubble container while the answer streams; both absent on an idle page
+        assert!(REPLY_STREAMING_TEMPLATE.contains(r#"[data-hatch-markdown-streaming="true"]"#));
+        assert!(REPLY_STREAMING_TEMPLATE.contains(r#"[aria-busy="true"]"#));
+        // opacity is checked through checkVisibility (walks ancestors) + an explicit ancestor walk
+        assert!(REPLY_STREAMING_TEMPLATE.contains("el.checkVisibility({ opacityProperty: true, visibilityProperty: true })"));
+        assert!(REPLY_STREAMING_TEMPLATE.contains("node = node.parentElement"));
+        // the poll loop must consult streaming before reading the reply, and reset the candidate.
+        // Needles are split with concat! so this test's own source text cannot satisfy them.
+        let src = include_str!("bot_cmds.rs");
+        assert!(src.contains(concat!("match reply_is_streaming(&win)", ".await {")));
+        assert!(src.contains(concat!("Ok(true) => {", "\n                // Still writing")));
+        assert!(src.contains(concat!("candidate", ".clear();")));
+        assert!(src.contains(concat!("流式探针失败", "：{e}")));
     }
 }

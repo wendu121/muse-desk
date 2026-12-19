@@ -35,8 +35,8 @@ BUILDERS = [
 
 
 def ts_unescape(body: str) -> str:
-    """Template literal -> runtime string: only `\\\\` escapes are used in theater.ts."""
-    return body.replace("\\\\", "\\")
+    """Template literal -> runtime string: `\\`` (backtick) and `\\\\` (backslash) escapes."""
+    return body.replace("\\`", "`").replace("\\\\", "\\")
 
 
 def plain_const(name: str) -> str:

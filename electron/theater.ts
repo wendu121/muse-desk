@@ -6,6 +6,13 @@ function buildExtractLastReplyScript(maxLength: number): string {
     const MAX_LEN = ${Math.max(200, Math.floor(maxLength))};
     const SKIP_RE = /^(聊天|通话|邀请|旁聊|新旁聊|主聊天|消息|搜索|分享我的新形象|我换新形象啦|已连接|未连接|连接中|选项\\d+|\\d{1,2}:\\d{2})$/i;
     const CLEAN = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    // Side-chat panel header chip: display name plus presence word ("wendy", "wendy\\n空闲中",
+    // measured live 2026-12-19: 112x98 chip at 296,12 inside the 560-wide panel, plus an
+    // opacity-0 duplicate column). It is not an assistant reply, but when the bubbles are
+    // hidden (new side chat opened) Tier 2 used to pick it as the reply; the chip sits in the
+    // panel's pointer-events-none top overlay while real bubbles (checked on muse-B) have no
+    // such ancestor.
+    const HEADER_CHIP_RE = /^(?:[^\\n]{1,40}\\n)?(空闲中|在线|离线|输入中|正在输入|思考中)$/;
 
     const isVisible = (el) => {
       if (!el) return false;
@@ -51,7 +58,7 @@ function buildExtractLastReplyScript(maxLength: number): string {
       let cursor = 0;
       for (const pre of el.querySelectorAll('pre')) {
         const code = pre.querySelector('code');
-        const body = ((code ? code.textContent : pre.textContent) || '').replace(/\n+$/, '');
+        const body = ((code ? code.textContent : pre.textContent) || '').replace(/\\n+$/, '');
         if (!body.trim()) continue;
         const block = pre.closest('[data-hatch-code-block], .hatch-md-code');
         let lang = '';
@@ -67,16 +74,16 @@ function buildExtractLastReplyScript(maxLength: number): string {
               }
             }
             if (!label) label = head.textContent || '';
-            lang = label.trim().split(/\s+/)[0] || '';
+            lang = label.trim().split(/\\s+/)[0] || '';
           }
         }
         if (!lang && code) {
-          const lm = /(?:^|\s)language-([A-Za-z0-9_+#.-]+)/.exec(String(code.className || ''));
+          const lm = /(?:^|\\s)language-([A-Za-z0-9_+#.-]+)/.exec(String(code.className || ''));
           if (lm) lang = lm[1];
         }
         lang = lang.replace(/[^A-Za-z0-9_+#.-]/g, '').toLowerCase();
         if (!lang) {
-          const lines = body.split('\n');
+          const lines = body.split('\\n');
           const diffLike =
             lines.some((ln) => ln.startsWith('--- ') || ln.startsWith('diff --git ') || ln.startsWith('@@ ')) &&
             lines.some((ln) => ln.startsWith('+++ '));
@@ -88,14 +95,14 @@ function buildExtractLastReplyScript(maxLength: number): string {
             const i = text.indexOf(ndl, from);
             if (i < 0) return -1;
             const end = i + ndl.length;
-            const beforeOk = i === 0 || text[i - 1] === '\n';
-            const afterOk = end >= text.length || text[end] === '\n';
+            const beforeOk = i === 0 || text[i - 1] === '\\n';
+            const afterOk = end >= text.length || text[end] === '\\n';
             if (beforeOk && afterOk) return i;
             from = i + 1;
           }
           return -1;
         };
-        const rawNeedle = (pre.innerText || '').replace(/\n+$/, '');
+        const rawNeedle = (pre.innerText || '').replace(/\\n+$/, '');
         if (!rawNeedle.trim()) continue;
         let needle = rawNeedle;
         let origAt = findAt(needle);
@@ -107,13 +114,13 @@ function buildExtractLastReplyScript(maxLength: number): string {
         let at = origAt;
         if (lang) {
           const before = text.slice(0, origAt);
-          if (before.endsWith('\n')) {
+          if (before.endsWith('\\n')) {
             const end = before.length - 1;
-            const start = before.lastIndexOf('\n', end - 1) + 1;
+            const start = before.lastIndexOf('\\n', end - 1) + 1;
             if (before.slice(start, end).trim().toLowerCase() === lang) at = start;
           }
         }
-        const fenced = '```' + lang + '\n' + body + '\n```';
+        const fenced = '\`\`\`' + lang + '\\n' + body + '\\n\`\`\`';
         text = text.slice(0, at) + fenced + text.slice(origAt + needle.length);
         cursor = at + fenced.length;
       }
@@ -212,6 +219,15 @@ function buildExtractLastReplyScript(maxLength: number): string {
 
       const text = (el.innerText || '').trim();
       if (isFilteredBubbleText(text) || text.length > 4000) continue;
+      // The side-chat panel header shows the participant chip ("wendy", "wendy\\n空闲中") in a
+      // pointer-events-none top overlay; both checks stay scoped to such an ancestor so a real
+      // reply that is a bare status word / a short single line elsewhere is still taken.
+      if (
+        el.closest('[class*="pointer-events-none"]') &&
+        (HEADER_CHIP_RE.test(text) || (text.length <= 24 && !text.includes('\\n')))
+      ) {
+        continue;
+      }
       if (el.querySelector('textarea, input')) continue;
 
       const descendants = el.querySelectorAll('div, article, section, p');

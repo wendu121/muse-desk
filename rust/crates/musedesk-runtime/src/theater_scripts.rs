@@ -242,6 +242,13 @@ pub const EXTRACT_LAST_REPLY_TEMPLATE: &str = r##"(() => {
     const MAX_LEN = __MAX_LEN__;
     const SKIP_RE = /^(聊天|通话|邀请|旁聊|新旁聊|主聊天|消息|搜索|分享我的新形象|我换新形象啦|已连接|未连接|连接中|选项\d+|\d{1,2}:\d{2})$/i;
     const CLEAN = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    // Side-chat panel header chip: display name plus presence word ("wendy", "wendy\n空闲中",
+    // measured live 2026-12-19: 112x98 chip at 296,12 inside the 560-wide panel, plus an
+    // opacity-0 duplicate column). It is not an assistant reply, but when the bubbles are
+    // hidden (new side chat opened) Tier 2 used to pick it as the reply; the chip sits in the
+    // panel's pointer-events-none top overlay while real bubbles (checked on muse-B) have no
+    // such ancestor.
+    const HEADER_CHIP_RE = /^(?:[^\n]{1,40}\n)?(空闲中|在线|离线|输入中|正在输入|思考中)$/;
 
     const isVisible = (el) => {
       if (!el) return false;
@@ -448,6 +455,15 @@ pub const EXTRACT_LAST_REPLY_TEMPLATE: &str = r##"(() => {
 
       const text = (el.innerText || '').trim();
       if (isFilteredBubbleText(text) || text.length > 4000) continue;
+      // The side-chat panel header shows the participant chip ("wendy", "wendy\n空闲中") in a
+      // pointer-events-none top overlay; both checks stay scoped to such an ancestor so a real
+      // reply that is a bare status word / a short single line elsewhere is still taken.
+      if (
+        el.closest('[class*="pointer-events-none"]') &&
+        (HEADER_CHIP_RE.test(text) || (text.length <= 24 && !text.includes('\n')))
+      ) {
+        continue;
+      }
       if (el.querySelector('textarea, input')) continue;
 
       const descendants = el.querySelectorAll('div, article, section, p');

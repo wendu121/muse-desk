@@ -72,6 +72,12 @@ fn extract_last_reply_script_clamps_and_substitutes() {
     assert!(s.contains("'```' + lang + '\\n' + body + '\\n```'"));
     assert!(s.contains("text.slice(0, at) + fenced + text.slice(origAt + needle.length)"));
     assert_eq!(s.matches("withFences(").count(), 3); // tier 1 (2 returns) + tier 2 return
+    // side-chat panel header chip ("wendy", "wendy\n空闲中") must not be taken as the reply
+    assert!(s.contains("const HEADER_CHIP_RE = /^(?:[^\\n]{1,40}\\n)?(空闲中|在线|离线|输入中|正在输入|思考中)$/;"));
+    assert_eq!(s.matches("HEADER_CHIP_RE.test(text)").count(), 1); // tier 2 only
+    assert!(s.contains(r#"el.closest('[class*="pointer-events-none"]')"#));
+    assert_eq!(s.matches("el.closest('[class*=\"pointer-events-none\"]') &&").count(), 1); // both T2 skips are scoped
+    assert!(s.contains("text.length <= 24 && !text.includes('\\n')"));
 
     let s2 = extract_last_reply_script(9_000);
     assert!(s2.contains("const MAX_LEN = 9000;"));

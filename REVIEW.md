@@ -1,4 +1,4 @@
-<!-- reviewed-by: independent-subagent (rev28: p8.13-real-site-diff-fence) -->
+<!-- reviewed-by: independent-subagent (rev29: p8.14-stream-gate-chip-filter) -->
 # 独立审议 (REVIEW)
 
 ## 审议结论
@@ -1855,3 +1855,87 @@ HEAD `447745c`（P8.12）。复审前 `git status --short`：
 - **5（极低，`needle.trim()` 吃首行缩进）— 已改实现 + 1 条 fixture**：`rawNeedle = (pre.innerText || '').replace(/\n+$/, '')` 不 trim，`findAt(rawNeedle)` 失败才退回 `rawNeedle.trim()`；新增 `indented_first_line_keeps_spaces`（首行 `  print(1)` 保留、header 标签行仍被吞）。
 
 **rev28 修复后的复验（第 11 次构建）**：`node rust/scripts/extract_fences_smoke.mjs` → **11 passed, 0 failed**（原 6 + 新 5）；`cargo test -p musedesk-runtime --test p2_parity --offline` 23 passed、`cargo test -p musedesk-core --test graph_flow --offline` 35 passed；`gen_theater_scripts.py` 重生成 `theater_scripts.rs` 27308 B（LF 674）。`cargo build -p musedesk-desktop --offline` 1m00s（kill 第 10 次 PID 33888 后），清 `DevToolsActivePort` 重启，PID 5808，主窗 CDP 52417。`run21_mock_smoke.mjs 52417` → `proj-1a28a1b608a-0` 4988 ms 绿（`run21.out` 5 行）；真站 diff prompt `run20_real_bot_chat.mjs 52417` 两跑：muse-A `proj-1a28a1b8c80-1` 22846 ms、muse-B `proj-1a28a1bff2a-2` 10638 ms，均 `ASSERTIONS all passed` / `EXIT 0`，`bot-1.md` 含 ```diff 围栏、`out-1.md` = 正文、`state.json` `runs.bot.output.diff` = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new`（muse-B `files:["a.txt"]`）；留档 `run20.muse-A.out` / `run20.muse-B.out` 各 8 行（覆盖为第 11 次构建两跑）。`VERIFICATION.md` 189174 B 纯 CRLF、`rust/README.md` 纯 CRLF、本文件纯 LF（CR=0）；未 commit。
+
+## § rev29 (P8.14 stream gate in the reply poll + Tier-2 header-chip filter)
+
+### 范围
+
+HEAD `23f01b1`（P8.13），P8.14 全部是工作区未提交改动。复审前 `git status --short`：
+
+```
+ M VERIFICATION.md
+ M electron/theater.ts
+ M rust/README.md
+ M rust/apps/desktop/src/bot_cmds.rs
+ M rust/crates/musedesk-runtime/src/theater_scripts.rs
+ M rust/crates/musedesk-runtime/tests/p2_parity.rs
+ M rust/scripts/extract_fences_smoke.mjs
+```
+
+`git diff --numstat`：`25/1 VERIFICATION.md`、`11/0 electron/theater.ts`、`42/5 rust/README.md`、`59/9 bot_cmds.rs`、`11/0 theater_scripts.rs`、`5/0 p2_parity.rs`、`20/0 extract_fences_smoke.mjs`；`git diff --check` 无输出（exit 0；LF→CRLF 提示属 `core.autocrlf=true` 正常提示）。只读重跑 `python rust/scripts/gen_theater_scripts.py`：输出 28083 B、sha256 前后均 `f4af6c562d80d4b4de3c8c76c80837d839647c0438c2d46722b090a884237716`，字节完全一致（仅 mtime 被刷新），`git diff` 无变化。
+
+行尾 / 字节（python 二进制计数）：
+- `VERIFICATION.md` 196231 B，LF 1487 / CR 1487 / CRLF 1487（纯 CRLF）；
+- `rust/README.md` 85171 B，LF 1001 / CR 1001 / CRLF 1001（纯 CRLF）；
+- `electron/theater.ts` 40210 B，LF 1014 / CR 1014 / CRLF 1014（纯 CRLF，未混入裸 LF）；
+- `rust/apps/desktop/src/bot_cmds.rs` 30620 B，LF 770 / CR 0；`theater_scripts.rs` 28083 B，LF 685 / CR 0；`p2_parity.rs` 22840 B，LF 548 / CR 0；`extract_fences_smoke.mjs` 14604 B，LF 322 / CR 0（均纯 LF，与各自 HEAD 一致）；
+- `REVIEW.md` 写前 382995 B，LF 1857 / CR 0（纯 LF）。
+
+### 已核对（PASS）
+
+| 项 | 事实 | 结论 |
+|---|---|---|
+| 生成一致性 | 重跑 `gen_theater_scripts.py` 字节相同（28083 B，sha256 `f4af6c56…237716`）；`theater_scripts.rs:251` / `:458` / `:459` 与 `theater.ts:15` / `:222` / `:223` 对应（`\n` 经 `ts_unescape` 只把 `\\`→`\`，单 `\n` 原样保留到 Rust 模板，Rust 侧脚本合法） | 一致（仅 mtime 变更） |
+| 逐帧数据（muse-A） | `probe_stream_timeline.muse-A.1.jsonl` 71 行、跨 11608 ms；t0 n=1 len 105 exLen 107 带围栏；t+690..2415 n=0 exLen 5 `wendy`；t+1190..2045 busy=true；t+2231 n=1 len 0；t+2683..4527 exLen 0；t+4687 stream=true len 80 exLen 79 无围栏；t+4855 len 82；t+5027 stream=true len 105 exLen 104 无围栏；t+5193 起 stream=false len 105 exLen 107 带围栏（最终） | 文档第 1437 行数字全部对上 |
+| 逐帧数据（muse-B） | `probe_stream_timeline.muse-B.1.jsonl` 70 行、跨 11495 ms；t0 n=5 exLen 111 带围栏；t+870..2471 n=0 exLen 4 `haha`；t+177..342 busy=true（发送后旧气泡容器即 busy）；t+1106..1621 busy=true；t+1801 n=1 len 0；t+2648..4209 exLen 0；t+4365 stream=true len 53；t+4547 stream=true len 73 exLen 70；t+4713 stream=false len 86 exLen 101 带围栏；t+4874 exLen 106；t+5029 起 exLen 111 带围栏 | 数字对上，但 t+4713 的 body 说明错（见发现 5a） |
+| 稳窗时长 | 按「相邻变化点之差」算：A `wendy` 1993 ms / `""` 2004 ms / 定型 6415 ms；B `haha` 1778 ms / `""` 1717 ms / 定型 6466 ms；文档数字与数据一致（口径见发现 5 末） | 一致 |
+| Build 12 留档 | `run21.out` 5 行 `proj-1a28c296fed-0` 5276 ms / `ASSERTIONS all passed` / `EXIT 0`；`run20.muse-A.out` 8 行 `proj-1a28c29a0a5-1` 14758 ms；`run20.muse-B.out` 8 行 `proj-1a28c29f1d6-2` 9184 ms；三者 `state.json` 均存在，`runs.bot.state=done`，两真站 `runs.bot.output.diff` = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new`（muse-B 另有 `files:["a.txt"]`），artifacts 为 `out-1.md` / `bot-1.md` | 与文档一致 |
+| 自动化检查 | `node rust/scripts/extract_fences_smoke.mjs` → `13 passed, 0 failed, 13 total`（含新 `header_chip_is_not_a_reply` / `plain_column_reply_still_selected`）；`cargo test --manifest-path rust/Cargo.toml -p musedesk-runtime --offline --test p2_parity` → `23 passed; 0 failed`；`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` → `6 passed; 0 failed`（含新 `reply_poll_waits_for_the_streaming_flag_to_clear`）；`cargo test --manifest-path rust/Cargo.toml -p musedesk-core --offline --test graph_flow` → `35 passed; 0 failed` | 与文档数字一致 |
+| 真壳只读复核（当前态） | PID 38144 存活；CDP 53032（muse-A）/ 54594（muse-B）`Edg/154.0.4258.62`，两号当前旁聊打开 `visibleBubbles=0`、`aria-busy` 元素 0 个、可见 `{stream,aria-busy}=true` 0 个；用 `theater_scripts.rs` 当前模板 eval → 两号均 `null`，用 `git show HEAD:theater_scripts.rs` 模板 eval → muse-A `wendy\n空闲中`、muse-B `haha` | 过滤确实生效（修前/修后对照成立） |
+| 轮询接线 | `bot_cmds.rs:420-438`：`if reply_is_streaming(&win).await { stable = 0; candidate.clear(); } else { 原 stale/相等两拍 }`；`deadline` 仍在 `:439` 循环尾判；`reply_is_stale` 逻辑未动；`REPLY_POLL_MS=1500` / `REPLY_STABLE_POLLS=2` / `REPLY_TIMEOUT_MS=240000` 未动 | 与文档描述一致（代价见发现 3） |
+
+### 非阻断发现
+
+1. **（中，`electron/theater.ts` 模板里单反斜杠 `\n` 逃逸：Electron 侧 `buildExtractLastReplyScript()` 产出的脚本是语法错误）** — 本轮新增 3 处：`theater.ts:9` 注释里的 `"wendy\n空闲中"`（模板字面量求值后 `\n` 变真换行，把 `//` 注释截断，下一行 `空闲中",` 掉出注释）、`:15` `HEADER_CHIP_RE` 里的 `[^\n]{1,40}\n`（正则字面量跨行非法）、`:223` `!text.includes('\n')`（字符串字面量跨行非法）。同一函数 HEAD 里已有 11 处同类单反斜杠（`:57/:73/:77/:82/:94/:95/:101/:113/:115/:119`，如 `const fenced = '` + 三重反引号 + lang + '\n' + body ...`），所以这不是本轮才坏：我按 TS 模板字面量语义（node `new Function("return `"+body+"`")()` 展开后 `new Function(produced)`）实测 HEAD 与本轮都报 `SyntaxError: Unexpected string`（HEAD 落点 `fenced`，本轮落点同处）。Rust 侧不受影响：`gen_theater_scripts.py` 的 `ts_unescape` 只把 `\\`→`\`，单 `\n` 原样写进 `theater_scripts.rs`，在 Rust 模板里是合法 JS 正则/字符串（这就是 `p2_parity` 能过、真壳能跑的原因）；但文档 `gen_theater_scripts.py:4-5` 声称的两个实现「byte-identical」已不成立，且 `electron/` 一旦真跑这套脚本会直接报错。**建议**：把 `theater.ts` 模板函数里模板内所有 `\n` / `\s` 写成 `\\n` / `\\s`（或整段改用 `String.raw` 并同步 gen 脚本），重跑 gen：本轮 3 处写成 `\\n` 经 `ts_unescape` 后 Rust 输出仍是 `\n`，`theater_scripts.rs` 字节不变；补一条 node 断言「`new Function(produced)` 不抛」，顺带把 HEAD 的 11 处一起清掉。
+
+2. **（低，新增 Tier-2 跳过可能误杀真实短回复 + 对英文/长昵称 chip 留缺口）** — `theater.ts:222`（`theater_scripts.rs:458`）`HEADER_CHIP_RE = /^(?:[^\n]{1,40}\n)?(空闲中|在线|离线|输入中|正在输入|思考中)$/` 会跳过文本恰为 `在线` / `思考中` / `输入中` / `离线` 的真实回复，以及「任意 ≤40 字一行 + 换行 + 状态词」的两行回复；`theater.ts:223`（`theater_scripts.rs:459`）会把任何 `≤24` 字符、单行、且任一祖先 class 含 `pointer-events-none` 的真实短回复整条丢掉 → Tier 2 返回 `null` → 轮询只剩空串直到 240 s 超时（Tier 1 命中时不受影响，真站两号真气泡目前都不在 `pointer-events-none` 内，所以现网未暴露；但 `muse-B` 的 `haha` 正是靠这条规则才被滤掉，说明规则确实在承担正事）。反向缺口：纯昵称（无状态词）若 >24 字符、或英文状态词（`Online` / `Idle` / `Typing…`）都不会被 `HEADER_CHIP_RE` 命中。**建议**：`HEADER_CHIP_RE` 用「首行像昵称且第二行是状态词」的前提保留（把裸状态词单独命中的条件收紧为元素无 `hatch-agent-bubble-bg` 后代且 rect 高 < 60 之类），第二条规则增加祖先几何判断（`closest` 的 `position` 为 absolute/fixed 且高度 < 100）而不是只看 `pointer-events-none` 类名；补 3 条 fixture：Tier2 下 `pointer-events-none` 内的单行真回复、英文状态词 chip、>24 字符裸昵称。
+
+3. **（低，`REPLY_STREAMING_TEMPLATE` 可见性不看祖先 opacity + 失败开放 + 单轮最坏超 9.5 s 才看 deadline）** — `bot_cmds.rs:326-336` 的 `vis()` 只看元素自身 `getComputedStyle().opacity`；`VERIFICATION.md:1440` 自己记录了页面存在 `opacity-0` 的 `pointer-events-none … opacity-0` 列（opacity 不继承、子元素 rect 仍非 0），若流式属性/`aria-busy` 落在这种隐藏列里，`reply_is_streaming` 会永真 → 每轮都 `stable=0; candidate.clear()` → 240 s 后以「等待回复超时」失败。其次 `bot_cmds.rs:338-343` 把 `eval_value` 的 `Err`/超时/非 Bool 一律当 `false`（失败开放，页面卡死时静默退回读截断回复）；再其次 `:419` 先 `sleep(1500)`、`:420` / `:426` 两次各 4 s 超时 eval，`:439` 才查 deadline → 单轮最坏把 240 s 超时拖到 ~249.5 s（原为 ~245.5 s，多了一次 eval）。**建议**：`vis()` 改用 `el.checkVisibility({ opacityProperty: true, visibilityProperty: true })`（WebView2/Edg 154 支持）或向上走祖先查 `opacity`/`visibility`；`reply_is_streaming` 的 `Err` 分支至少区分「脚本异常」与「false」，把异常打到日志/`NodeOutput` 诊断；`deadline` 检查挪到驱动端或把 `sleep` 夹到 `deadline - now`，并在超时错误里带上最后一次 `reply_is_streaming` 结果便于区分「一直流式」与「页面没回」。
+
+4. **（低，新单测自证：`include_str!("bot_cmds.rs")` 里就含断言要搜的字符串，轮询改回旧写法也照样通过）** — `bot_cmds.rs:766-768`：`src.contains("if reply_is_streaming(&win).await {")` 与 `src.contains("candidate.clear();")` 的 needle 在测试源码自身里逐字存在，断言恒真，无法发现轮询分支被回退或 `candidate.clear()` 被删。**建议**：用 `concat!` 拆分 needle（`src.contains(concat!("if reply_is_streaming(&win).await", " {"))`、`concat!("candidate.", "clear();")`），或断言更长的、测试里不会原样出现的整段（含 `} else {` 与 `reply_is_stale` 的顺序），并加一条 `assert!(!REPLY_STREAMING_TEMPLATE.contains("__"))`。
+
+5. **（低，文档/注释与逐帧或只读复核数据不符 3 处）**
+   - **5a（`VERIFICATION.md:1438`）**：「t+4713 `stream=false` len 86 exLen 101 已带闭合围栏（body 未流完：`-old` 已有、`+new` 未到）」——数据里 t+4713 的 `exTail`（escaped 长度 110 < 120，未被 `slice(-120)` 截断）是完整的 `改好了，把 old 改成 new。…@@ -1 +1 @@\n` 紧接三重反引号（围栏已闭合），**body 为空**，`-old` 到 t+4874（exLen 106）才出现、`+new` 到 t+5029（111）才出现。修：改为「body 为空（`-old` t+4874 才到、`+new` t+5029 才到）」。
+   - **5b（`VERIFICATION.md:1439` / `rust/README.md:890` / `bot_cmds.rs:319`）**：「两号都 / both」在 `stream=false` 之后还有 ~300 ms 尾段增长——只有 muse-B 成立（t+4713 exLen 101 → t+4874 106 → t+5029 111，≈316 ms）；muse-A 在最后一个 `stream=true` 采样 t+5027 时 len 已是最终 105，第一个 `stream=false` 采样 t+5193 即最终 107 带围栏，没有尾段观测。修：改为「muse-B 有 ~300 ms 尾段，muse-A 两采样间已定型」。
+   - **5c（`VERIFICATION.md:1452`）**：「修前同一状态返回 `wendy\n空闲中` / `haha\n空闲中`」——对 53032/54594 做只读 CDP 复核，HEAD 模板分别返回 `wendy\n空闲中` 与 **`haha`**（无 `\n空闲中`），与 jsonl muse-B t+870..2471 `exLen 4` 一致（同文件 `:1439` 也写的是 `wendy` / `haha`）。修：muse-B 括号改为 `haha`。
+   - **附（极低）**：`:1437-1438` 的稳窗 1993 / 1778 ms 是「相邻变化点之差」；`probe_stream_timeline.mjs` 自己的 `STABLE` 行按「相同样本首末之差」算得 1725 / 1601 ms（A wendy / B haha）。两种口径都 ≥1.4 s，但文档最好注明口径，否则与探针回显对不上。
+
+6. **（极低，探针/直证类证据仍是 stdout-only，未归档到 `verify-shell/`）** — `VERIFICATION.md:1440`（`probe_tier2_choice.mjs` 的 winner class / rect [296,12,112,98] / 祖先 `pointer-events-none absolute inset-x-0 top-0 z-10 h-44` / opacity-0 列）、`:1440` 侧栏旁聊点击时序（一次点 `hatch-chat-switcher-trigger` t+107 ms compose 可见、再点 compose t+155 ms `bubbles:0`）、`:1440` 空闲页属性检查、`:1452` 新模板 `null` 的当次输出：`verify-shell/` 里只有脚本没有输出文件。本轮我只读复核能复现的只有：两号当前 `visibleBubbles=0`、无可见 streaming/busy 元素、新模板 `null` / HEAD 模板 `wendy\n空闲中` 与 `haha`（见 PASS 表）；`probe_tier2_choice` 的 rect/类名/祖先链仍无法从盘面核对。**建议**：后续把这类输出 `> probe_tier2_choice.out` 落盘，与 `.jsonl` 同目录归档。
+
+### 未改 / 状态
+
+`REVIEW.md` 仅第一行 `reviewed-by` 注释改为 rev29 + 本 § 追加（python 二进制读取→decode→处理→encode 写回、纯 LF、写后复核 CR = 0）；未改 `VERIFICATION.md` / `rust/README.md` / `electron/theater.ts` / `bot_cmds.rs` / `theater_scripts.rs` / `p2_parity.rs` / `extract_fences_smoke.mjs` / 仓外 `verify-shell/` 任何文件（只读 CDP 探针写在 `$TEMP`），未 commit、未 push、未 stash、未 kill/重启壳（PID 38144 保持运行）、未跑 run20/run21 driver。实际跑过：`python rust/scripts/gen_theater_scripts.py`（输出字节与工作区一致，sha256 未变，仅 mtime 刷新）、`node rust/scripts/extract_fences_smoke.mjs`（13 passed, 0 failed, 13 total）、`cargo test -p musedesk-runtime --offline --test p2_parity`（23 passed; 0 failed）、`cargo test -p musedesk-desktop --offline`（6 passed; 0 failed）、`cargo test -p musedesk-core --offline --test graph_flow`（35 passed; 0 failed）、`git diff --check`（exit 0）、`$TEMP` 下只读 CDP eval（53032 / 54594）与 node 模板解析探针。写后 `git status --short`：
+
+```
+ M REVIEW.md
+ M VERIFICATION.md
+ M electron/theater.ts
+ M rust/README.md
+ M rust/apps/desktop/src/bot_cmds.rs
+ M rust/crates/musedesk-runtime/src/theater_scripts.rs
+ M rust/crates/musedesk-runtime/tests/p2_parity.rs
+ M rust/scripts/extract_fences_smoke.mjs
+```
+
+### 主线程处理（rev29 之后，commit 前）
+
+rev29 判定 PASS，6 条（1 中 / 4 低 / 1 极低）逐条处理；重跑 16 fixtures / 23 parity / 6 desktop 单测，重编第 13 次构建并在 mock 与真站两号复跑，直证落盘：
+
+- **1（中，`theater.ts` 模板内单反斜杠 `\n` 与裸反引号 → Electron 侧 `new Function(produced)` SyntaxError，HEAD 同病）— 已改 + 验证**：`buildExtractLastReplyScript` 模板内 11 处单反斜杠改为 `\\`（`\n`/`\s` 等）、6 个裸反引号（``` ``` ```）改为 `` \` ``；`gen_theater_scripts.py::ts_unescape` 先把 `` \` `` 还原为反引号再折叠 `\\`→`\`。Electron 侧实际求值出的字符串 `new Function` 解析通过，且与 Rust 模板逐字相同（10701 字符）。
+- **2（低，chip 过滤会误杀遮罩外的裸状态词/短回复，且英文状态词与 >24 字符昵称漏网）— 已改实现 + 2 条 fixture**：两条跳过都限到 `el.closest('[class*="pointer-events-none"]') && (HEADER_CHIP_RE.test(text) || (text.length <= 24 && !text.includes('\n')))`（真实气泡在 muse-B 上无此祖先）。新增 `bare_status_word_outside_overlay_is_kept`（`空闲中` 不在遮罩 → 选中）与 `short_reply_outside_overlay_is_kept`（`PONG` → 选中）；英文状态词 / 长昵称的反向漏网未扩大正则，留作已知口径（仅 Tier2 回退路径）。
+- **3（低，opacity 祖先不查 / 探针失败当 false 不记录 / deadline 后置）— 已改实现**：`REPLY_STREAMING_TEMPLATE` 的 `vis` 改 `el.checkVisibility({ opacityProperty: true, visibilityProperty: true })`（走祖先 opacity；老运行时退 computed style）并补显式祖先 opacity 遍历；`reply_is_streaming` 改 `Result<bool, String>`，`Ok(true)` 清候选、`Err` 走原两拍并把最后一次错误带进超时消息（`；流式探针失败：{e}`）；轮询顺序改 sleep → deadline → streaming → last_reply（deadline 后不再起 eval）。单测同步断言 `checkVisibility` / `node = node.parentElement` / 错误后缀。
+- **4（低，`include_str!` 自证恒真）— 已改测试**：轮询/清候选断言改用 `concat!` 拆 needle（`"match reply_is_streaming(&win)"` + `".await {"`、`"candidate"` + `".clear();"`、`"流式探针失败"` + `"：{e}"`），测试源码本身不再含完整 needle。
+- **5（低，文档 3 处与逐帧/复核不符 + 稳定窗口径）— 已改文档**：`VERIFICATION.md` 第十六轮改写 t+4713（body 为空，`-old` 到 t+4874、`+new` 到 t+5029）、尾段增长只属 muse-B（~316 ms；muse-A 最后一个 `stream=true` len 已等于最终 105）、修前 B 逐帧窗是 `haha`（exLen 4，不是 `haha\n空闲中`）；稳定窗同时给探针 `STABLE` 口径（1725 / 1844 ms，B 1601 / 1561）与变化点之差（1993 / 2004，B 1778 / 1717）；`rust/README.md` 同步。
+- **6（极低，探针/直证 stdout 未落盘）— 已补落盘**：`verify-shell/probe_chip_live2.mjs` 把两号「点 compose 后 `bubbles:0` + 抽取 `null`」写入 `probe_chip_live.56548.out` / `probe_chip_live.49356.out`；逐帧 jsonl 与 build 12/13 的 `run20.*.out` 留在仓外 `verify-shell/`。
+
+**rev29 修复后的复验**：`node rust/scripts/extract_fences_smoke.mjs` → **16 passed, 0 failed**（含 `extract_script_parses`、`header_chip_is_not_a_reply`、`bare_status_word_outside_overlay_is_kept`、`short_reply_outside_overlay_is_kept`、`plain_column_reply_still_selected`）；`cargo test --manifest-path rust/Cargo.toml -p musedesk-runtime --offline --test p2_parity` → **23 passed**；`cargo test --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` → **6 passed**；`gen_theater_scripts.py` 重生成 `theater_scripts.rs` 28377 B（sha256 `a970c39d…`）；`git diff --check` 无输出。第 12 次构建（rev29 前）跑过 mock `proj-1a28c296fed-0` 5276 ms、muse-A `proj-1a28c29a0a5-1` 14758 ms、muse-B `proj-1a28c29f1d6-2` 9184 ms 均绿；第 13 次构建（kill PID 38144 后 `cargo build --manifest-path rust/Cargo.toml -p musedesk-desktop --offline` 32.24 s，PID 31296，主窗 CDP 51636）：mock `proj-1a28c3640da-0` 5021 ms、muse-A `proj-1a28c366037-1` 20254 ms、muse-B `proj-1a28c36b633-2` 10705 ms 均 `ASSERTIONS all passed` / `EXIT 0`，`state.json` `runs.bot.output.diff` 两号 = `--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new`；`probe_chip_live2.mjs` 两号 `bubbles:0` + 抽取 `null`。`VERIFICATION.md` / `rust/README.md` 纯 CRLF，本文件纯 LF（写后 CR=0）。
