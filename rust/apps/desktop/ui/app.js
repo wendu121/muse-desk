@@ -1102,6 +1102,59 @@ for (const t of document.querySelectorAll(".tabs .tab")) {
   t.addEventListener("click", () => switchTab(t.dataset.tab));
 }
 
+/* ---- workbench sidebar: collapsible sections (bots / 项目) -------------- */
+
+const SEC_KEY = "musedesk.wb.sections.collapsed";
+
+function loadCollapsedSections() {
+  try {
+    return JSON.parse(localStorage.getItem(SEC_KEY) || "{}") || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+let collapsedSections = loadCollapsedSections();
+
+function applySectionCollapse() {
+  for (const head of document.querySelectorAll(".sec-head[data-sec]")) {
+    const key = head.dataset.sec;
+    const body = $(key + "-sec-body");
+    if (!body) continue;
+    const collapsed = !!collapsedSections[key];
+    head.classList.toggle("collapsed", collapsed);
+    head.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    body.classList.toggle("collapsed", collapsed);
+  }
+}
+
+function toggleSection(key) {
+  collapsedSections[key] = !collapsedSections[key];
+  try {
+    localStorage.setItem(SEC_KEY, JSON.stringify(collapsedSections));
+  } catch (_) {
+    /* ignore quota errors */
+  }
+  applySectionCollapse();
+}
+
+for (const head of document.querySelectorAll(".sec-head[data-sec]")) {
+  head.addEventListener("click", (ev) => {
+    if (ev.target.closest("button")) {
+      // "+" keeps its own meaning (open the form); a collapsed section expands first
+      if (collapsedSections[head.dataset.sec]) toggleSection(head.dataset.sec);
+      return;
+    }
+    toggleSection(head.dataset.sec);
+  });
+  head.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    ev.preventDefault();
+    toggleSection(head.dataset.sec);
+  });
+}
+applySectionCollapse();
+
 $("btn-add").addEventListener("click", () => {
   $("account-form").classList.toggle("hidden");
   $("form-error").textContent = "";

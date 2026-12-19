@@ -376,6 +376,35 @@ const TEST_SRC = String.raw`
   ok("stage placeholder hidden on workbench", $("stage-placeholder").style.display === "none");
   ok("accounts_set_visible(false) called", window.__calls.some((c) => c.cmd === "accounts_set_visible" && c.args.visible === false));
   ok("workbench empty state title", $("wb-title").textContent === "工作台", $("wb-title").textContent);
+  // ---- sidebar sections: 上下收缩（点标题栏收起 / 展开；"+" 仍是新建；状态入 localStorage）
+  const botsHead = document.querySelector('.sec-head[data-sec="bots"]');
+  const projHead = document.querySelector('.sec-head[data-sec="projects"]');
+  const collapsedMap = () => JSON.parse(localStorage.getItem("musedesk.wb.sections.collapsed") || "{}");
+  ok("sections: two collapsible heads", !!botsHead && !!projHead);
+  ok(
+    "sections: start expanded",
+    !$("bots-sec-body").classList.contains("collapsed") && !$("projects-sec-body").classList.contains("collapsed") &&
+      botsHead.getAttribute("aria-expanded") === "true" && projHead.getAttribute("aria-expanded") === "true"
+  );
+  botsHead.querySelector(".sidebar-title").click();
+  ok("sections: bot header click collapses", $("bots-sec-body").classList.contains("collapsed") && botsHead.getAttribute("aria-expanded") === "false");
+  ok("sections: collapsed body is display:none", getComputedStyle($("bots-sec-body")).display === "none", getComputedStyle($("bots-sec-body")).display);
+  ok("sections: project section untouched", !$("projects-sec-body").classList.contains("collapsed"));
+  ok("sections: collapse persisted to localStorage", collapsedMap().bots === true, JSON.stringify(collapsedMap()));
+  $("btn-add-bot").click();
+  ok("sections: + opens form and expands a collapsed section", !$("bots-sec-body").classList.contains("collapsed") && !$("bot-form").classList.contains("hidden"));
+  ok("sections: + cleared the collapsed flag", collapsedMap().bots !== true, JSON.stringify(collapsedMap()));
+  $("btn-cancel-bot").click();
+  projHead.click();
+  ok("sections: project header click collapses", $("projects-sec-body").classList.contains("collapsed") && projHead.getAttribute("aria-expanded") === "false");
+  ok("sections: bot section still expanded", !$("bots-sec-body").classList.contains("collapsed"));
+  projHead.click();
+  ok("sections: project header click re-expands", !$("projects-sec-body").classList.contains("collapsed") && projHead.getAttribute("aria-expanded") === "true");
+  projHead.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  ok("sections: Enter key toggles too", $("projects-sec-body").classList.contains("collapsed"));
+  projHead.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+  ok("sections: Space key toggles back", !$("projects-sec-body").classList.contains("collapsed"));
+
 
   // ---- create bot
   $("btn-add-bot").click();

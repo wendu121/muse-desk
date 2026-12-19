@@ -57,13 +57,14 @@
 
         <!-- ---------------- workbench pane ---------------- -->
         <div id="pane-workbench" class="pane hidden">
-          <div class="sidebar-head">
-            <span class="sidebar-title">Bot</span>
+          <div class="sidebar-head sec-head" data-sec="bots" role="button" tabindex="0" aria-expanded="true" title="点击收起 / 展开 Bot">
+            <span class="sidebar-title"><span class="sec-caret" aria-hidden="true">▾</span>Bot</span>
             <div class="sidebar-actions">
               <button id="btn-add-bot" title="新建 Bot">＋</button>
             </div>
           </div>
 
+          <div id="bots-sec-body" class="sec-body">
           <form id="bot-form" class="stack-form hidden" autocomplete="off">
             <input id="b-name" placeholder="Bot 名称（如：主程）" />
             <select id="b-account" title="绑定账号"></select>
@@ -85,14 +86,16 @@
           </form>
 
           <ul id="bot-list" class="item-list"></ul>
+          </div>
 
-          <div class="sidebar-head">
-            <span class="sidebar-title">项目</span>
+          <div class="sidebar-head sec-head" data-sec="projects" role="button" tabindex="0" aria-expanded="true" title="点击收起 / 展开 项目">
+            <span class="sidebar-title"><span class="sec-caret" aria-hidden="true">▾</span>项目</span>
             <div class="sidebar-actions">
               <button id="btn-add-project" title="新建项目">＋</button>
             </div>
           </div>
 
+          <div id="projects-sec-body" class="sec-body">
           <form id="project-form" class="stack-form hidden" autocomplete="off">
             <input id="p-name" placeholder="项目名称" />
             <textarea id="p-brief" rows="2" placeholder="项目 brief（每次派发都会带上）"></textarea>
@@ -107,6 +110,7 @@
           </form>
 
           <ul id="project-list" class="item-list"></ul>
+          </div>
         </div>
       </aside>
 
