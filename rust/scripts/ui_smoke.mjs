@@ -363,6 +363,22 @@ const FAKE_TAURI = String.raw`
       }
       return { accounts: db.accounts, activeAccountId: null, hibernated: db.hibernated, maxActiveAccounts: 3 };
     },
+    reload_account: (a) => {
+      if (!db.accounts.some((x) => x.id === a.id)) throw new Error("unknown account: " + a.id);
+      if (db.hibernated.includes(a.id)) throw new Error("account window is not open: " + a.id);
+      return null;
+    },
+    clear_account_data: (a) => {
+      if (!db.accounts.some((x) => x.id === a.id)) throw new Error("unknown account: " + a.id);
+      if (!db.hibernated.includes(a.id)) db.hibernated.push(a.id);
+      return { accounts: db.accounts, activeAccountId: null, hibernated: db.hibernated, maxActiveAccounts: 3 };
+    },
+    delete_account: (a) => {
+      const i = db.accounts.findIndex((x) => x.id === a.id);
+      if (i < 0) throw new Error("unknown account: " + a.id);
+      db.accounts.splice(i, 1);
+      return { accounts: db.accounts, activeAccountId: null, hibernated: db.hibernated, maxActiveAccounts: 3 };
+    },
   };
 
   window.__TAURI__ = {
@@ -821,11 +837,18 @@ const TEST_SRC = String.raw`
   ok("accounts: card avatar uses color swatch", !!firstCard.querySelector(".acct-avatar") && firstCard.querySelector(".acct-avatar").dataset.color === "sage", firstCard.querySelector(".acct-avatar") && firstCard.querySelector(".acct-avatar").dataset.color);
   ok("accounts: card avatar shows initial", firstCard.querySelector(".acct-avatar").textContent === "阿", firstCard.querySelector(".acct-avatar").textContent);
   ok("accounts: subtitle falls back to host when note empty", firstCard.querySelector(".url").textContent === "muse.ai", firstCard.querySelector(".url").textContent);
-  ok("accounts: card carries edit hint title", firstCard.title.indexOf("右键编辑账号设置") >= 0, firstCard.title);
+  ok("accounts: card carries context-menu hint title", firstCard.title.indexOf("右键打开账号菜单") >= 0, firstCard.title);
 
-  // 右键打开「编辑账号设置」，字段回填原值
-  firstCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-  ok("accounts: contextmenu opens edit form", !$("account-form").classList.contains("hidden"), $("account-form").className);
+  // 右键弹出账号菜单（原仓库 electron/menu.ts），选「编辑账号设置…」后字段回填原值
+  firstCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 110, clientY: 70 }));
+  const firstMenu = $("account-menu");
+  ok("accounts: contextmenu opens the account menu", !firstMenu.classList.contains("hidden") && firstMenu.querySelectorAll(".ctx-item").length === 5 && firstMenu.querySelectorAll(".ctx-sep").length === 2, firstMenu.className + " / " + firstMenu.querySelectorAll(".ctx-item").length);
+  const firstMenuLabels = Array.from(firstMenu.querySelectorAll(".ctx-item")).map((b) => b.textContent).join("|");
+  ok("accounts: menu lists the five ported items in order", firstMenuLabels === "刷新当前账号|复制备注|编辑账号设置…|清除此账号登录缓存…|删除账号…", firstMenuLabels);
+  ok("accounts: menu copy-note disabled while the note is empty", firstMenu.querySelector('[data-action="copy-note"]').disabled === true, firstMenu.querySelector('[data-action="copy-note"]').className);
+  firstMenu.querySelector('[data-action="edit"]').click();
+  ok("accounts: menu edit opens the edit form", !$("account-form").classList.contains("hidden"), $("account-form").className);
+  ok("accounts: account menu hidden after choosing edit", firstMenu.classList.contains("hidden"), firstMenu.className);
   ok("accounts: edit form title", $("account-form-title").textContent === "编辑「阿墨」", $("account-form-title").textContent);
   ok("accounts: edit form submit label", $("btn-account-submit").textContent === "保存", $("btn-account-submit").textContent);
   ok("accounts: edit form prefills", $("f-url").value === "https://muse.ai" && $("f-color").value === "sage" && $("f-zoom").value === "1" && $("f-ua").value === "auto" && !$("f-pinned").checked, $("f-url").value + "|" + $("f-color").value + "|" + $("f-zoom").value + "|" + $("f-ua").value);
@@ -934,6 +957,72 @@ const TEST_SRC = String.raw`
   ok("accounts: drop invokes reorder_accounts with moved id first", !!reorder && JSON.stringify(reorder.args.orderedIds) === JSON.stringify(["acc-4", "acc-1", "acc-2", "acc-3"]), JSON.stringify(reorder && reorder.args.orderedIds));
   ok("accounts: cards re-render in the new order", cardNames() === "muse-E|阿墨改|muse-C|muse-D", cardNames());
   ok("accounts: drag state cleared after drop", acctCards().every((li) => !li.classList.contains("dragging") && !li.classList.contains("drag-over")));
+
+  // ---- accounts: 右键账号菜单其余项（原仓库 electron/menu.ts：刷新 / 复制备注 / 清缓存 / 删除）
+  const menuEl = $("account-menu");
+  const cardOf = (id) => document.querySelector('#account-list [data-account-id="' + id + '"]');
+  const menuItem = (action) => menuEl.querySelector('.ctx-item[data-action="' + action + '"]');
+  let clipboardText = null;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: (t) => { clipboardText = String(t); return Promise.resolve(); } },
+  });
+
+  // 无备注的活跃账号：复制备注禁用；「刷新当前账号」调 reload_account
+  cardOf("acc-3").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 140, clientY: 92 }));
+  ok("accounts: menu opens at the pointer", !menuEl.classList.contains("hidden") && menuEl.style.left === "140px" && menuEl.style.top === "92px", menuEl.style.left + "," + menuEl.style.top);
+  ok("accounts: copy-note disabled for an account without a note", menuItem("copy-note").disabled === true);
+  ok("accounts: reload enabled for a live account", menuItem("reload").disabled === false);
+  const reloadBefore = window.__calls.filter((c) => c.cmd === "reload_account").length;
+  menuItem("reload").click();
+  await sleep(30);
+  const reloadCall = window.__calls.filter((c) => c.cmd === "reload_account").pop();
+  ok("accounts: menu reload invokes reload_account for that account", window.__calls.filter((c) => c.cmd === "reload_account").length === reloadBefore + 1 && !!reloadCall && reloadCall.args.id === "acc-3", JSON.stringify(reloadCall && reloadCall.args));
+  ok("accounts: menu closes after reload", menuEl.classList.contains("hidden"));
+
+  // 有备注的账号：复制备注写入剪贴板
+  cardOf("acc-1").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 80 }));
+  ok("accounts: copy-note enabled when the account has a note", menuItem("copy-note").disabled === false);
+  menuItem("copy-note").click();
+  await sleep(30);
+  ok("accounts: copy note writes the account note to the clipboard", clipboardText === "主号", String(clipboardText));
+
+  // 清缓存：取消时不发调用；确认后调 clear_account_data 并渲染为休眠
+  const clearBefore = window.__calls.filter((c) => c.cmd === "clear_account_data").length;
+  window.confirm = () => false;
+  cardOf("acc-3").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 140 }));
+  menuItem("clear-data").click();
+  await sleep(30);
+  ok("accounts: cancelling the clear-cache confirm invokes nothing", window.__calls.filter((c) => c.cmd === "clear_account_data").length === clearBefore && !cardOf("acc-3").classList.contains("hibernated"), cardOf("acc-3").className);
+  window.confirm = () => true;
+  cardOf("acc-3").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 140 }));
+  menuItem("clear-data").click();
+  await sleep(40);
+  const clearCall = window.__calls.filter((c) => c.cmd === "clear_account_data").pop();
+  ok("accounts: confirming clear cache invokes clear_account_data for that account", window.__calls.filter((c) => c.cmd === "clear_account_data").length === clearBefore + 1 && !!clearCall && clearCall.args.id === "acc-3", JSON.stringify(clearCall && clearCall.args));
+  ok("accounts: cleared account re-renders as hibernated", cardOf("acc-3").classList.contains("hibernated"), cardOf("acc-3").className);
+
+  // 休眠账号刷新项禁用；指针越界时菜单夹回视口；点外部 / Esc 关闭菜单
+  cardOf("acc-3").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5000, clientY: 5000 }));
+  ok("accounts: reload disabled for a hibernated account", menuItem("reload").disabled === true);
+  const mrect = menuEl.getBoundingClientRect();
+  ok("accounts: menu position clamps to the viewport", parseFloat(menuEl.style.left) + mrect.width <= window.innerWidth && parseFloat(menuEl.style.top) + mrect.height <= window.innerHeight && parseFloat(menuEl.style.left) >= 0 && parseFloat(menuEl.style.top) >= 0, menuEl.style.left + "," + menuEl.style.top + " " + mrect.width + "x" + mrect.height);
+  document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  ok("accounts: mousedown outside closes the account menu", menuEl.classList.contains("hidden"));
+  cardOf("acc-1").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 80 }));
+  ok("accounts: menu reopens for the Escape check", !menuEl.classList.contains("hidden"));
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  ok("accounts: Escape closes the account menu", menuEl.classList.contains("hidden"));
+
+  // 删除账号…：确认后调 delete_account 并移除卡片
+  const delBefore = window.__calls.filter((c) => c.cmd === "delete_account").length;
+  cardOf("acc-2").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 200 }));
+  ok("accounts: delete item carries the danger style", menuItem("delete").classList.contains("danger"), menuItem("delete").className);
+  menuItem("delete").click();
+  await sleep(40);
+  const delCall = window.__calls.filter((c) => c.cmd === "delete_account").pop();
+  ok("accounts: menu delete invokes delete_account for that account", window.__calls.filter((c) => c.cmd === "delete_account").length === delBefore + 1 && !!delCall && delCall.args.id === "acc-2", JSON.stringify(delCall && delCall.args));
+  ok("accounts: deleted card is removed from the list", !cardOf("acc-2") && acctCards().length === 3, acctCards().length);
 
   ok("no console-level failure banner", document.body.textContent.indexOf("failed to boot") < 0);
 

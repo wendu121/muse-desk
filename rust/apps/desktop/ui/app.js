@@ -158,7 +158,144 @@ async function dropAccountOn(targetId) {
   render();
 }
 
+/* Account context menu (ported from electron/menu.ts::showAccountContextMenu). This pass
+   covers reload current account / copy note / edit settings / clear login cache / delete;
+   the remaining Electron entries are listed in VERIFICATION.md as known gaps. */
+let ctxMenuDismiss = null;
+
+function closeAccountMenu() {
+  const menu = $("account-menu");
+  if (!menu) return;
+  menu.classList.add("hidden");
+  menu.textContent = "";
+  if (ctxMenuDismiss) {
+    const undo = ctxMenuDismiss;
+    ctxMenuDismiss = null;
+    undo();
+  }
+}
+
+async function copyAccountNote(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      /* fall back to execCommand below */
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch (_) {
+    copied = false;
+  }
+  ta.remove();
+  return copied;
+}
+
+function openAccountMenu(acc, x, y) {
+  closeAccountMenu();
+  const menu = $("account-menu");
+  const addItem = (label, opts) => {
+    const b = el("button", "ctx-item" + (opts.danger ? " danger" : ""), label);
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.dataset.action = opts.action;
+    if (opts.disabled) {
+      b.disabled = true;
+      b.classList.add("disabled");
+    }
+    b.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (opts.disabled) return;
+      closeAccountMenu();
+      try {
+        await opts.run();
+      } catch (e) {
+        console.error(e);
+        alert(String(e));
+      }
+    });
+    menu.appendChild(b);
+  };
+  const note = (acc.note || "").trim();
+  addItem("刷新当前账号", {
+    action: "reload",
+    disabled: isHibernated(acc.id),
+    run: async () => {
+      await invoke("reload_account", { id: acc.id });
+    },
+  });
+  addItem("复制备注", {
+    action: "copy-note",
+    disabled: !note,
+    run: async () => {
+      if (!(await copyAccountNote(note))) throw new Error("复制到剪贴板失败");
+    },
+  });
+  menu.appendChild(el("div", "ctx-sep"));
+  addItem("编辑账号设置…", { action: "edit", run: () => openAccountForm(acc) });
+  menu.appendChild(el("div", "ctx-sep"));
+  addItem("清除此账号登录缓存…", { action: "clear-data", run: () => clearAccountDataFlow(acc) });
+  addItem("删除账号…", { action: "delete", danger: true, run: () => deleteAccountFlow(acc) });
+
+  menu.classList.remove("hidden");
+  menu.style.left = "0px";
+  menu.style.top = "0px";
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(4, Math.min(x, window.innerWidth - rect.width - 4));
+  const top = Math.max(4, Math.min(y, window.innerHeight - rect.height - 4));
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+
+  const onDown = (ev) => {
+    if (menu.contains(ev.target)) return;
+    closeAccountMenu();
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") closeAccountMenu();
+  };
+  const onScroll = () => closeAccountMenu();
+  document.addEventListener("mousedown", onDown, true);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("scroll", onScroll, true);
+  window.addEventListener("blur", onScroll);
+  ctxMenuDismiss = () => {
+    document.removeEventListener("mousedown", onDown, true);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("scroll", onScroll, true);
+    window.removeEventListener("blur", onScroll);
+  };
+}
+
+async function deleteAccountFlow(acc) {
+  if (!window.confirm(`删除账号「${acc.name}」？（不会删除其本地数据目录）`)) return;
+  state = await invoke("delete_account", { id: acc.id });
+  render();
+  renderBots();
+}
+
+async function clearAccountDataFlow(acc) {
+  if (
+    !window.confirm(
+      `清除账号「${acc.name}」的本地登录缓存？\n将关闭该账号窗口，并删除其页面数据（Cookie / 本地存储 / 缓存），之后需要重新登录。`
+    )
+  )
+    return;
+  state = await invoke("clear_account_data", { id: acc.id });
+  render();
+}
+
 function render() {
+  closeAccountMenu();
   renderGroupFilter();
   const list = $("account-list");
   list.textContent = "";
@@ -171,7 +308,7 @@ function render() {
       (isHibernated(acc.id) ? " hibernated" : "") +
       (acc.pinned ? " pinned" : "");
     li.dataset.accountId = acc.id;
-    li.title = `${acc.name} · 右键编辑账号设置`;
+    li.title = `${acc.name} · 右键打开账号菜单`;
     li.draggable = true;
 
     const avatar = el("span", "acct-avatar", (acc.name || "?").trim().slice(0, 1).toUpperCase());
@@ -229,11 +366,8 @@ function render() {
     del.textContent = "✕";
     del.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      if (!window.confirm(`删除账号「${acc.name}」？（不会删除其本地数据目录）`)) return;
       try {
-        state = await invoke("delete_account", { id: acc.id });
-        render();
-        renderBots();
+        await deleteAccountFlow(acc);
       } catch (e) {
         console.error(e);
       }
@@ -244,7 +378,7 @@ function render() {
     li.addEventListener("click", () => activate(acc.id));
     li.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
-      openAccountForm(acc);
+      openAccountMenu(acc, ev.clientX, ev.clientY);
     });
     li.addEventListener("dragstart", (ev) => {
       dragAccountId = acc.id;

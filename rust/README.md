@@ -1491,6 +1491,36 @@ accounts untouched); drag was driven by synthetic `DragEvent` data (no human dra
 no generating / tab skip in `hibernate_group`; reorder has no concurrency versioning. Still not
 ported: avatar upload / profile sync, cooldown timers, split view, other context-menu items.
 
+Thirty-fifth pass (P8.33 — account context menu). Right-clicking an account card now opens an
+in-app context menu (ported from `electron/menu.ts::showAccountContextMenu`) instead of jumping
+straight to the edit form: `刷新当前账号` calls the new `reload_account` command (evals
+`window.location.reload()` in the account webview, disabled for hibernated accounts), `复制备注`
+works on `navigator.clipboard.writeText` with an `execCommand("copy")` fallback (disabled when the
+note is empty), `编辑账号设置…` opens the form, `清除此账号登录缓存…` confirms then calls the new
+`clear_account_data` command (closes the window, marks the account hibernated, clears the active
+pointer when it pointed there, saves, then removes the account's WebView2 profile dir with up to
+20 × 100 ms retries), and `删除账号…` (red danger style) shares `deleteAccountFlow` with the card's
+✕ button. The menu opens at the pointer clamped into the viewport and closes on an outside
+mousedown, Escape, scroll/blur or any picked item. Evidence: `node rust/scripts/ui_smoke.mjs`
+183 → 205 passed (22 new `accounts:` assertions, two earlier ones rewritten, 24 added names / 2 removed, net +22; fake backend gains
+`reload_account`, `clear_account_data`, `delete_account`; four counterfactual runs 1 / 1 / 3 / 2
+red, restored sha256 prefix `60919d7a692c`); release rebuild 09:31:46 → 09:33:53 (2m07s
+incremental, dist exe 7,955,968 B sha256 `f6a090001d98…`); `verify-shell/run_p833.mjs`
+(`p833_real.out`, 10 lines, shell PID 22368 / CDP 54160): menu shows the five items + two
+separators at the pointer, `刷新当前账号` reloads the local test page (hits 1 → 2), `复制备注`
+puts the note on the real system clipboard (read back as `P833备注测试`), `清除此账号登录缓存…`
+flips the card to hibernated and deletes `accounts/<id>` (467 ms), reload is then disabled,
+Escape / outside mousedown close the menu, menu delete removes the temp account and cleanup
+leaves `accounts.json` JSON-equal to the backup with only the two real account dirs; screenshot
+`verify-shell/shots-release/08-account-menu.png`. The first real-shell run exposed three bugs in
+the acceptance script itself (BOM-prefixed clipboard read-back, checking dir deletion before the
+backend retry loop finished, failing to restore an originally empty clipboard); fixed and re-run
+on the same shell. Still not ported from the menu: split view, separate window, handoff, new tab,
+force reload (ignore cache), mute/pin toggles, cooldown timers, wake/hibernate, profile sync and
+devtools; `reload_account` needs a live window (Electron wakes the account instead) and has no
+ignore-cache; the 2 s delete retry may still fail on a locked profile after the account is marked
+hibernated.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the

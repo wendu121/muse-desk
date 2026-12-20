@@ -7,7 +7,9 @@ use musedesk_runtime::accounts_store::{
     AccountStore,
 };
 use musedesk_runtime::hibernate::{choose_victims, hibernate_group_targets};
-use musedesk_runtime::view_spec::{account_label, stage_screen_rect, view_spec, LogicalRect};
+use musedesk_runtime::view_spec::{
+    account_data_dir, account_label, stage_screen_rect, view_spec, LogicalRect,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -431,6 +433,83 @@ async fn hibernate_inactive(
     Ok(snap)
 }
 
+/// Reloads the account's live webview in place (context-menu 「刷新当前账号」; Electron
+/// `viewManager.reload`). A hibernated / never-opened account has no window to reload.
+#[tauri::command]
+fn reload_account(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let known = {
+        let inner = state.inner.lock().map_err(|_| lock_err())?;
+        inner.book.accounts.iter().any(|a| a.id == id)
+    };
+    if !known {
+        return Err(format!("unknown account: {id}"));
+    }
+    let win = app
+        .get_webview_window(&account_label(&id))
+        .ok_or_else(|| format!("account window is not open: {id}"))?;
+    win.eval("window.location.reload()").map_err(|e| e.to_string())
+}
+
+/// Clears one account's session data (context-menu 「清除此账号登录缓存…」; mirrors Electron
+/// `clearAccountSession`): closes its live window, marks the account dormant (clearing the
+/// active pointer if it pointed here) and deletes the isolated WebView2 profile dir so the next
+/// wake starts signed out without affecting other accounts.
+#[tauri::command]
+async fn clear_account_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<StateSnapshot, String> {
+    let known = {
+        let inner = state.inner.lock().map_err(|_| lock_err())?;
+        inner.book.accounts.iter().any(|a| a.id == id)
+    };
+    if !known {
+        return Err(format!("unknown account: {id}"));
+    }
+    if let Some(win) = app.get_webview_window(&account_label(&id)) {
+        win.close().map_err(|e| format!("close account window: {e}"))?;
+    }
+    let (snap, dir) = {
+        let mut inner = state.inner.lock().map_err(|_| lock_err())?;
+        inner.hibernated.insert(id.clone());
+        if inner.book.settings.active_account_id.as_deref() == Some(id.as_str()) {
+            inner.book.settings.active_account_id = None;
+        }
+        state.store.save(&inner.book).map_err(|e| e.to_string())?;
+        (
+            snapshot_of(&inner),
+            account_data_dir(&state.app_data_dir, &id),
+        )
+    };
+    emit_snapshot(&app, &snap);
+    // close() is handled on the event loop; the WebView2 profile can stay locked for a moment
+    // after it returns, so retry the delete briefly without blocking the runtime thread.
+    let mut last_err = None;
+    for attempt in 0..20 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 19 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+    match last_err {
+        Some(e) => Err(format!("clear account data: {e}")),
+        None => Ok(snap),
+    }
+}
+
 /// Hibernates inactive, unpinned accounts of one group (the group filter strip's moon button;
 /// an empty group targets ungrouped accounts — same rules as Electron `hibernateGroup`).
 #[tauri::command]
@@ -620,6 +699,8 @@ fn main() {
             hibernate_account,
             hibernate_inactive,
             hibernate_group,
+            reload_account,
+            clear_account_data,
             accounts_set_visible,
             stage_set_bounds,
             window_minimize,
