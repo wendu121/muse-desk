@@ -43,6 +43,7 @@ fn label(kind: NodeKind) -> &'static str {
         InputFile => "文件输入",
         BotChat => "Bot 对话",
         BotPool => "Bot 池（扇出）",
+        GroupChat => "Bot 群聊（圆桌）",
         MergeConcat => "合并·拼接",
         MergeVote => "合并·投票",
         MergeJudge => "合并·评审",
@@ -63,6 +64,19 @@ fn default_config(kind: NodeKind) -> Value {
         InputFile => json!({ "path": "" }),
         BotChat => json!({ "botId": "" }),
         BotPool => json!({ "botIds": [] }),
+        // P8.35: every key the executor reads has a default here so the inspector's typed fields
+        // and a hand-written config agree. `mode`: round_robin | lead | auto.
+        GroupChat => json!({
+            "botIds": [],
+            "mode": "round_robin",
+            "leadBotId": "",
+            "deciderBotId": "",
+            "reviewerBotId": "",
+            "reworkFrom": "",
+            "maxReworks": 3,
+            "maxTurns": 12,
+            "delegateBotIds": [],
+        }),
         MergeConcat => json!({}),
         MergeVote => json!({}),
         MergeJudge => json!({ "criteria": "" }),

@@ -185,6 +185,26 @@
                     <div class="ins-label">Bot 池（可多选）</div>
                     <div id="ins-bots" class="ins-bots"></div>
                   </div>
+                  <div id="ins-group-row" class="hidden">
+                    <label>群聊模式
+                      <select id="ins-group-mode">
+                        <option value="round_robin">顺序轮转（round_robin）</option>
+                        <option value="lead">主持点名（lead · NEXT: 名字）</option>
+                        <option value="auto">决策 Bot 点名（auto）</option>
+                      </select>
+                    </label>
+                    <label>主持 Bot（lead 模式，不选 = 第一位成员）<select id="ins-group-lead"></select></label>
+                    <label>决策 Bot（auto 模式，不选 = 按顺序轮转）<select id="ins-group-decider"></select></label>
+                    <label>审核 Bot（VERDICT: PASS / REWORK）<select id="ins-group-reviewer"></select></label>
+                    <label>打回后从谁重来（不选 = 第一位成员）<select id="ins-group-rework-from"></select></label>
+                    <label>最多打回轮数（0–4，默认 3）<input id="ins-group-max-reworks" type="number" min="0" max="4" step="1" placeholder="3" /></label>
+                    <label>最多发言轮次（1–24，默认 12）<input id="ins-group-max-turns" type="number" min="1" max="24" step="1" placeholder="12" /></label>
+                    <div class="ins-label">群聊成员（按 Bot 列表顺序发言）</div>
+                    <div id="ins-group-bots" class="ins-bots"></div>
+                    <div class="ins-label">可委派的群外 Bot（不选 = 任意启用的 Bot）</div>
+                    <div id="ins-group-delegates" class="ins-bots"></div>
+                    <div class="ins-label">审核 Bot 逐条检查后给出 VERDICT 行；打回后从「打回后从谁重来」重跑一轮</div>
+                  </div>
                   <div id="ins-path-row" class="hidden">
                     <label>文件路径（相对项目目录）<input id="ins-path" placeholder="notes/brief.txt" /></label>
                   </div>

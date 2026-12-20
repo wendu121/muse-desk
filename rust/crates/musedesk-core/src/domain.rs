@@ -76,6 +76,9 @@ pub enum NodeKind {
     InputFile,
     BotChat,
     BotPool,
+    /// P8.35: OpenMausBot-style group chat — several bots take turns over one shared transcript,
+    /// an optional reviewer answers with a `VERDICT:` line and can send the round back.
+    GroupChat,
     MergeConcat,
     MergeVote,
     MergeJudge,
@@ -90,11 +93,12 @@ pub enum NodeKind {
 
 impl NodeKind {
     /// Every kind, in the order the UI palette shows them.
-    pub const ALL: [NodeKind; 14] = [
+    pub const ALL: [NodeKind; 15] = [
         NodeKind::InputText,
         NodeKind::InputFile,
         NodeKind::BotChat,
         NodeKind::BotPool,
+        NodeKind::GroupChat,
         NodeKind::MergeConcat,
         NodeKind::MergeVote,
         NodeKind::MergeJudge,
@@ -115,6 +119,7 @@ impl NodeKind {
             InputFile => "input_file",
             BotChat => "bot_chat",
             BotPool => "bot_pool",
+            GroupChat => "group_chat",
             MergeConcat => "merge_concat",
             MergeVote => "merge_vote",
             MergeJudge => "merge_judge",
@@ -172,6 +177,9 @@ pub fn node_ports(kind: NodeKind) -> (&'static [(&'static str, PortType)], &'sta
         InputFile => (&[], &[("out", Text)]),
         BotChat => (&[("task", Text), ("context", Text)], &[("out", Text)]),
         BotPool => (&[("task", Text), ("context", Text)], &[("out", Json)]),
+        // P8.35: `out` is the rendered transcript (every turn labelled), `transcript` the same
+        // thing as JSON for a downstream node that wants `verdict` / `rounds` / per-turn entries.
+        GroupChat => (&[("task", Text), ("context", Text)], &[("out", Text), ("transcript", Json)]),
         MergeConcat => (&[("candidates", Json)], &[("out", Text)]),
         MergeVote => (&[("candidates", Json)], &[("out", Json)]),
         MergeJudge => (&[("candidates", Json), ("criteria", Text)], &[("out", Text)]),

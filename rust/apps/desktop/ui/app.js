@@ -679,6 +679,15 @@ function memberBotIdsOf(graph) {
     }
     // P7.1: a merge_judge with a judge bot also names a member bot
     if (n.type === "merge_judge" && cfg.judgeBotId && !ids.includes(cfg.judgeBotId)) ids.push(cfg.judgeBotId);
+    // P8.35: a group_chat names its members plus the lead / decider / reviewer bots
+    if (n.type === "group_chat") {
+      if (Array.isArray(cfg.botIds)) {
+        for (const b of cfg.botIds) if (b && !ids.includes(b)) ids.push(b);
+      }
+      for (const key of ["leadBotId", "deciderBotId", "reviewerBotId"]) {
+        if (cfg[key] && !ids.includes(cfg[key])) ids.push(cfg[key]);
+      }
+    }
   }
   return ids;
 }
@@ -688,6 +697,7 @@ const NODE_ID_BASE = {
   input_file: "file",
   bot_chat: "bot",
   bot_pool: "pool",
+  group_chat: "group",
   merge_concat: "concat",
   merge_vote: "vote",
   merge_judge: "judge",
@@ -752,6 +762,15 @@ async function addNode(kind) {
     const first = wb.bots.find((b) => b.enabled) || wb.bots[0];
     if (kind === "bot_chat") config.botId = first ? first.id : "";
     if (kind === "bot_pool") config.botIds = first ? [first.id] : [];
+    if (kind === "group_chat") {
+      // P8.35: default round table = the first two enabled bots as members, the third (if any)
+      // as the outside reviewer; `reworkFrom` starts at the first member
+      const usable = wb.bots.filter((b) => b.enabled);
+      const pool = usable.length ? usable : wb.bots;
+      config.botIds = pool.slice(0, 2).map((b) => b.id);
+      config.reviewerBotId = pool.length > 2 ? pool[2].id : "";
+      config.reworkFrom = config.botIds[0] || "";
+    }
     g.nodes.push({ id, type: kind, title: info.label, config });
     // park the new card below everything that already has a position
     const pos = layoutPositions(wb.project);
@@ -992,6 +1011,57 @@ function syncPoolBots() {
   writeConfigArea(cfg);
 }
 
+/* P8.35: bot <select> with an optional "none" entry ("" = use the executor default).
+   (Named fillGroupBotSelect: the project form already owns `fillBotSelect`.) */
+function fillGroupBotSelect(sel, noneLabel, cur) {
+  sel.textContent = "";
+  if (noneLabel !== null) {
+    const none = el("option", "", noneLabel);
+    none.value = "";
+    sel.appendChild(none);
+  }
+  for (const b of wb.bots) {
+    const o = el("option", "", `${b.name}（${b.role}）${b.enabled ? "" : " · 已停用"}`);
+    o.value = b.id;
+    sel.appendChild(o);
+  }
+  if (cur && !wb.bots.some((b) => b.id === cur)) {
+    const o = el("option", "", `（未知 Bot：${cur}）`);
+    o.value = cur;
+    sel.appendChild(o);
+  }
+  sel.value = cur || "";
+}
+
+/* P8.35: multi-select bot checkboxes; `onChange` rewrites the matching config key */
+function fillGroupBotChecks(wrap, cur, onChange) {
+  wrap.textContent = "";
+  if (!wb.bots.length) wrap.appendChild(el("div", "ins-label", "（没有 Bot，先去左侧建一个）"));
+  for (const b of wb.bots) {
+    const lab = el("label", "ins-bot-check");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = b.id;
+    cb.checked = cur.includes(b.id);
+    cb.addEventListener("change", onChange);
+    lab.appendChild(cb);
+    lab.appendChild(el("span", "", `${b.name}（${b.role}）`));
+    wrap.appendChild(lab);
+  }
+}
+
+function syncGroupBots() {
+  const cfg = readConfigArea();
+  cfg.botIds = [...document.querySelectorAll("#ins-group-bots input:checked")].map((c) => c.value);
+  writeConfigArea(cfg);
+}
+
+function syncGroupDelegates() {
+  const cfg = readConfigArea();
+  cfg.delegateBotIds = [...document.querySelectorAll("#ins-group-delegates input:checked")].map((c) => c.value);
+  writeConfigArea(cfg);
+}
+
 function renderInspector() {
   const box = $("wb-inspector");
   const node =
@@ -1019,6 +1089,7 @@ function renderInspector() {
   $("ins-loop-row").classList.toggle("hidden", node.type !== "loop_map");
   $("ins-sub-row").classList.toggle("hidden", node.type !== "subgraph");
   $("ins-cron-row").classList.toggle("hidden", node.type !== "trigger_schedule");
+  $("ins-group-row").classList.toggle("hidden", node.type !== "group_chat");
 
   if (node.type === "bot_chat") {
     const sel = $("ins-bot");
@@ -1117,6 +1188,30 @@ function renderInspector() {
   if (node.type === "trigger_schedule") {
     $("ins-cron").value = (node.config && node.config.cron) || "";
   }
+
+  if (node.type === "group_chat") {
+    const cfg = node.config || {};
+    $("ins-group-mode").value =
+      typeof cfg.mode === "string" && cfg.mode ? cfg.mode : "round_robin";
+    fillGroupBotSelect($("ins-group-lead"), "（默认：第一位成员）", cfg.leadBotId || "");
+    fillGroupBotSelect($("ins-group-decider"), "（不选：按顺序轮转）", cfg.deciderBotId || "");
+    fillGroupBotSelect($("ins-group-reviewer"), "（不选：无审核）", cfg.reviewerBotId || "");
+    fillGroupBotSelect($("ins-group-rework-from"), "（默认：第一位成员）", cfg.reworkFrom || "");
+    $("ins-group-max-reworks").value =
+      cfg.maxReworks === undefined || cfg.maxReworks === null ? "" : String(cfg.maxReworks);
+    $("ins-group-max-turns").value =
+      cfg.maxTurns === undefined || cfg.maxTurns === null ? "" : String(cfg.maxTurns);
+    fillGroupBotChecks(
+      $("ins-group-bots"),
+      Array.isArray(cfg.botIds) ? cfg.botIds : [],
+      syncGroupBots
+    );
+    fillGroupBotChecks(
+      $("ins-group-delegates"),
+      Array.isArray(cfg.delegateBotIds) ? cfg.delegateBotIds : [],
+      syncGroupDelegates
+    );
+  }
 }
 
 function renderProject() {
@@ -1211,6 +1306,15 @@ function renderProject() {
     }
     if (node.type === "bot_pool" && node.config && Array.isArray(node.config.botIds)) {
       bits.push(`${node.config.botIds.length} 个 Bot`);
+    }
+    if (node.type === "group_chat" && node.config) {
+      const ids = Array.isArray(node.config.botIds) ? node.config.botIds : [];
+      bits.push(`${ids.length} 人群聊`);
+      if (node.config.mode && node.config.mode !== "round_robin") bits.push(node.config.mode);
+      if (node.config.reviewerBotId) {
+        const rv = wb.bots.find((b) => b.id === node.config.reviewerBotId);
+        bits.push(`审核 ${rv ? rv.name : node.config.reviewerBotId}`);
+      }
     }
     meta.textContent = bits.join(" · ");
     card.appendChild(meta);
@@ -1745,6 +1849,26 @@ $("ins-max-items").addEventListener("input", () => {
 });
 $("ins-sub-project").addEventListener("change", () => setCfgField("projectId", $("ins-sub-project").value));
 $("ins-cron").addEventListener("input", () => setCfgField("cron", $("ins-cron").value.trim()));
+
+/* ---- P8.35: group_chat typed fields → config JSON ---- */
+
+$("ins-group-mode").addEventListener("change", () => setCfgField("mode", $("ins-group-mode").value));
+$("ins-group-lead").addEventListener("change", () => setCfgField("leadBotId", $("ins-group-lead").value));
+$("ins-group-decider").addEventListener("change", () => setCfgField("deciderBotId", $("ins-group-decider").value));
+$("ins-group-reviewer").addEventListener("change", () => setCfgField("reviewerBotId", $("ins-group-reviewer").value));
+$("ins-group-rework-from").addEventListener("change", () => setCfgField("reworkFrom", $("ins-group-rework-from").value));
+$("ins-group-max-reworks").addEventListener("input", () => {
+  const raw = $("ins-group-max-reworks").value.trim();
+  if (raw === "") return setCfgField("maxReworks", "");
+  const n = parseInt(raw, 10);
+  setCfgField("maxReworks", Number.isFinite(n) ? Math.max(0, Math.min(4, n)) : "");
+});
+$("ins-group-max-turns").addEventListener("input", () => {
+  const raw = $("ins-group-max-turns").value.trim();
+  if (raw === "") return setCfgField("maxTurns", "");
+  const n = parseInt(raw, 10);
+  setCfgField("maxTurns", Number.isFinite(n) ? Math.max(1, Math.min(24, n)) : "");
+});
 
 $("ins-save").addEventListener("click", async () => {
   const nodeId = wb.selectedNodeId;

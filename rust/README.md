@@ -1551,6 +1551,44 @@ Launch note (this sandbox): the shell must be started from a background shell wi
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
 main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳端到端验证»).
 
+Thirty-seventh pass (P8.35 — group_chat node, the OpenMausBot mechanism). A new `group_chat`
+node kind (15 of 15 in `NodeKind::ALL`, label `Bot 群聊（圆桌）`, ports in `task` / `context` Text →
+out Text + `transcript` Json = the per-turn entry array `round` / `botId` / `name` / `role` / `kind`
+/ `status` / `text`, review entries also carry `verdict` / `reason`, failed ones `error`; `verdict`
+/ `rounds` / `reworks` / `turns` / `ok` / `failed` / `delegations` / `skipped` / `warnings` live on
+the node output top level only) lets several bots take turns over one shared transcript: `botIds`
+(required, unknown / disabled members land in `skipped`), `mode` = `round_robin` (default: every
+member once, cyclically from the start, the reviewer moved to the tail) / `lead` (`NEXT: 名字`) /
+`auto` (`deciderBotId` picks 1..N or N+1 = keep order, fails open), `@mention` jumps a member to
+the front (and may re-open a drained ring), an optional `reviewerBotId` answers `VERDICT: PASS` or
+`VERDICT: REWORK | 修改点` (rework restarts from `reworkFrom`, default first member, and still walks
+the whole ring; `maxReworks` default 3, clamped to 4, then `verdict = "rounds_exhausted"`; a missing
+or unrecognised verdict fails open), `DELEGATE: <bot> | <task>` hands a sub-task to another enabled
+bot (or one of `delegateBotIds`) on a fresh thread and records it under `delegations`, and
+`maxTurns` (default 12, clamped 1..=24, decider and delegate turns count) caps the whole group.
+Every turn re-checks `poll_cancel()`; failed / empty turns are recorded and the group goes on,
+with `all N turn(s) failed` retryable when none succeed. Output JSON: `{ out, verdict, rounds,
+reworks, turns, ok, failed, transcript, delegations, skipped, warnings }` with `turns == ok +
+failed` (a decider turn counts in `ok` when it ran and in `failed` when its dispatch failed);
+`cacheable` skips degraded (`failed > 0`) results like `bot_pool`. The per-turn context puts
+`## 群聊记录` first (tail-truncated to `MAX_ARTIFACT_CHARS − 240`) and `## 上游输入` second
+(capped at 1200 chars) so a long upstream context can never push the newest turns out of the
+4000-char artifact window. UI: `#ins-group-row` in the inspector (mode, lead, decider, reviewer,
+reworkFrom, maxReworks, maxTurns, member + delegate checkboxes, members labelled "按 Bot 列表顺序
+发言") and card meta `N 人群聊`. Evidence: `tests/p8_group_chat.rs` 32 tests + `cargo test
+--offline -p musedesk-core -p musedesk-runtime` 0 / 35 / 1 / 23 / 13 / 4 / 26 / 13 / 32 / 13 / 0 /
+0 all green (`verify-shell/p835_test3.out`); `node rust/scripts/ui_smoke.mjs` 222 → 256 passed (34
+`P8.35:` assertions, `p835_smoke2.out`); eight counterfactual runs 6 / 11 / 2 / 4 / 2 / 2 / 1 / 1
+red (`p835_cf.py` E1–E4, `p835_cf_rev52.py` F1–F3, restored byte-identical from
+`verify-shell/executor.rs.p835.bak` / `app.js.p835.bak` / `executor.rs.p835.rev52.bak`);
+`cargo check --offline -p musedesk-desktop` green (`verify-shell/p835_check_rev52.log`). Real-shell
+acceptance was NOT executed this pass (no `main.rs` change; session 1 still disconnected) and
+`group_chat` has not been run on the real muse.ai site. Not ported: Jev's external LLM classifier,
+multi-provider second opinion, cloud computer / Composio / Inbox / Departments / swarm; `@mention`
+/ `NEXT:` use a case-insensitive substring match on member names (no real mention parsing); the
+delegate thread carries no transcript; a failed reviewer turn also fails open to `verdict: "pass"`
+(with `failed: 1`), so consumers that only look at `verdict` should check `failed` too.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site

@@ -188,6 +188,7 @@ const FAKE_TAURI = String.raw`
     { kind: "input_file", label: "文件输入", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { path: "" } },
     { kind: "bot_chat", label: "Bot 对话", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { botId: "" } },
     { kind: "bot_pool", label: "Bot 池（扇出）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { botIds: [] } },
+    { kind: "group_chat", label: "Bot 群聊（圆桌）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }, { name: "transcript", ty: "json" }], executable: true, defaultConfig: { botIds: [], mode: "round_robin", leadBotId: "", deciderBotId: "", reviewerBotId: "", reworkFrom: "", maxReworks: 3, maxTurns: 12, delegateBotIds: [] } },
     { kind: "merge_concat", label: "合并·拼接", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: {} },
     { kind: "merge_vote", label: "合并·投票", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: {} },
     { kind: "merge_judge", label: "合并·评审", inputs: [{ name: "candidates", ty: "json" }, { name: "criteria", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { criteria: "" } },
@@ -589,7 +590,7 @@ const TEST_SRC = String.raw`
   ok("P5: palette hidden initially", $("wb-palette").classList.contains("hidden"));
   $("wb-add-node").click();
   await sleep(30);
-  ok("P5: palette opens with 14 kinds", !$("wb-palette").classList.contains("hidden") && document.querySelectorAll("#wb-palette .palette-item").length === 14, document.querySelectorAll("#wb-palette .palette-item").length);
+  ok("P5: palette opens with 15 kinds", !$("wb-palette").classList.contains("hidden") && document.querySelectorAll("#wb-palette .palette-item").length === 15, document.querySelectorAll("#wb-palette .palette-item").length);
   ok("P7: every palette kind is executable (0 reducer-only)", document.querySelectorAll("#wb-palette .palette-item.reducer-only").length === 0, document.querySelectorAll("#wb-palette .palette-item.reducer-only").length);
   document.querySelector('#wb-palette .palette-item[data-kind="bot_pool"]').click();
   await sleep(150);
@@ -836,6 +837,87 @@ const TEST_SRC = String.raw`
   ok("P8: cancelled card badge has the cancelled style", getComputedStyle(document.querySelector(".node-card.state-cancelled .node-state")).backgroundColor === "rgb(230, 226, 234)", getComputedStyle(document.querySelector(".node-card.state-cancelled .node-state")).backgroundColor);
   ok("P8: start/cancel/pause/resume disabled after cancel", $("wb-start").disabled && $("wb-cancel").disabled && $("wb-pause").disabled && $("wb-resume").disabled);
   ok("P8: status line shows cancelled", $("wb-sub").textContent.indexOf("cancelled") >= 0, $("wb-sub").textContent);
+
+  // ================= P8.35: group_chat (round table) =================
+  // the project on screen is proj-3 (cancelled gate project); adding a node edits its graph
+  $("wb-add-node").click();
+  await sleep(30);
+  const gitem = document.querySelector('#wb-palette .palette-item[data-kind="group_chat"]');
+  ok("P8.35: palette lists group_chat (Bot 群聊（圆桌）)", !!gitem && gitem.querySelector(".palette-name").textContent === "Bot 群聊（圆桌）", gitem && gitem.textContent);
+  gitem.click();
+  await sleep(150);
+  const ggraph = lastGraph();
+  const ggroup = ggraph && ggraph.nodes.find((n) => n.id === "group");
+  ok("P8.35: add node → update_project with group_chat", !!ggroup && ggroup.type === "group_chat" && ggroup.title === "Bot 群聊（圆桌）", JSON.stringify(ggroup));
+  ok("P8.35: new group defaults to both enabled bots as members", !!ggroup && JSON.stringify(ggroup.config.botIds) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify(ggroup && ggroup.config));
+  ok("P8.35: new group has no reviewer with only 2 bots + reworkFrom = first member", !!ggroup && ggroup.config.reviewerBotId === "" && ggroup.config.reworkFrom === "bot-1", JSON.stringify(ggroup && ggroup.config));
+  ok("P8.35: new group keeps catalog defaults (mode / maxReworks / maxTurns / delegateBotIds)", !!ggroup && ggroup.config.mode === "round_robin" && ggroup.config.maxReworks === 3 && ggroup.config.maxTurns === 12 && JSON.stringify(ggroup.config.delegateBotIds) === "[]", JSON.stringify(ggroup && ggroup.config));
+  ok("P8.35: group card rendered + auto-selected", document.querySelector('.node-card[data-node-id="group"]') && $("ins-id").textContent === "group", $("ins-id").textContent);
+  ok("P8.35: group inspector row shown, other kind rows hidden", !$("ins-group-row").classList.contains("hidden") && $("ins-bots-row").classList.contains("hidden") && $("ins-bot-row").classList.contains("hidden") && $("ins-judge-row").classList.contains("hidden") && $("ins-cron-row").classList.contains("hidden"));
+  ok("P8.35: member + delegate checkboxes filled (2 + 2)", document.querySelectorAll("#ins-group-bots input[type=checkbox]").length === 2 && document.querySelectorAll("#ins-group-delegates input[type=checkbox]").length === 2, document.querySelectorAll("#ins-group-bots input[type=checkbox]").length + "/" + document.querySelectorAll("#ins-group-delegates input[type=checkbox]").length);
+  ok("P8.35: member checkboxes reflect config.botIds", JSON.stringify([...document.querySelectorAll("#ins-group-bots input:checked")].map((c) => c.value)) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify([...document.querySelectorAll("#ins-group-bots input:checked")].map((c) => c.value)));
+  ok("P8.35: delegate checkboxes start empty", document.querySelectorAll("#ins-group-delegates input:checked").length === 0);
+  ok("P8.35: mode select defaults to round_robin", $("ins-group-mode").value === "round_robin" && $("ins-group-mode").options.length === 3, $("ins-group-mode").value);
+  ok("P8.35: bot selects = none + 2 bots, defaults to none", $("ins-group-lead").options.length === 3 && $("ins-group-decider").options.length === 3 && $("ins-group-reviewer").options.length === 3 && $("ins-group-lead").value === "" && $("ins-group-decider").value === "" && $("ins-group-reviewer").value === "", $("ins-group-lead").options.length + "/" + $("ins-group-lead").value);
+  ok("P8.35: reworkFrom select preselects the first member", $("ins-group-rework-from").options.length === 3 && $("ins-group-rework-from").value === "bot-1", $("ins-group-rework-from").value);
+  ok("P8.35: maxReworks / maxTurns inputs show the config values", $("ins-group-max-reworks").value === "3" && $("ins-group-max-turns").value === "12", $("ins-group-max-reworks").value + "/" + $("ins-group-max-turns").value);
+  ok("P8.35: memberBotIds picks up the group members", JSON.stringify(updCalls().pop().args.patch.memberBotIds) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify(updCalls().pop().args.patch.memberBotIds));
+  ok("P8.35: group card meta shows member count", document.querySelector('.node-card[data-node-id="group"] .node-meta').textContent.indexOf("2 人群聊") >= 0, document.querySelector('.node-card[data-node-id="group"] .node-meta').textContent);
+
+  // typed fields → config JSON
+  $("ins-group-mode").value = "lead";
+  $("ins-group-mode").dispatchEvent(new Event("change"));
+  ok("P8.35: mode select syncs config.mode", JSON.parse($("ins-config").value).mode === "lead", $("ins-config").value);
+  $("ins-group-lead").value = "bot-2";
+  $("ins-group-lead").dispatchEvent(new Event("change"));
+  ok("P8.35: lead select syncs config.leadBotId", JSON.parse($("ins-config").value).leadBotId === "bot-2", $("ins-config").value);
+  $("ins-group-decider").value = "bot-1";
+  $("ins-group-decider").dispatchEvent(new Event("change"));
+  ok("P8.35: decider select syncs config.deciderBotId", JSON.parse($("ins-config").value).deciderBotId === "bot-1", $("ins-config").value);
+  $("ins-group-reviewer").value = "bot-2";
+  $("ins-group-reviewer").dispatchEvent(new Event("change"));
+  ok("P8.35: reviewer select syncs config.reviewerBotId", JSON.parse($("ins-config").value).reviewerBotId === "bot-2", $("ins-config").value);
+  $("ins-group-rework-from").value = "bot-2";
+  $("ins-group-rework-from").dispatchEvent(new Event("change"));
+  ok("P8.35: reworkFrom select syncs config.reworkFrom", JSON.parse($("ins-config").value).reworkFrom === "bot-2", $("ins-config").value);
+  $("ins-group-max-reworks").value = "9";
+  $("ins-group-max-reworks").dispatchEvent(new Event("input"));
+  ok("P8.35: maxReworks clamps to 4", JSON.parse($("ins-config").value).maxReworks === 4, $("ins-config").value);
+  $("ins-group-max-reworks").value = "2";
+  $("ins-group-max-reworks").dispatchEvent(new Event("input"));
+  ok("P8.35: maxReworks syncs config", JSON.parse($("ins-config").value).maxReworks === 2, $("ins-config").value);
+  $("ins-group-max-turns").value = "99";
+  $("ins-group-max-turns").dispatchEvent(new Event("input"));
+  ok("P8.35: maxTurns clamps to 24", JSON.parse($("ins-config").value).maxTurns === 24, $("ins-config").value);
+  $("ins-group-max-turns").value = "8";
+  $("ins-group-max-turns").dispatchEvent(new Event("input"));
+  ok("P8.35: maxTurns syncs config", JSON.parse($("ins-config").value).maxTurns === 8, $("ins-config").value);
+  const gmcb = document.querySelectorAll("#ins-group-bots input[type=checkbox]");
+  gmcb[1].checked = false;
+  gmcb[1].dispatchEvent(new Event("change"));
+  ok("P8.35: unchecking a member rewrites config.botIds", JSON.stringify(JSON.parse($("ins-config").value).botIds) === JSON.stringify(["bot-1"]), $("ins-config").value);
+  gmcb[1].checked = true;
+  gmcb[1].dispatchEvent(new Event("change"));
+  ok("P8.35: re-checking restores both members", JSON.stringify(JSON.parse($("ins-config").value).botIds) === JSON.stringify(["bot-1", "bot-2"]), $("ins-config").value);
+  const gdcb = document.querySelectorAll("#ins-group-delegates input[type=checkbox]");
+  gdcb[1].checked = true;
+  gdcb[1].dispatchEvent(new Event("change"));
+  ok("P8.35: delegate checkbox syncs config.delegateBotIds", JSON.stringify(JSON.parse($("ins-config").value).delegateBotIds) === JSON.stringify(["bot-2"]), $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const gsaved = lastGraph().nodes.find((n) => n.id === "group");
+  ok("P8.35: save persists every typed group field", !!gsaved && gsaved.config.mode === "lead" && gsaved.config.leadBotId === "bot-2" && gsaved.config.deciderBotId === "bot-1" && gsaved.config.reviewerBotId === "bot-2" && gsaved.config.reworkFrom === "bot-2" && gsaved.config.maxReworks === 2 && gsaved.config.maxTurns === 8 && JSON.stringify(gsaved.config.delegateBotIds) === JSON.stringify(["bot-2"]), JSON.stringify(gsaved && gsaved.config));
+  ok("P8.35: saved group keeps both members", !!gsaved && JSON.stringify(gsaved.config.botIds) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify(gsaved && gsaved.config));
+  ok("P8.35: memberBotIds after save still bot-1 + bot-2", JSON.stringify(updCalls().pop().args.patch.memberBotIds) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify(updCalls().pop().args.patch.memberBotIds));
+  ok("P8.35: card meta shows lead + reviewer name", (() => { const t = document.querySelector('.node-card[data-node-id="group"] .node-meta').textContent; return t.indexOf("lead") >= 0 && t.indexOf("审核 评审") >= 0; })(), document.querySelector('.node-card[data-node-id="group"] .node-meta').textContent);
+  ok("P8.35: a non-group node hides the group row", (() => { wb.selectedNodeId = "in"; wb.insFor = null; renderInspector(); return $("ins-group-row").classList.contains("hidden"); })());
+  // blank maxReworks removes the key (the executor default 3 applies)
+  wb.selectedNodeId = "group";
+  wb.insFor = null;
+  renderInspector();
+  $("ins-group-max-reworks").value = "";
+  $("ins-group-max-reworks").dispatchEvent(new Event("input"));
+  ok("P8.35: blank maxReworks removes the key", !("maxReworks" in JSON.parse($("ins-config").value)), $("ins-config").value);
 
   // ---- back to accounts tab
   document.querySelector('.tab[data-tab="accounts"]').click();

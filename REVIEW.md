@@ -1,4 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
+<!-- rev: p8.35-group-chat rev2 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
 <!-- rev: p8.32-sidebar-filter-reorder -->
@@ -3044,3 +3045,123 @@ rev47 的 7 项逐条复核通过：色板 hex 与中文标签已与原仓库 `E
 ### 结论
 
 **PASS WITH NOTES**（高 0 / 中 0 / 低 0；NOTE 5）——五条必须修改项全部闭合：p833 备份引用与 `p834_accounts.backup.json` 未生成说明、17 条新断言 + 改名 1 + 改期望值 1 的计数、7 行编译日志、`VERIFICATION.md:2101` 与 `rust/README.md:1542-1545` 的菜单顺序（静音 / 置顶在额度冷却**之前**、仅休眠 / 唤醒在其之后）均已按实测改对，`verify-shell/p834_docs.py:31` 生成器句子也已与 `VERIFICATION.md:2101` 逐字同步（旧错句不存在），`VERIFICATION.md:2147` 缺口 bullet 与之不矛盾；`VERIFICATION.md` 2147 行 / `rust/README.md` 1714 行全 CRLF，`app.js`（sha256 `10c740928593…`，58,757 B）与 `ui_smoke.mjs`（sha256 `0ee5333c4280…`）字节未动，`git diff --stat` 仍只 5 个文件。代码、smoke 222、4 组对照、runtime 回归、构建/打包产物、真壳未验证披露全部实测对上；NOTE 5 条保留为观察项（`put_IsMuted` 命名与开关位置措辞已随修订对齐，余为既有非阻塞观察）。
+
+
+## rev52：P8.35 群聊节点 group_chat（独立审查）
+
+### 独立审议（P8.35 全轮）
+
+- 结论：**FAIL**（高 0 / 中 1 / 低 4；NOTE 7）——`group_chat` 的骨架扎实：29 条 runtime 测试 + 34 条 smoke 断言全部是真实状态/调用参数检查，独立复跑 `cargo test --offline -p musedesk-core -p musedesk-runtime` 得 `0 / 35 / 1 / 23 / 13 / 4 / 26 / 13 / 29 / 13 / 0 / 0`（与 `verify-shell/p835_test.out` 12 行 `test result` 逐项一致）、`node rust/scripts/ui_smoke.mjs` 得 `256 passed, 0 failed, 256 total`、`cargo check --offline -p musedesk-desktop` 无告警通过（本机 4m19s）、行号/行数/行尾/哈希/留档/生成器与文档全部实测对上，E5 对照在临时副本上重做为 `254 passed, 2 failed`（两条红名与声明逐字一致），E1–E4 按测试断言反推的红名集合也与声明逐条吻合。扣分点集中在 `round_sequence` 一个真实状态机缺陷（中 1）加四处低：决策 bot 的 dispatch 失败不计 `failed`（会被 `cacheable` 当干净结果缓存）、长上游 context 把群聊记录挤出 4000 字窗口、UI 标签「按勾选顺序发言」与实现不符、`transcript` 端口的文档描述与 `extract_port` 实际行为不符。
+- 审查范围：`git diff`（9 个 M 文件 `+1282 −8`：`VERIFICATION.md` 47、`rust/README.md` 27、`app.js` 124、`index.html` 20、`catalog.rs` 14、`domain.rs` 9/1、`graph_flow.rs` 3/2、`executor.rs` 955/4、`ui_smoke.mjs` 83/1）+ 未跟踪 `rust/crates/musedesk-runtime/tests/p8_group_chat.rs`（1354 行）；`executor.rs:1317-1984`（`run_group_chat` / `group_turn` / `group_decide`）、`:2434-2706`（10 个 helper）、`:2350-2355`（`cacheable`）、`:155-161`（常量）；`musedesk-core/src/{domain.rs,catalog.rs,graph.rs,prompt.rs}`；`ui/{app.js,index.html}`；`ui_smoke.mjs:841-920`；仓外 `verify-shell/{p835_test.out,p835_smoke.out,p835_docs.py,executor.rs.p835.bak,app.js.p835.bak}`。只读仓库：未改任何源码/文档/测试，唯一写入为本 `REVIEW.md`（第 2 行插 `<!-- rev: p8.35-group-chat -->` + 末尾追加本节，纯 LF）；两组 app.js 对照在系统临时目录副本（`scripts/ui_smoke.mjs` + `apps/desktop/ui/{app.js,index.html,style.css}`）上跑，跑完已删。
+
+### 发现表
+
+| 严重度 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- |
+| 中 | `executor.rs:1491-1504` | `round_sequence` 的「reviewer 是成员」分支是 `for k in 0..=n { …; if id == rv { break; } }`：当 `reviewerBotId` 是 `botIds` 里**非末位**的成员时，环上排在其后的成员在**每一轮**都不发言（`reviewerBotId == botIds[0]` 时序列只有 `[rv]`，整场只有 reviewer 一人说话），不报错也无 warning；每轮起点固定 `member_ids[0]`（`:1525`），rework 后固定 `rework_from`（`:1654`，默认也是 `member_ids[0]`），后续轮次不会绕回来补上。29 条测试只覆盖「reviewer 是末位成员」（`:271`、`:392`、`:528`）与「reviewer 在成员之外」（`:615`），没有中间位用例 | 代码通读；`grep -n "reviewerBotId" p8_group_chat.rs` 的六处配置里 reviewer 不是末位成员就是不在 `botIds` 内 |
+| 低 | `executor.rs:1982`（`.ok()?`）、`:1930` 注释、`:2350-2355` `cacheable` | 决策 bot 那一次 dispatch 失败被 `.ok()?` 吞成 `None`：`turns += 1` 与 `Fanout extra:1` 都记了，`failed_turns` 不记，`failed` 保持 0 → `cacheable` 返回 true，把「路由失败、退回轮转」的结果当干净结果缓存；且 auto 模式下 `turns != ok + failed`（`p8_group_chat.rs:795` 断言 turns=5，而 ok=3、failed=0） | 代码 + 测试 |
+| 低 | `executor.rs:1569-1582`、`musedesk-core/src/prompt.rs:2,69` | context 是 `## 上游输入` 在前、`## 群聊记录` 在后拼成一整段交给 `assemble_prompt`，而 `assemble_prompt` 对每个 artifact 做 `truncate_chars(a.trim(), MAX_ARTIFACT_CHARS=4000)` **保头**截断；`tail_chars(…, 4000-240)` 只给标题留了 240 字余量，上游 `context` 一长（几千字）就把最新的群聊 turn 整段砍掉——正是注释里要保的东西 | 代码 |
+| 低 | `index.html:202` vs `app.js:1053-1057` | 标签写「群聊成员（按勾选顺序发言）」，但 `syncGroupBots` 用 `document.querySelectorAll("#ins-group-bots input:checked")` 取的是**文档顺序**（= `wb.bots` 顺序），勾选先后不改变 `config.botIds` 顺序；`ui_smoke.mjs:898-901` 的断言也是文档顺序 `["bot-1","bot-2"]` | 代码 + smoke |
+| 低 | `VERIFICATION.md:2116`、`VERIFICATION.md:2194` | 两处说 `transcript` 端口是「同内容 JSON：`verdict` / `rounds` / `reworks` / `turns` / 逐 turn entry」、「下游 Json 端口节点可读 `verdict` / `rounds` / `turns` / `transcript`」；实际 `extract_port(out, "transcript")` 只返回 `out["transcript"]`，即 **turn entry 数组**（`round`/`botId`/`name`/`role`/`kind`/`status`/`text`…），`verdict`/`rounds`/`reworks`/`turns` 只在 `runs.<id>.output` 顶层，端口上拿不到。29 条测试没有一条把 `transcript` 端口接出去验证 | `graph.rs:402-413` + `executor.rs:1881-1893` |
+
+### 非阻塞观察（NOTE）
+
+| 级别 | 位置 | 事实 |
+| --- | --- | --- |
+| NOTE 1 | `executor.rs:1631-1666` | reviewer 整轮失败（runner 报错 / 空回复，`entry.status = "failed"`、`text = ""`）走 `parse_verdict("") → "none"` 的 fails-open 分支：`verdict` 记 `"pass"` + warning，同时 `failed: 1`（因此不进缓存）。下游按 `verdict` 分流会把「审核根本没回」当通过，只能从 `failed` / `transcript[].status` 看出。`VERIFICATION.md:2194` 的「无行 / 未知词 fails open」勉强覆盖，建议下一轮区分 `verdict = "review_failed"`。 |
+| NOTE 2 | `executor.rs:1802-1866` | auto 模式在 `pending.len() == 1`（只剩最后一位成员或只剩 reviewer）时仍花一次 dispatch 问决策 bot（候选只有一个 + 「全部」），其「无解」还会多记一条 warning：`p8_group_chat.rs:794-795` 的第二次 decider 调用正是这种（候选只有 写码），该测试断言的那条 warning 就是它产生的。改成 `pending.len() > 1` 才问可省一次 dispatch。 |
+| NOTE 3 | `VERIFICATION.md:2119`、`:2139` | 「`executor.rs`（+959 行）」「`ui_smoke.mjs`（+84 行）」是 `git diff --stat` 的**改动总数**（955 增 + 4 删、83 增 + 1 删），净增是 +951 / +82；文件总行数 2706 / 1288 与实测一致，不影响结论。 |
+| NOTE 4 | `musedesk-core/src/domain.rs:9-11`、`graph.rs:683-688` | `max_dispatches` 默认 24 与 `MAX_GROUP_TURNS = 24` 相等，而 `Fanout` 只加计数不查预算：一个 `group_chat` 节点（maxTurns 24）就能耗尽默认项目预算，后续节点被 `project.budget_exhausted` 停住（默认 maxTurns 12 也吃掉一半）。与 `bot_pool` 同款既有行为，文档未提。 |
+| NOTE 5 | `executor.rs:1646-1652`、`p8_group_chat.rs:497` | `reworks` 把「导致耗尽的那一次 REWORK」也算进去，所以输出可以是 `maxReworks + 1`（测试：maxReworks=1 → reworks=2、rounds=2、verdict=rounds_exhausted）。与 `VERIFICATION.md:2127`「reworks += 1，超过 maxReworks → rounds_exhausted」一致，但消费方若按 `reworks <= maxReworks` 理解会不符。 |
+| NOTE 6 | `executor.rs:2510-2545`、`:2548-2572`、`:2650-2676`、`:2576-2606` | `parse_verdict` / `parse_delegate` / `next_line_target` 都是「最后一条**可识别**行胜出」（`VERIFICATION.md:2127` 只写「读 VERDICT: 行」，未写多条时取最后一条）；`member_by_name` 用 `word.starts_with(name)` 取最长名字，`@AC` 这类非成员词会误配到名为 `A` 的成员（该点已在 `VERIFICATION.md:2194` 披露）。 |
+| NOTE 7 | `p8_group_chat.rs:1307-1312`、`app.js:1194-1195`、`:1858-1871` | ① 测试里 `events_of(…, "node.cache_hit").iter().any(|_| true)` 等价于「集合非空」，只证明存在 cache_hit 事件、不校验它属于 `g`（鉴别力弱，但非恒真）；② UI 侧：`ins-group-mode` 在 `config.mode` 为非法字符串时 select 显示空白（无校验），`maxReworks` / `maxTurns` 输入框 clamp 后不回写显示值（输入 9 → 配置 4、框里仍是 9，重开才变 4）。 |
+
+### 核查事实（逐项）
+
+- **工作区与范围（通过）**：`git status --short` 9 个 M + 1 个 `??`（`rust/crates/musedesk-runtime/tests/p8_group_chat.rs`）；`git diff --numstat` 与 `VERIFICATION.md:2116-2139` 的描述逐条一致（`app.js` 124 增、`index.html` 20 增、`catalog.rs` 14 增、`domain.rs` 9/1、`graph_flow.rs` 3/2、`executor.rs` 955/4、`ui_smoke.mjs` 83/1、`VERIFICATION.md` 47、`rust/README.md` 27）；`rust/apps/desktop/src/main.rs` 无 diff（`VERIFICATION.md:2146`「本轮未改 main.rs / 壳层」成立）。
+- **行号核对（全部命中，0 错位）**：`executor.rs` :159 `MAX_GROUP_REWORKS = 4`、:161 `MAX_GROUP_TURNS = 24`、:441 `NodeKind::GroupChat => self.run_group_chat(…)`、:1330 `fn run_group_chat`、:1900 `fn group_turn`、:1932 `fn group_decide`、:2441 `fn render_group_transcript`、:2706 文件末行（10 个 helper 2441 / 2481 / 2493 / 2502 / 2510 / 2548 / 2576 / 2610 / 2650 / 2681 一一对上）；`app.js` :683 / :700 / :765 / :1016 / :1037 / :1053 / :1059 / :1092 / :1192 / :1310 / :1853 逐行 `sed -n` 命中；`index.html:188` `#ins-group-row`。文件行数 `app.js` 1954 / `index.html` 256 / `ui_smoke.mjs` 1288 / `executor.rs` 2706 / `p8_group_chat.rs` 1354 全部实测一致。
+- **行尾与哈希（通过）**：`app.js` CRLF=0 / 1954 LF（64,327 B，sha256 `e8c98921e2f030b08942068dc91a4616aec1bd137eec1dd003e20de989948795`）、`index.html` 0/256（13,789 B）、`executor.rs` 0/2706（110,466 B，sha256 `3fb964eb28e6c4cd25f0c33865004f5e6e1da06fcc1906866a85943846e05ef6`）、`p8_group_chat.rs` 0/1354（54,141 B）、`REVIEW.md` 0/3046（追加前）；`ui_smoke.mjs` 1288 CRLF、`VERIFICATION.md` 2194 CRLF、`rust/README.md` 1741 CRLF——与交代一致。
+- **留档与备份（通过）**：`verify-shell/executor.rs.p835.bak` 110,466 B、`app.js.p835.bak` 64,327 B 的 sha256 与仓库现文件**完全相同**（对照后恢复到位）；`verify-shell/` 下 p835 相关只有这 5 个文件（无 `p835_real.out`、无真壳截图），与「真壳未执行」自述一致。
+- **runtime / core 测试（通过，独立复跑）**：`cd rust && cargo test --offline -p musedesk-core -p musedesk-runtime --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → `0 / 35 / 1 / 23 / 13 / 4 / 26 / 13 / 29 / 13 / 0 / 0`（graph_flow 35、p2_parity 23、p3_flow 13、p5_graph_edit 4、p6_pool 26、p7_kinds 13、**p8_group_chat 29**、runtime_flow 13，doc 0/0），与 `verify-shell/p835_test.out` 逐项一致；`p8_group_chat.rs` 29 个 `#[test]`、`group_chat_config_errors_fail_on_the_first_attempt` 16 个用例、`group_chat_catalog_default_config_matches_the_executor` 9 键断言均数过对上。
+- **UI smoke（通过，独立复跑）**：`node rust/scripts/ui_smoke.mjs` → `256 passed, 0 failed, 256 total`（exit 0）；`verify-shell/p835_smoke.out` 末行同值，`grep -c "PASS P8.35"` = **34**（源码 `ok("P8.35` 调用点同为 34：846…920 逐条数过）。
+- **对照实验（E5 独立重做通过；E1–E4 按断言反推一致，未复跑）**：临时副本删掉 `memberBotIdsOf` 的 `group_chat` 分支 → `254 passed, 2 failed`，红名 `P8.35: memberBotIds picks up the group members`、`P8.35: memberBotIds after save still bot-1 + bot-2`，与 `VERIFICATION.md:2155` 逐字一致；另做一组自选对照（`maxReworks` clamp `Math.min(4→9)`）→ `255 passed, 1 failed`（`P8.35: maxReworks clamps to 4`），证明 clamp 断言有鉴别力。E1/E2/E3/E4 因「不得改仓库源码」未复跑，但按断言反推的红名集合与声明完全吻合：E1（`parse_verdict` 恒 pass）必红 6 条 = `max_reworks_is_clamped_to_four` / `reviewer_without_verdict_fails_open` / `rework_from_a_later_member_skips_the_earlier_ones` / `rework_restarts_from_rework_from_then_passes` / `rounds_exhausted_after_max_reworks` / `unknown_verdict_word_fails_open`；E2（删主循环 `if turns > 0 { Fanout }`）必红 11 条 = 全部断言 `exec.state.dispatches` 的 11 个测试（委派那条因委派分支另有一次 `Fanout`（`:1698`）仍为 2、config error 那条仍为 1，故都不红）；E3（`mention_target` 恒 None）必红 2 条；E4（`parse_delegate` 恒 None）必红 4 条。
+- **构建（通过，独立复跑）**：`cargo check --offline -p musedesk-desktop` → `Finished dev profile [unoptimized + debuginfo] target(s) in 4m 19s`，无 error、无 warning（本机比声明的 3m37s 慢，结论一致）。
+- **生成器与文档一致性（通过）**：用 `ast` 取出 `verify-shell/p835_docs.py` 的 `round_section` / `gap_bullet` / `readme_section`，CRLF→LF 归一后做 `in` 检查：前者在 `VERIFICATION.md` 为 True、`readme_section` 在 `rust/README.md` 为 True——三段落与文档逐字一致，没有上轮那种「生成器留旧句」的漂移。
+- **核心逻辑审查（除发现表外均通过）**：成员去重 → unknown / disabled 进 `skipped` → 全不可用 config error（`:1375-1390`）；`mode` 三值校验、`leadBotId` / `reworkFrom` 必须是可运行成员、`decider` / `reviewer` 必须 enabled（16 例 config error 全是 `NodeFail::config`、首 attempt 不重试，`:1392-1484`）；`maxReworks` 默认 3 上限 4（`:1453-1457`）、`maxTurns` 默认 12 clamp 1..=24（`:1458-1462`）；dispatch 记账对得上：节点自身 1 次 + 每个 `turns > 0` 的 turn 一次 `Fanout extra:1`（`:1544-1558`）+ 委派 `:1698-1708` + 决策 `:1815-1825`，所以 `dispatches == turns`（测试 3 / 2 / 24 / 5 / 15 / 6 / 4 全覆盖），重试每 attempt 重计（`:1192` 4 = 2×2）；`poll_cancel` 在每 turn 前（`:1539`）、委派前（`:1693`）、决策前（`:1810`）且都排在 `Fanout` 之前，取消走 `NodeFail::config` 不重试；`ok_turns == 0` → retryable（`:1870-1879`），`cacheable` 对 `failed > 0` 不缓存（`:2350-2355`，测试 :1244 两个分支都覆盖）；委派只在非审核 turn（审核分支三条路径都 break / continue，走不到 `:1672`），白名单空 = 任意 enabled，目标须 enabled 且未撞 maxTurns，四种拒绝都记 warning + `node.group_delegate skipped` 事件；`parse_verdict` 容忍 `-` / `**` / `>` / `#` 装饰与全角冒号、大小写不敏感、认 `pass|ok|通过` 与 `rework|revise|打回|返工`，`REWORK | 原因` 的 reason 去 `|` / `：` / `-` 前缀；`@` 后紧跟标点得空词 → `member_by_name("")` 返回 None；`parse_delegate` 空 task 跳过；`group_turn` 空回复 → `Err("empty reply")` 记 failed 且不落 artifact（测试 :1171 断言 artifacts=1）；`render_group_transcript` 对 failed 条目渲染 `（未回复：…）`（测试 :1154 断言）。
+- **UI ↔ config 映射（通过）**：9 个字段一一对应，且与 `catalog.rs` 默认值、executor 读取键三者同集合——`ins-group-mode`→`mode`、`ins-group-lead`→`leadBotId`、`ins-group-decider`→`deciderBotId`、`ins-group-reviewer`→`reviewerBotId`、`ins-group-rework-from`→`reworkFrom`、`ins-group-max-reworks`→`maxReworks`（clamp 0..4，与 `MAX_GROUP_REWORKS=4` 一致）、`ins-group-max-turns`→`maxTurns`（clamp 1..24，与 `.clamp(1,24)` 一致）、`#ins-group-bots`→`botIds`、`#ins-group-delegates`→`delegateBotIds`；空值经 `setCfgField`（`app.js:1001-1006`）`delete cfg[key]` 删键（smoke :920 断言 `!("maxReworks" in config)`）；`memberBotIdsOf` 分支把 `botIds` + `lead` / `decider` / `reviewer` 并入成员（`app.js:682-691`）；`addNode` 默认取 enabled 前两只作成员、第三只作 reviewer（只有两只时 reviewer 留空）、`reworkFrom` = 第一成员（`app.js:766-773`），与 smoke :852-854 断言一致；`domain.rs` 端口（`task` / `context` → `out` Text + `transcript` Json）、`catalog.rs` 9 键默认值、`graph_flow.rs` 计数 15 三者互相一致（`graph_flow` 35 passed 佐证）。
+- **披露诚实（通过）**：`VERIFICATION.md:2146`、`:2194` 与 `rust/README.md` 均明确写「真壳验收未执行 / NOT executed」「group_chat 未在真站 muse.ai 跑」，并列出未搬项（Jev 分类器、多 provider second opinion、云电脑 / Composio / Inbox / Departments / swarm）与限制（`@mention` / `NEXT:` 为子串匹配、委派 thread 无群聊记录、`delegateBotIds` 空 = 任意 enabled、`maxTurns` 含决策 / 委派 turn、`verdict` 只认两个词、`failed > 0` 不缓存、`transcript` 端口与 UI 展示范围）——与代码事实逐条相符，没有把未跑写成通过；遗漏项见发现表与 NOTE 1 / 2 / 4。
+- **只读声明**：本轮只写 `REVIEW.md`；临时目录副本 `%TEMP%/p835_cf_*` 跑完已 `rm -rf`；`verify-shell/` 下留档文件未触碰。
+
+### 必须修改项（若有）
+
+1. （中）`executor.rs:1491-1504` `round_sequence`：reviewer 在成员列表中间 / 首位时静默丢成员。建议改成「先按 `start` 走完整环，再把 reviewer 挪到队尾」（reviewer 不在成员里时行为不变）：
+```rust
+let mut q: VecDeque<String> = (0..n).map(|k| member_ids[(start_idx + k) % n].clone()).collect();
+if let Some(rv) = &reviewer_id {
+    if let Some(pos) = q.iter().position(|m| m == rv) {
+        q.remove(pos);
+    }
+    q.push_back(rv.clone());
+}
+```
+   这样 `botIds=[A,B,C]` + `reviewerBotId=B` 的一轮是 `[A, C, B]`（三人各说一次、审核收尾），`reviewerBotId=A` 是 `[B, C, A]`；建议同时补一条 `group_chat_reviewer_in_the_middle_still_lets_every_member_speak`（断言 `bot_order() == [a, c, b]`、`turns == 3`、`verdict == "pass"`）。若确定保留「到 reviewer 为止」语义，则至少在被截掉的成员上记一条 warning，并在 `VERIFICATION.md:2126` 写明「reviewer 之后的成员本轮不发言」。
+2. （低）`executor.rs:1982`：`group_decide` 把 dispatch 失败吞成 `None`。建议让它返回 `(Option<usize>, bool)`（第二个是「这次 dispatch 失败」），外层失败时 `failed_turns += 1`，这样 `failed` 能反映路由失败、`cacheable` 不会把降级结果缓存、`turns` 也与 `ok + failed` 口径一致；最低限度要在 `VERIFICATION.md` / README 写明 auto 模式下 `turns` 含决策 turn 而 `ok` / `failed` 不含。
+3. （低）`executor.rs:1569-1582`：长上游 context 会把 `## 群聊记录` 挤出 4000 字窗口。建议把上游 `ctx_text` 也截断（例如 `truncate_chars(ctx_text.trim(), 1200)`），或把 `## 群聊记录` 放到 `## 上游输入` 之前，保证 `tail_chars` 的尾部截断真有东西可留。
+4. （低）`index.html:202` 与 `app.js:1053-1057`：标签「按勾选顺序发言」与实现（文档顺序）不符。二选一：把标签改成「群聊成员（按 Bot 列表顺序发言）」（零风险一行），或让 `syncGroupBots` 按勾选先后维护顺序。
+5. （低）`VERIFICATION.md:2116` 与 `:2194`：`transcript` 端口的描述与 `extract_port` 实际不符——端口值只是 turn entry 数组（`round` / `botId` / `name` / `role` / `kind` / `status` / `text`），`verdict` / `rounds` / `reworks` / `turns` 在 `runs.<id>.output` 顶层。建议改成「`transcript` 端口 = 逐 turn entry 数组（可直接喂 `merge_vote` / `merge_concat` 的 `candidates`：entry 带 `text` / `botId` / `status`，failed 条目会被 `candidate_texts` 跳过）；`verdict` / `rounds` / `reworks` / `turns` 在节点 output 顶层」，或另开一个 `verdict` 输出端口。
+
+### 结论
+
+**FAIL**（高 0 / 中 1 / 低 4；NOTE 7）——功能面（29 条 runtime 测试、34 条 smoke 断言、5 组对照、构建、行号 / 行数 / 行尾 / 哈希、生成器与文档一致、真壳未验证披露）全部实测对上、无一处虚报；扣分集中在 `round_sequence` 一个真实状态机缺陷（reviewer 在成员中间时静默丢成员，无测试覆盖、无 warning）以及四处低（决策 bot 失败不计 `failed` 导致 `cacheable` 误判、长上游 context 挤掉群聊记录、UI 标签与勾选顺序不符、`transcript` 端口文档描述与 `extract_port` 不符）。第 1 条是十几行定点修复 + 一条回归测试，2–5 条都是一两行改动或纯文档修正；改完复跑 `cargo test --offline -p musedesk-core -p musedesk-runtime`（加了回归测试后 p8_group_chat 应为 **30**，其余不变）与 `node rust/scripts/ui_smoke.mjs`（256 passed，若改标签/顺序断言则为相应条数）即可闭合。
+
+## rev53：P8.35 rev52 修订增量复审
+
+### 独立复检（rev52 五条必须修改项）
+
+- 结论：**PASS WITH NOTES**（高 0 / 中 0 / 低 0；NOTE 5）——rev52 的 1 中 4 低全部闭合，且没有引入新缺陷。
+- 独立复跑（仓库内，源码未动）：`cargo test --offline -p musedesk-core -p musedesk-runtime` → `0 / 35 / 1 / 23 / 13 / 4 / 26 / 13 / 32 / 13 / 0 / 0`（与 `verify-shell/p835_test3.out` 12 行 `test result` 逐项一致）；`cargo test --offline -p musedesk-runtime --test p8_group_chat` → **32 passed**；`node rust/scripts/ui_smoke.mjs` → **256 passed, 0 failed, 256 total**（`p835_smoke2.out` 里 `PASS P8.35:` 实数 34 条）；`cargo check --offline -p musedesk-desktop` → `Finished dev profile … in 3m 32s`、exit=0。
+- 三组 F 对照在**系统临时副本**上独立重做（`%TEMP%\rv53\rust` 由 `shutil.copytree(ignore="target")` 拷出，`CARGO_TARGET_DIR` 指向 `%TEMP%\rv53\target`，跑完整目录删除，仓库 `executor.rs` 与 `verify-shell/executor.rs.p835.rev52.bak` `cmp` 相同 111,468 B）：
+  - F1（`round_sequence` 换回「到 reviewer 为止」）→ **30 passed / 2 failed**：`group_chat_reviewer_in_the_middle_still_lets_every_member_speak`（`left: Some(2) right: Some(3)`）、`group_chat_rework_from_a_later_member_rotates_the_round_start`（`left: Some(5) right: Some(6)`）；
+  - F2（`Err(e) => return (None, Some(e))` → `Err(_e) => return (None, None)`）→ **31 passed / 1 failed**：`group_chat_decider_turn_failure_is_counted_and_fails_open`；
+  - F3（context 换回上游在前且不截断）→ **31 passed / 1 failed**：`group_chat_long_upstream_context_keeps_the_transcript_in_the_prompt`；
+  - 副本还原后 **32 passed**。红名与 `p835_cf_F{1,2,3}.out` 留档逐条一致。
+- 审查范围：`executor.rs:1489-1515`（`round_sequence`）、`:1517-1901`（turn 循环 + `ok_turns` / `failed_turns` 记账）、`:1795-1875`（auto 分支控制流）、`:1908-1995`（`group_turn` / `group_decide`）、`:2358-2366`（`cacheable`）、`:2452-2717`（10 个 helper）；`tests/p8_group_chat.rs:1-31`（模块头）、`:439-485`、`:784-853`、`:1196-1218`、`:1381-1536`（三组新测试 + 不缓存半段）；`musedesk-core/src/{graph.rs:402-413,prompt.rs:1-12,68-72,domain.rs}`；`ui/{index.html:188-206,app.js:672-1070}`；`VERIFICATION.md:2111-2200`、`rust/README.md:1554-1590`、`verify-shell/{p835_docs.py,p835_cf_rev52.py,p835_cf_F1.out,p835_cf_F2.out,p835_cf_F3.out,p835_test3.out,p835_smoke2.out,p835_check_rev52.log}`。只读仓库：唯一写入为本 `REVIEW.md`（第 2 行 `<!-- rev: p8.35-group-chat -->` → `<!-- rev: p8.35-group-chat rev2 -->`，末尾追加本节，纯 LF）。
+
+### 必须修改项逐条复核
+
+| # | rev52 原条目 | 现状（实测） | 判定 |
+| --- | --- | --- | --- |
+| 1（中） | `round_sequence` 在 reviewer 是中间 / 首位成员时静默丢成员 | `:1492-1505` 现为「先按 `start` 走完整环 `(0..n).map((start_idx + k) % n)`，再 `q.remove(pos)` + `push_back(rv)`」，reviewer 不在成员里时同样追加到末尾；`botIds=[A,B,C]` + reviewer=B → `[A,C,B]`、reviewer=A → `[B,C,A]`；新测试 `:1382` 两场景断言 `bot_order()`、`turns==3`、`verdict=="pass"`、`transcript[2].kind=="review"`、`transcript.len()==3`、`dispatches==3`；原 `…skips_the_earlier_ones` 改名 `…rotates_the_round_start`（`:440`）并把断言改成 `[A,W,C,W,A,C]` 六人轮（`turns 5→6`、`calls_for(策划)==2`、`tr[3]/[4]/[5]`） | **已闭合**（独立 F1 对照 2 红复现，两处断言值逐个对上） |
+| 2（低） | `group_decide` 把 dispatch 失败吞成 `None` | `:1942-1995` 返回 `(Option<usize>, Option<String>)`，`:1992` `Err(e) => return (None, Some(e))`；调用点 `:1827-1839` `failed_turns += 1` + warning `decider {dec} turn failed: {err}; fell back to round-robin` + 事件 `node.group_decider` + `continue`；`:1841` 跑完的决策 turn（含 `parse_choice` 返回 `None` 的 fails open）`ok_turns += 1`；三条记账路径（成员 `:1548/:1600/:1611`、委派 `:1701/:1731/:1742`、决策 `:1818/:1828/:1841`）逐条核对，`turns == ok + failed` 在每一条上成立 | **已闭合**（独立 F2 对照 1 红复现；新测试断言 `turns=5 / ok=4 / failed=1` 且显式 `turns == ok + failed`） |
+| 3（低） | 长上游 context 把 `## 群聊记录` 挤出 4000 字窗口 | `:1563-1575` 现为 `## 群聊记录`（`render_group_transcript(…, MAX_ARTIFACT_CHARS − 240)` = 3760，`tail_chars` 留最新 turn，前缀「…（前文省略 N 字）」≈15 字）在前、`## 上游输入`（`truncate_chars(…, 1200)`）在后；`assemble_prompt`（`prompt.rs:69`）对 context 产物**保头**截 `MAX_ARTIFACT_CHARS` = 4000，实测前缀 8 + ≤3775 + 2 + 8 = **≈3793 < 4000**，`## 群聊记录` 与 `## 上游输入` 两个标题都在窗口内，被切掉的是上游正文尾部 | **已闭合**（独立 F3 对照 1 红复现；新测试断言 `第一轮的话` 在第二位成员 prompt 中、两标题位置 `i_tr < i_up`） |
+| 4（低） | `index.html` 标签「按勾选顺序发言」与实现不符 | `index.html:202` =「群聊成员（按 Bot 列表顺序发言）」；`syncGroupBots`（`app.js:1053-1057`）用 `document.querySelectorAll("#ins-group-bots input:checked")` 取**文档顺序**，`fillGroupBotChecks`（`:1037-1051`）按 `b` 列表顺序 append checkbox，两者一致；全仓 `grep 按勾选顺序` 0 命中 | **已闭合** |
+| 5（低） | `transcript` 端口文档描述与 `extract_port` 不符 | `VERIFICATION.md:2116`、缺口 bullet `:2199`、`rust/README.md:1556-1559` 三处均为「端口值 = 逐 turn entry 数组（`round`/`botId`/`name`/`role`/`kind`/`status`/`text`，审核条目另带 `verdict`/`reason`，失败条目带 `error`）；`verdict`/`rounds`/`reworks`/`turns`/`ok`/`failed`/`delegations`/`skipped`/`warnings` 只在节点 output 顶层」；`graph.rs:402-413` `extract_port` 对 `transcript` 取 `output["transcript"]`（数组）、对 `out` 取渲染文本，与文档逐字对应 | **已闭合** |
+
+### 发现表
+
+| 严重度 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- |
+| — | — | 无高 / 中 / 低（rev52 的 1 中 4 低全闭，未发现新缺陷） | 见下「核查事实」与「NOTE」 |
+
+### 核查事实
+
+- **控制流（`continue` 落点）**：`:1827-1839` 的 `continue` 与 `:1801` / `:1821` 的 `continue` 都位于 `loop {`（`:1517`）内、`if let` / `match` 之外，目标是外层 turn 循环；决策失败后 `pending` 顺序不变，下一拍从队首取人 = 退回轮转。`:1797-1802` 的 `turns >= max_turns` 分支 `continue` 后，下一拍在 `:1524` 以 `max_turns` 收尾，不会空转（`pop_front` 先发生）。
+- **「all turns failed」判定未被绕过**：`ok_turns` 确实把决策 turn 算进去了，但 `:1778` 的 `if text.is_empty() { continue; }` 在 `:1795` 的 auto 块**之前**，且 `group_turn` 对空回复返回 `Err("empty reply")`（`:1929-1931`），所以「全部成员 / 委派 turn 失败」时决策块不可达、`ok_turns` 恒为 0 → 仍走 `:1878-1887` 的 retryable；`group_chat_all_turns_failed_is_retryable`（`:1197`，断言 `Failed` / `attempt==2` / `all 2 turn(s) failed` / `dispatches==4` / 1 条 `node.retrying` / `output.is_none()`）保持绿。
+- **`round_sequence` 边界**：`start` 用 `position(…).unwrap_or(0)`，`lead_id` / `rework_from` 在 `:1417` / `:1445` 已被校验必为成员，所以 `unwrap_or(0)` 不可达；reviewer 在成员里 → `remove` + `push_back`（不重复、`len == n`），不在成员里 → 追加（`len == n + 1`，`group_chat_reviewer_outside_members_speaks_last` 绿）；`member_ids` 在 `:1378` 已去重。rework 第二轮 `round_sequence(&rework_from)` 走完整环，与 `…rotates_the_round_start` 断言一致。
+- **「不缓存」断言非空跑**：`group_chat_decider_turn_failure_is_counted_and_fails_open` 第二段把图从 1 节点换成 2 节点（`g` + `z`）——`load_state`（`:245-249`）因 `st.runs.len() != graph.nodes.len()` 返回 `None`（等价于丢掉 `state.json`），而 `cache.json` 按 `project_id` 载入不受影响；`runner2.calls_on("g") == 5` 证明节点确实重新派发、第一跑的 `failed:1` 结果没进缓存，且 `cacheable`（`:2361-2366`）只在 `failed == 0` 时 `insert`。
+- **新测试非恒真**：三条新测试在 F1/F2/F3 变异下各自变红（红名 + `left/right` 值已核对），断言读的都是 `SeqRunner` 真实调用序列（`bot_order()` / `calls_for()` / `calls_on()`）与 `state.runs["g"].output` / `state.dispatches`，没有「常量 == 常量」式断言；`turns == ok + failed` 那条由输出实际字段计算（`5 == 4 + 1`），不是硬编码恒等式。
+- **文档与生成器**：`verify-shell/p835_docs.py` 三块文案与文件逐字一致（`round_section in VERIFICATION: True`、`gap_bullet in VERIFICATION: True` 且到 EOF、`readme_section in README: True`）；`VERIFICATION.md` 2200 行、`rust/README.md` 1753 行，**全 CRLF**（bare LF = 0）；`REVIEW.md` 本节追加后仍全 LF。
+- **行号 / 行数 / 计数**：`executor.rs` 2717 行（`run_node` 分派 `:441`、`run_group_chat` `:1330`、`group_turn` `:1908`、`group_decide` `:1942`、helper `:2452–:2717` 共 10 个、`MAX_GROUP_REWORKS` `:159` / `MAX_GROUP_TURNS` `:161`）；`p8_group_chat.rs` 1536 行；`app.js` 1954 行（`memberBotIdsOf` 分支 `:683`、`NODE_ID_BASE` `:700`、`addNode` `:765`、`fillGroupBotSelect` `:1016`、`fillGroupBotChecks` `:1037`、`syncGroupBots` `:1053`、`syncGroupDelegates` `:1059`、`#ins-group-row` 显隐 `:1092`、回填 `:1192`、卡片 meta `:1310`、监听器 `:1853`）；`index.html` 256 行（`#ins-group-row` `:188`、标签 `:202`）；`ui_smoke.mjs` 1288 行；config error 用例实数 **16** 条（`:1106-1121`）。
+- **`git diff --numstat`**：`REVIEW.md` 69/0、`VERIFICATION.md` 52/0、`rust/README.md` 38/0、`app.js` 124/0、`index.html` 20/0、`catalog.rs` 14/0、`domain.rs` 9/1、`graph_flow.rs` 3/2、`executor.rs` 966/4、`ui_smoke.mjs` 83/1，未跟踪 `p8_group_chat.rs` 1536 行；`cmp executor.rs verify-shell/executor.rs.p835.rev52.bak` 相同（111,468 B）。
+
+### NOTE（不阻塞）
+
+1. `executor.rs:1819-1822`：`let dec_bot = match self.bots.iter().find(…) { Some(b) => b, None => continue };` 在 `turns += 1`（`:1818`）与 `Fanout` 计费之后，若决策 bot 在运行中消失会推进 `turns` 却既不记 `ok` 也不记 `failed`——这是 `turns == ok + failed` 唯一还剩的破口。今天不可达（`decider_id` 在 `:1437` 经 `named_bot("decider", …)` 校验存在且 enabled，`self.bots` 在一次执行内不变），属潜在不一致；建议顺手改成 `None => { failed_turns += 1; warnings.push(…); continue; }`。
+2. `ok` 的口径已从「发言成员数」变成「成功完成的 turn 数（含决策 turn 与委派 turn）」：`rust/README.md:1571-1572` 已写明「a decider turn counts in `ok` when it ran and in `failed` when its dispatch failed」，`VERIFICATION.md:2132` 机制表也点了，但 `:2119` 只列了返回 JSON 键名；下游若把 `ok` 当「发言人数」会偏大（新测试 `ok=4` 即 3 成员 + 1 决策）。
+3. `tests/p8_group_chat.rs:4-5` 模块头仍写「when a `reviewerBotId` is set the round ends at the reviewer」——现在是「每成员各说一次、reviewer 收尾」，这句容易被读回旧的「到 reviewer 为止」语义；纯注释措辞，建议补半句「every member speaks once, the reviewer closes the round」。
+4. `executor.rs:1492-1505`：`leadBotId == reviewerBotId`（或 `reworkFrom == reviewerBotId`）时起点被 `remove` 后挪到队尾，lead 从「开场」变「收尾」；`NEXT:` 路由不受影响（`next_line_target` 只看当前发言者），但这一组合既无测试也无 warning，属配置怪例，留作观察。
+5. `executor.rs:1797-1802` + `:1524-1527`：auto 模式撞 `maxTurns` 会落两条 warning（`maxTurns=… before decider … could pick the next speaker` + `maxTurns=… reached before the group finished`）。既有行为、非本轮引入，记账与 `verdict = "max_turns"` 不受影响。
+
+### 结论
+
+**PASS WITH NOTES**（高 0 / 中 0 / 低 0；NOTE 5）——rev52 的 1 中 4 低全部闭合且逐条实测：`round_sequence` 改成「完整环 + reviewer 挪队尾」后中间 / 首位 reviewer 两场景都由新测试钉住（独立 F1 对照 2 红复现，断言值逐个对上）；`group_decide` 改为 `(Option<usize>, Option<String>)` 后 `turns == ok + failed` 在成员 / 委派 / 决策三条路径上成立、降级结果不再进缓存（独立 F2 对照 1 红复现）；context 改为 `## 群聊记录` 在前 + 上游截 1200 后，长上游不再挤掉最新 turn（独立 F3 对照 1 红复现）；UI 标签与 `syncGroupBots` 的文档顺序一致；`transcript` 端口三处文档与 `extract_port` 行为一致。全量 `0 / 35 / 1 / 23 / 13 / 4 / 26 / 13 / 32 / 13 / 0 / 0`、p8_group_chat 32 passed、smoke 256 passed、`cargo check -p musedesk-desktop` exit=0、文档生成器逐字一致、`VERIFICATION.md` / `rust/README.md` 全 CRLF、行号行数计数全部对上、`executor.rs` 与 rev52 备份字节相同（确认本轮未再动源码）。剩余 5 条 NOTE 都是观察项（决策 bot 缺失分支的潜在记账破口、`ok` 口径说明可再显式一句、测试模块头措辞、`lead == reviewer` 怪例、`maxTurns` 双 warning），不影响本轮结论。

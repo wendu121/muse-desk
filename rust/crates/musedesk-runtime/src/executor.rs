@@ -23,7 +23,7 @@ use crate::projects::role_salt;
 use musedesk_core::contract::{parse_output_contract, OutputContract};
 use musedesk_core::domain::{Bot, Id, NodeKind, Project, ProjectEvent, ProjectStatus};
 use musedesk_core::graph::{reduce_graph, Command, GraphInput, GraphState};
-use musedesk_core::prompt::{assemble_prompt, PromptCtx};
+use musedesk_core::prompt::{assemble_prompt, truncate_chars, PromptCtx, MAX_ARTIFACT_CHARS};
 use musedesk_core::store::{atomic_write, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -153,6 +153,12 @@ pub struct Executor {
 /// A `Subgraph` node may nest at most this many levels deep (A → B → C); a deeper or cyclic
 /// reference fails as a deterministic config error instead of recursing forever.
 const MAX_SUBGRAPH_DEPTH: u32 = 3;
+
+/// `group_chat`: OpenMausBot allows 3 rework rounds and its app refuses a 4th rework of the same
+/// request to the same checker — `maxReworks` is clamped to this ceiling.
+const MAX_GROUP_REWORKS: u32 = 4;
+/// `group_chat`: hard ceiling for `maxTurns` (every turn is one real dispatch).
+const MAX_GROUP_TURNS: u32 = 24;
 
 impl Executor {
     pub fn new(store: Store, project: Project, bots: Vec<Bot>) -> Self {
@@ -432,6 +438,7 @@ impl Executor {
                 }
             }
             NodeKind::BotPool => self.run_pool(node_id, inputs, attempt, runner),
+            NodeKind::GroupChat => self.run_group_chat(node_id, inputs, attempt, runner),
             NodeKind::Subgraph => self.run_subgraph(node_id, inputs, attempt, runner),
             _ => match self.build_request(node_id, kind, inputs, attempt) {
                 Ok(req) => runner
@@ -1307,6 +1314,686 @@ impl Executor {
         }))
     }
 
+    /// `GroupChat` (P8.35): OpenMausBot's group chat mapped onto the graph. Members speak in
+    /// turn over one shared transcript; the optional reviewer (`reviewerBotId`) checks each
+    /// round and answers with a `VERDICT:` line — `PASS` ends the group, `REWORK | <reason>`
+    /// starts another round from `reworkFrom` (at most `maxReworks`, hard ceiling 4). Routing:
+    /// an `@member` mention in a reply always picks the next speaker, `mode: "lead"` lets the
+    /// lead do the same with a `NEXT:` line, `mode: "auto"` asks `deciderBotId` (one extra
+    /// dispatch, fails open to round-robin) and anything else keeps the round-robin order. A
+    /// member can hand a side task to another bot with `DELEGATE: <bot> | <task>` — that bot
+    /// runs on a fresh thread (no group transcript) and its reply lands back in the transcript.
+    ///
+    /// Every turn is one dispatch: the node's own dispatch pays for turn 1 and `Fanout` pays
+    /// for each later turn (charged before the turn runs, so a mid-group failure cannot skip
+    /// the accounting). `maxTurns` (default 12, ceiling 24) bounds the whole node.
+    fn run_group_chat<R: NodeRunner>(
+        &mut self,
+        node_id: &str,
+        inputs: &BTreeMap<String, Value>,
+        attempt: u32,
+        runner: &R,
+    ) -> Result<Value, NodeFail> {
+        let node = self
+            .project
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
+        let cfg = &node.config;
+
+        // ---- members: deduped, unknown / disabled ones are reported in `skipped` ----
+        let raw_ids: Vec<String> = match cfg.get("botIds").or_else(|| cfg.get("bot_ids")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => {
+                let mut ids = Vec::with_capacity(a.len());
+                for v in a {
+                    match v.as_str() {
+                        Some(s) => ids.push(s.to_string()),
+                        None => {
+                            return Err(NodeFail::config(format!(
+                                "group_chat {node_id}: config.botIds must contain only bot id strings, got {v}"
+                            )))
+                        }
+                    }
+                }
+                ids
+            }
+            Some(other) => {
+                return Err(NodeFail::config(format!(
+                    "group_chat {node_id}: config.botIds must be an array of bot ids, got {other}"
+                )))
+            }
+        };
+        if raw_ids.is_empty() {
+            return Err(NodeFail::config(format!(
+                "group_chat {node_id}: config.botIds is required (no members)"
+            )));
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut skipped: Vec<Value> = Vec::new();
+        let mut member_ids: Vec<String> = Vec::new();
+        for id in raw_ids.iter().filter(|id| seen.insert((*id).clone())) {
+            match self.bots.iter().find(|b| &b.id == id) {
+                Some(b) if b.enabled => member_ids.push(id.clone()),
+                Some(_) => skipped.push(json!({ "botId": id, "reason": "disabled" })),
+                None => skipped.push(json!({ "botId": id, "reason": "unknown" })),
+            }
+        }
+        if member_ids.is_empty() {
+            return Err(NodeFail::config(format!(
+                "group_chat {node_id}: no runnable member ({} configured bot(s), all unknown or disabled)",
+                raw_ids.len()
+            )));
+        }
+
+        // ---- mode + named bots (all config errors are deterministic: no retry) ----
+        let mode_raw = cfg
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let mode = if mode_raw.is_empty() {
+            "round_robin".to_string()
+        } else {
+            mode_raw
+        };
+        if !matches!(mode.as_str(), "round_robin" | "lead" | "auto") {
+            return Err(NodeFail::config(format!(
+                "group_chat {node_id}: config.mode must be round_robin | lead | auto, got {mode:?}"
+            )));
+        }
+        let opt_id = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .find_map(|k| cfg.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let lead_id = match opt_id(&["leadBotId", "lead_bot_id"]) {
+            Some(id) if !member_ids.contains(&id) => {
+                return Err(NodeFail::config(format!(
+                    "group_chat {node_id}: leadBotId {id} is not a runnable member"
+                )))
+            }
+            Some(id) => id,
+            None => member_ids[0].clone(),
+        };
+        let named_bot = |role: &str, id: String| -> Result<String, NodeFail> {
+            match self.bots.iter().find(|b| b.id == id) {
+                Some(b) if b.enabled => Ok(id),
+                Some(_) => Err(NodeFail::config(format!(
+                    "group_chat {node_id}: {role} bot {id} is disabled"
+                ))),
+                None => Err(NodeFail::config(format!(
+                    "group_chat {node_id}: unknown {role} bot {id}"
+                ))),
+            }
+        };
+        let decider_id = match opt_id(&["deciderBotId", "decider_bot_id"]) {
+            Some(id) => Some(named_bot("decider", id)?),
+            None => None,
+        };
+        let reviewer_id = match opt_id(&["reviewerBotId", "reviewer_bot_id"]) {
+            Some(id) => Some(named_bot("reviewer", id)?),
+            None => None,
+        };
+        let rework_from = match opt_id(&["reworkFrom", "rework_from"]) {
+            Some(id) if !member_ids.contains(&id) => {
+                return Err(NodeFail::config(format!(
+                    "group_chat {node_id}: reworkFrom {id} is not a runnable member"
+                )))
+            }
+            Some(id) => id,
+            None => member_ids[0].clone(),
+        };
+        let max_reworks = cfg
+            .get("maxReworks")
+            .and_then(Value::as_u64)
+            .unwrap_or(3)
+            .min(MAX_GROUP_REWORKS as u64) as u32;
+        let max_turns = cfg
+            .get("maxTurns")
+            .and_then(Value::as_u64)
+            .unwrap_or(12)
+            .clamp(1, MAX_GROUP_TURNS as u64) as u32;
+        let delegate_ids: Vec<String> = match cfg.get("delegateBotIds").or_else(|| cfg.get("delegate_bot_ids")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => {
+                let mut ids = Vec::with_capacity(a.len());
+                for v in a {
+                    match v.as_str() {
+                        Some(s) => ids.push(s.to_string()),
+                        None => {
+                            return Err(NodeFail::config(format!(
+                                "group_chat {node_id}: config.delegateBotIds must contain only bot id strings, got {v}"
+                            )))
+                        }
+                    }
+                }
+                ids
+            }
+            Some(other) => {
+                return Err(NodeFail::config(format!(
+                    "group_chat {node_id}: config.delegateBotIds must be an array of bot ids, got {other}"
+                )))
+            }
+        };
+
+        let task_text = inputs.get("task").map(value_to_text).unwrap_or_default();
+        let ctx_text = inputs.get("context").map(value_to_text).unwrap_or_default();
+
+        // One round's speaker order: every member once, cyclically from `start`, with the
+        // reviewer moved to the tail so it always speaks last. (rev52: the old "stop at the
+        // reviewer" loop silently dropped every member behind a mid-list reviewer.)
+        let round_sequence = |start: &str| -> VecDeque<String> {
+            let n = member_ids.len();
+            let start_idx = member_ids.iter().position(|m| m == start).unwrap_or(0);
+            let mut q: VecDeque<String> = (0..n)
+                .map(|k| member_ids[(start_idx + k) % n].clone())
+                .collect();
+            if let Some(rv) = &reviewer_id {
+                if let Some(pos) = q.iter().position(|m| m == rv) {
+                    q.remove(pos);
+                }
+                q.push_back(rv.clone());
+            }
+            q
+        };
+
+        let mut transcript: Vec<Value> = Vec::new();
+        let mut delegations: Vec<Value> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut turns: u32 = 0;
+        let mut ok_turns: usize = 0;
+        let mut failed_turns: usize = 0;
+        let mut rounds: u32 = 1;
+        let mut reworks: u32 = 0;
+        let mut pending = round_sequence(if mode == "lead" { &lead_id } else { &member_ids[0] });
+
+        let verdict: String = loop {
+            let next_id = match pending.pop_front() {
+                Some(id) => id,
+                None => {
+                    break if reviewer_id.is_some() { "pass" } else { "no_reviewer" }.to_string();
+                }
+            };
+            if turns >= max_turns {
+                warnings.push(format!("maxTurns={max_turns} reached before the group finished"));
+                break "max_turns".to_string();
+            }
+            // cancel checkpoint: one turn is a full webview turn, so the group stops between turns
+            if self.poll_cancel() {
+                return Err(NodeFail::config(format!(
+                    "group_chat {node_id}: cancelled by user"
+                )));
+            }
+            if turns > 0 {
+                // every turn after the first is an extra dispatch beyond the one the reducer
+                // charged for this node — charged before the turn runs (pool F5)
+                let (st, _) = reduce_graph(
+                    &self.project.graph,
+                    &self.state,
+                    &GraphInput::Fanout {
+                        node_id: node_id.to_string(),
+                        extra: 1,
+                        now: self.now,
+                    },
+                );
+                self.state = st;
+            }
+            turns += 1;
+            let bot = match self.bots.iter().find(|b| b.id == next_id).cloned() {
+                Some(b) => b,
+                None => {
+                    return Err(NodeFail::config(format!(
+                        "group_chat {node_id}: unknown bot {next_id}"
+                    )))
+                }
+            };
+            let is_review = reviewer_id.as_deref() == Some(next_id.as_str());
+            let task = group_turn_task(&task_text, &bot, is_review, rounds, reworks);
+            let mut context = String::new();
+            // The group transcript goes first: `assemble_prompt` truncates the context artifact
+            // head-first at MAX_ARTIFACT_CHARS, so a long upstream context must never push the
+            // newest turns out of the window (rev52). The upstream text is capped on its own too.
+            if !transcript.is_empty() {
+                context.push_str("## 群聊记录\n");
+                context.push_str(&render_group_transcript(
+                    &transcript,
+                    MAX_ARTIFACT_CHARS.saturating_sub(240),
+                ));
+                context.push_str("\n\n");
+            }
+            if !ctx_text.trim().is_empty() {
+                context.push_str("## 上游输入\n");
+                context.push_str(&truncate_chars(ctx_text.trim(), 1200));
+                context.push('\n');
+            }
+            let tag = format!("r{rounds}-t{turns}-{next_id}");
+            let outcome = self.group_turn(
+                node_id,
+                &node.title,
+                &node.config,
+                &bot,
+                &tag,
+                &task,
+                &context,
+                attempt,
+                runner,
+            );
+            let mut entry = json!({
+                "round": rounds,
+                "botId": next_id,
+                "name": bot.name,
+                "role": bot.role,
+                "kind": if is_review { "review" } else { "work" },
+                "status": "done",
+                "text": "",
+            });
+            let text: String;
+            match outcome {
+                Ok(t) => {
+                    ok_turns += 1;
+                    text = t;
+                    entry["text"] = json!(text);
+                    self.record_event_bot(
+                        "node.group_turn",
+                        Some(node_id.to_string()),
+                        Some(next_id.clone()),
+                        Some(format!("round {rounds} · done ({} chars)", text.chars().count())),
+                    )?;
+                }
+                Err(e) => {
+                    failed_turns += 1;
+                    text = String::new();
+                    entry["status"] = json!("failed");
+                    entry["error"] = json!(e);
+                    self.record_event_bot(
+                        "node.group_turn",
+                        Some(node_id.to_string()),
+                        Some(next_id.clone()),
+                        Some(format!("round {rounds} · failed: {e}")),
+                    )?;
+                }
+            }
+
+            // ---- reviewer: the Checker gate (OpenMausBot's Nib/Vera) ----
+            if is_review {
+                let (v, reason) = parse_verdict(&text);
+                match v {
+                    "pass" => {
+                        entry["verdict"] = json!("pass");
+                        transcript.push(entry);
+                        break "pass".to_string();
+                    }
+                    "rework" => {
+                        entry["verdict"] = json!("rework");
+                        if !reason.is_empty() {
+                            entry["reason"] = json!(reason);
+                        }
+                        transcript.push(entry);
+                        reworks += 1;
+                        if reworks > max_reworks {
+                            warnings.push(format!(
+                                "reviewer still asked for rework after {max_reworks} rework round(s)"
+                            ));
+                            break "rounds_exhausted".to_string();
+                        }
+                        rounds += 1;
+                        pending = round_sequence(&rework_from);
+                        continue;
+                    }
+                    _ => {
+                        // fails open (OpenMausBot: the Checker answers "pass" only when it found
+                        // nothing; a review that names no verdict must not trap the group)
+                        entry["verdict"] = json!("pass");
+                        transcript.push(entry);
+                        warnings.push(format!(
+                            "reviewer {next_id} gave no VERDICT line in round {rounds}; treated as pass"
+                        ));
+                        break "pass".to_string();
+                    }
+                }
+            }
+            transcript.push(entry);
+
+            // ---- delegation: hand a side task to another bot on a fresh thread ----
+            if let Some((target_raw, dtask)) = parse_delegate(&text) {
+                let target = self
+                    .bots
+                    .iter()
+                    .find(|b| {
+                        b.id == target_raw
+                            || b.name == target_raw
+                            || b.name.eq_ignore_ascii_case(&target_raw)
+                    })
+                    .cloned();
+                let why: Option<String> = match &target {
+                    None => Some(format!("unknown bot {target_raw}")),
+                    Some(t) if !t.enabled => Some(format!("bot {} is disabled", t.id)),
+                    Some(t) if !delegate_ids.is_empty() && !delegate_ids.contains(&t.id) => {
+                        Some(format!("bot {} is not in delegateBotIds", t.id))
+                    }
+                    Some(_) if turns >= max_turns => Some(format!("maxTurns={max_turns} reached")),
+                    Some(_) => None,
+                };
+                match (target, why) {
+                    (Some(t), None) => {
+                        if self.poll_cancel() {
+                            return Err(NodeFail::config(format!(
+                                "group_chat {node_id}: cancelled by user"
+                            )));
+                        }
+                        let (st, _) = reduce_graph(
+                            &self.project.graph,
+                            &self.state,
+                            &GraphInput::Fanout {
+                                node_id: node_id.to_string(),
+                                extra: 1,
+                                now: self.now,
+                            },
+                        );
+                        self.state = st;
+                        turns += 1;
+                        // fresh thread: only the delegated task, no group transcript
+                        let dtask_full = format!(
+                            "[群聊委派] 群成员「{}」把这件事交给你，独立完成后直接给结果：\n{}",
+                            bot.name, dtask
+                        );
+                        let dtag = format!("r{rounds}-t{turns}-del-{}", t.id);
+                        let dout = self.group_turn(
+                            node_id,
+                            &node.title,
+                            &node.config,
+                            &t,
+                            &dtag,
+                            &dtask_full,
+                            "",
+                            attempt,
+                            runner,
+                        );
+                        let mut dentry = json!({
+                            "round": rounds,
+                            "botId": t.id,
+                            "name": t.name,
+                            "role": t.role,
+                            "kind": "delegate",
+                            "delegatedBy": next_id,
+                            "status": "done",
+                            "text": "",
+                        });
+                        let dstatus = match dout {
+                            Ok(dt) => {
+                                ok_turns += 1;
+                                dentry["text"] = json!(dt);
+                                self.record_event_bot(
+                                    "node.group_delegate",
+                                    Some(node_id.to_string()),
+                                    Some(t.id.clone()),
+                                    Some(format!("from {next_id}: done ({} chars)", dt.chars().count())),
+                                )?;
+                                "done"
+                            }
+                            Err(e) => {
+                                failed_turns += 1;
+                                dentry["status"] = json!("failed");
+                                dentry["error"] = json!(e);
+                                self.record_event_bot(
+                                    "node.group_delegate",
+                                    Some(node_id.to_string()),
+                                    Some(t.id.clone()),
+                                    Some(format!("from {next_id}: failed: {e}")),
+                                )?;
+                                "failed"
+                            }
+                        };
+                        transcript.push(dentry);
+                        delegations.push(json!({
+                            "round": rounds,
+                            "by": next_id,
+                            "to": t.id,
+                            "status": dstatus,
+                        }));
+                    }
+                    (_, why) => {
+                        let why = why.unwrap_or_else(|| "cannot delegate".to_string());
+                        warnings.push(format!("delegate from {next_id} skipped: {why}"));
+                        self.record_event_bot(
+                            "node.group_delegate",
+                            Some(node_id.to_string()),
+                            Some(next_id.clone()),
+                            Some(format!("skipped: {why}")),
+                        )?;
+                    }
+                }
+            }
+
+            // ---- responder routing: @mention > lead NEXT > auto decider > round-robin ----
+            // a failed turn has no text to route on; an explicit `@mention` / lead `NEXT:` may
+            // also re-open a drained ring (OpenMausBot: the mentioned bot answers either way)
+            if text.is_empty() {
+                continue;
+            }
+            let routed = mention_target(&text, &next_id, &member_ids, &self.bots).or_else(|| {
+                if mode == "lead" && next_id == lead_id {
+                    next_line_target(&text, &next_id, &member_ids, &self.bots)
+                } else {
+                    None
+                }
+            });
+            if let Some(target) = routed {
+                if let Some(pos) = pending.iter().position(|m| m == &target) {
+                    pending.remove(pos);
+                }
+                pending.push_front(target);
+                continue;
+            }
+            if mode == "auto" && !pending.is_empty() {
+                if let Some(dec) = decider_id.clone() {
+                    if turns >= max_turns {
+                        warnings.push(format!(
+                            "maxTurns={max_turns} reached before decider {dec} could pick the next speaker"
+                        ));
+                        continue;
+                    }
+                    if self.poll_cancel() {
+                        return Err(NodeFail::config(format!(
+                            "group_chat {node_id}: cancelled by user"
+                        )));
+                    }
+                    let (st, _) = reduce_graph(
+                        &self.project.graph,
+                        &self.state,
+                        &GraphInput::Fanout {
+                            node_id: node_id.to_string(),
+                            extra: 1,
+                            now: self.now,
+                        },
+                    );
+                    self.state = st;
+                    turns += 1;
+                    let dec_bot = match self.bots.iter().find(|b| b.id == dec).cloned() {
+                        Some(b) => b,
+                        None => continue,
+                    };
+                    let (choice, dec_err) = self.group_decide(
+                        node_id, &node, &dec_bot, &task_text, &next_id, &pending, rounds, turns,
+                        attempt, runner,
+                    );
+                    if let Some(err) = dec_err {
+                        failed_turns += 1;
+                        warnings.push(format!(
+                            "decider {dec} turn failed: {err}; fell back to round-robin"
+                        ));
+                        self.record_event_bot(
+                            "node.group_decider",
+                            Some(node_id.to_string()),
+                            Some(dec.clone()),
+                            Some(format!("turn failed: {err}; fell back to round-robin")),
+                        )?;
+                        continue;
+                    }
+                    // the decider turn itself completed: `turns == ok + failed` stays exact
+                    ok_turns += 1;
+                    match choice {
+                        Some(idx) if idx >= 1 && idx <= pending.len() => {
+                            let picked = pending.remove(idx - 1).unwrap();
+                            pending.push_front(picked);
+                            self.record_event_bot(
+                                "node.group_decider",
+                                Some(node_id.to_string()),
+                                Some(dec.clone()),
+                                Some(format!("picked #{idx}")),
+                            )?;
+                        }
+                        Some(_) => {
+                            // the "several members" option: keep the round-robin order
+                            self.record_event_bot(
+                                "node.group_decider",
+                                Some(node_id.to_string()),
+                                Some(dec.clone()),
+                                Some("picked all remaining members".to_string()),
+                            )?;
+                        }
+                        None => {
+                            warnings.push(format!(
+                                "decider {dec} gave no usable choice; fell back to round-robin"
+                            ));
+                            self.record_event_bot(
+                                "node.group_decider",
+                                Some(node_id.to_string()),
+                                Some(dec.clone()),
+                                Some("no usable choice; fell back to round-robin".to_string()),
+                            )?;
+                        }
+                    }
+                }
+            }
+        };
+
+        if ok_turns == 0 {
+            return Err(NodeFail::retryable(format!(
+                "group_chat {node_id}: all {failed_turns} turn(s) failed{}",
+                if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", warnings.join("; "))
+                }
+            )));
+        }
+        let out = render_group_transcript(&transcript, usize::MAX);
+        Ok(json!({
+            "out": out,
+            "verdict": verdict,
+            "rounds": rounds,
+            "reworks": reworks,
+            "turns": turns,
+            "ok": ok_turns,
+            "failed": failed_turns,
+            "transcript": transcript,
+            "delegations": delegations,
+            "skipped": skipped,
+            "warnings": warnings,
+        }))
+    }
+
+    /// One group-chat turn: assembles the layered prompt for `bot` with `task` / `context`, runs
+    /// it and writes the tagged artifact (`{node}-{tag}-{attempt}.md`). `Err` = failed turn
+    /// (runner error or an empty reply) — the group records it and moves on, like `bot_pool`.
+    #[allow(clippy::too_many_arguments)]
+    fn group_turn<R: NodeRunner>(
+        &mut self,
+        node_id: &str,
+        title: &str,
+        config: &Value,
+        bot: &Bot,
+        tag: &str,
+        task: &str,
+        context: &str,
+        attempt: u32,
+        runner: &R,
+    ) -> Result<String, String> {
+        let mut tin: BTreeMap<String, Value> = BTreeMap::new();
+        tin.insert("task".to_string(), Value::String(task.to_string()));
+        tin.insert("context".to_string(), Value::String(context.to_string()));
+        let req = self.chat_request_for(node_id, title, config, &tin, attempt, bot);
+        let out = runner.run(&req)?;
+        let value = self.finalize_reply(node_id, Some(tag), attempt, out)?;
+        let body = value.get("out").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let raw = value.get("raw").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let text = if body.is_empty() { raw } else { body };
+        if text.is_empty() {
+            return Err("empty reply".to_string());
+        }
+        Ok(text)
+    }
+
+    /// OpenMausBot's Auto responder mapped onto a muse bot: ask `decider` which of the `pending`
+    /// members speaks next. Returns the 1-based choice (`pending.len() + 1` = "several members",
+    /// keep the order) or `None` when the reply is unusable — the caller then fails open to the
+    /// round-robin order. The second element is the turn error when the decider dispatch itself
+    /// failed (rev52: the caller counts that as a failed turn instead of a clean fallback).
+    /// Costs one dispatch (the caller charges it before calling).
+    #[allow(clippy::too_many_arguments)]
+    fn group_decide<R: NodeRunner>(
+        &mut self,
+        node_id: &str,
+        node: &musedesk_core::domain::Node,
+        decider: &Bot,
+        task: &str,
+        speaker: &str,
+        pending: &VecDeque<String>,
+        round: u32,
+        turns: u32,
+        attempt: u32,
+        runner: &R,
+    ) -> (Option<usize>, Option<String>) {
+        let names: Vec<(String, String)> = pending
+            .iter()
+            .map(|id| {
+                let b = self.bots.iter().find(|b| &b.id == id);
+                (
+                    b.map(|b| b.name.clone()).unwrap_or_else(|| id.clone()),
+                    b.map(|b| format!("{:?}", b.role).to_lowercase()).unwrap_or_default(),
+                )
+            })
+            .collect();
+        let mut prompt = String::from("你是群聊主持人，只负责点名下一位发言者。\n");
+        if !task.trim().is_empty() {
+            prompt.push_str(&format!("任务：{}\n", truncate_chars(task.trim(), 400)));
+        }
+        prompt.push_str(&format!("刚才发言的是：{speaker}\n"));
+        prompt.push_str("接下来可以发言的成员：\n");
+        for (i, (name, role)) in names.iter().enumerate() {
+            prompt.push_str(&format!("{}. {}（{role}）\n", i + 1, name));
+        }
+        prompt.push_str(&format!("{}. 全部按顺序发言\n", names.len() + 1));
+        prompt.push_str(&format!(
+            "只回复一个编号（1 到 {} 之间的整数），不要解释。",
+            names.len() + 1
+        ));
+        let tag = format!("r{round}-t{turns}-dec-{}", decider.id);
+        let text = match self.group_turn(
+            node_id,
+            &node.title,
+            &node.config,
+            decider,
+            &tag,
+            &prompt,
+            "",
+            attempt,
+            runner,
+        ) {
+            Ok(t) => t,
+            Err(e) => return (None, Some(e)),
+        };
+        (parse_choice(&text, names.len() + 1), None)
+    }
+
     fn build_request(
         &self,
         node_id: &str,
@@ -1668,10 +2355,11 @@ fn parse_choice(body: &str, n: usize) -> Option<usize> {
     }
 }
 
-/// `false` for a `bot_pool` that lost workers: that output is degraded, not deterministic, so it
-/// must not be cached (a rerun has to retry the missing bot instead of replaying the partial result).
+/// `false` for a `bot_pool` / `group_chat` that lost turns: that output is degraded, not
+/// deterministic, so it must not be cached (a rerun has to retry the missing bot instead of
+/// replaying the partial result).
 fn cacheable(kind: NodeKind, value: &Value) -> bool {
-    if kind != NodeKind::BotPool {
+    if kind != NodeKind::BotPool && kind != NodeKind::GroupChat {
         return true;
     }
     value.get("failed").and_then(Value::as_u64).unwrap_or(0) == 0
@@ -1752,4 +2440,278 @@ fn split_keywords(criteria: &str) -> Vec<String> {
         }
     }
     keys
+}
+
+// ---------------------------------------------------------------------------
+// P8.35: group_chat helpers (transcript rendering, VERDICT / DELEGATE / mention parsing)
+// ---------------------------------------------------------------------------
+
+/// Renders the group-chat transcript: one `## 第N轮 · 名字（角色）…` block per turn. Used both as
+/// the prompt's upstream slot (tail-capped so the newest turns survive `assemble_prompt`'s own
+/// head truncation) and as the node's `out` text (uncapped: `max_chars = usize::MAX`).
+fn render_group_transcript(transcript: &[Value], max_chars: usize) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(transcript.len());
+    for t in transcript {
+        let round = t.get("round").and_then(Value::as_u64).unwrap_or(1);
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+        let role = t.get("role").and_then(Value::as_str).unwrap_or("");
+        let kind = t.get("kind").and_then(Value::as_str).unwrap_or("work");
+        let status = t.get("status").and_then(Value::as_str).unwrap_or("done");
+        let mut head = format!("## 第{round}轮 · {name}（{role}）");
+        match kind {
+            "review" => {
+                head.push_str(" · 审核");
+                if let Some(v) = t.get("verdict").and_then(Value::as_str) {
+                    head.push_str(&format!(" · VERDICT: {v}"));
+                }
+            }
+            "delegate" => {
+                head.push_str(&format!(
+                    " · 委派自 {}",
+                    t.get("delegatedBy").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            _ => {}
+        }
+        let body = if status == "failed" {
+            head.push_str(" · 失败");
+            format!(
+                "（未回复：{}）",
+                t.get("error").and_then(Value::as_str).unwrap_or("")
+            )
+        } else {
+            t.get("text").and_then(Value::as_str).unwrap_or("").to_string()
+        };
+        parts.push(format!("{head}\n{body}"));
+    }
+    tail_chars(&parts.join("\n\n"), max_chars)
+}
+
+/// Keeps the last `max` chars of `s` (with a visible marker when something was cut). The
+/// transcript prompt slot needs the *newest* turns; `truncate_chars` keeps the head instead.
+fn tail_chars(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let skip = n - max;
+    let cut: String = s.chars().skip(skip).collect();
+    format!("…（前文省略 {skip} 字）\n{cut}")
+}
+
+/// `Some(rest)` when `s` starts with `prefix` ignoring ASCII case. The prefix is ASCII, so a
+/// match can never split a multi-byte UTF-8 char.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Leading decoration a chat bot may put in front of a control line (`- `, `**`, `> `, `### `).
+fn strip_line_decor(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`' | '>' | '-' | '#'))
+}
+
+/// Last `VERDICT:` line of a reviewer reply → `("pass" | "rework" | "none", reason)`.
+/// `VERDICT: PASS` / `VERDICT: REWORK | <reason>`; case-insensitive, full-width colon and the
+/// Chinese aliases 通过 / 打回 / 返工 accepted. A line with an unknown verdict word is ignored
+/// (the last *recognised* verdict wins).
+fn parse_verdict(text: &str) -> (&'static str, String) {
+    let mut out: (&'static str, String) = ("none", String::new());
+    for line in text.lines() {
+        let l = strip_line_decor(line.trim_end());
+        let Some(rest) = strip_prefix_ci(l, "verdict") else {
+            continue;
+        };
+        let rest = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '：' | '*' | '`' | '|' | '｜')
+        });
+        let token: String = rest
+            .chars()
+            .take_while(|c| {
+                !c.is_whitespace()
+                    && !matches!(
+                        c,
+                        '|' | '｜' | ',' | '，' | ';' | '；' | ':' | '：' | '*' | '`' | '。' | '！' | '!' | '.'
+                    )
+            })
+            .collect();
+        let after: String = rest.chars().skip(token.chars().count()).collect();
+        let key = token.to_lowercase();
+        let reason = after
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '|' | '｜' | ':' | '：' | '-' | '*' | '`' | '—')
+            })
+            .trim()
+            .to_string();
+        match key.as_str() {
+            "pass" | "ok" | "通过" => out = ("pass", String::new()),
+            "rework" | "revise" | "打回" | "返工" => out = ("rework", reason),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Last `DELEGATE: <botId|name> | <task>` line of a member reply → `(target, task)`.
+fn parse_delegate(text: &str) -> Option<(String, String)> {
+    let mut out: Option<(String, String)> = None;
+    for line in text.lines() {
+        let l = strip_line_decor(line.trim_end());
+        let Some(rest) = strip_prefix_ci(l, "delegate") else {
+            continue;
+        };
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '*' | '`'));
+        let mut parts = rest.splitn(2, |c: char| matches!(c, '|' | '｜' | ':' | '：'));
+        let target = parts
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('@')
+            .trim_matches(|c: char| matches!(c, '*' | '`'))
+            .trim()
+            .to_string();
+        let task = parts.next().unwrap_or("").trim().to_string();
+        if !target.is_empty() && !task.is_empty() {
+            out = Some((target, task));
+        }
+    }
+    out
+}
+
+/// Resolves a member named by a mention / `NEXT:` word: exact member id, or the longest member
+/// name the word starts with. The speaker itself never matches.
+fn member_by_name(word: &str, speaker: &str, member_ids: &[String], bots: &[Bot]) -> Option<String> {
+    if word.is_empty() {
+        return None;
+    }
+    for id in member_ids {
+        if id == speaker {
+            continue;
+        }
+        if word == *id {
+            return Some(id.clone());
+        }
+    }
+    let mut best: Option<(usize, String)> = None;
+    for id in member_ids {
+        if id == speaker {
+            continue;
+        }
+        let name = bots
+            .iter()
+            .find(|b| &b.id == id)
+            .map(|b| b.name.trim().to_string())
+            .unwrap_or_default();
+        if !name.is_empty() && word.starts_with(&name) {
+            let n = name.chars().count();
+            if best.as_ref().map(|(len, _)| n > *len).unwrap_or(true) {
+                best = Some((n, id.clone()));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// First `@mention` of another member in a reply (`@策划` / `@bot-1a2…`), matched by member name
+/// or member id. Returns the member id.
+fn mention_target(text: &str, speaker: &str, member_ids: &[String], bots: &[Bot]) -> Option<String> {
+    for (i, _) in text.match_indices('@') {
+        let rest = &text[i + 1..];
+        let word: String = rest
+            .chars()
+            .take_while(|c| {
+                !c.is_whitespace()
+                    && !matches!(
+                        c,
+                        '，' | '。'
+                            | ','
+                            | '.'
+                            | ':'
+                            | '：'
+                            | '；'
+                            | ';'
+                            | '!'
+                            | '！'
+                            | '?'
+                            | '？'
+                            | ')'
+                            | '）'
+                            | '('
+                            | '（'
+                            | ']'
+                            | '】'
+                            | '、'
+                            | '|'
+                            | '｜'
+                    )
+            })
+            .collect();
+        if let Some(id) = member_by_name(&word, speaker, member_ids, bots) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Last `NEXT: <member>` line of a lead's reply (lead mode). Same matching rules as a mention.
+fn next_line_target(text: &str, speaker: &str, member_ids: &[String], bots: &[Bot]) -> Option<String> {
+    let mut out: Option<String> = None;
+    for line in text.lines() {
+        let l = strip_line_decor(line.trim_end());
+        let Some(rest) = strip_prefix_ci(l, "next") else {
+            continue;
+        };
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '*' | '`' | '|' | '｜'))
+            .trim()
+            .trim_start_matches('@');
+        let word: String = rest
+            .chars()
+            .take_while(|c| {
+                !c.is_whitespace()
+                    && !matches!(
+                        c,
+                        '，' | '。' | ',' | '.' | ':' | '：' | '；' | ';' | '!' | '！' | '?' | '？' | '|' | '｜' | ')' | '）'
+                    )
+            })
+            .collect();
+        if let Some(id) = member_by_name(&word, speaker, member_ids, bots) {
+            out = Some(id);
+        }
+    }
+    out
+}
+
+/// Per-turn task brief for a `group_chat` member: the node's task, its own part in the round,
+/// the rework note when a reviewer sent the group back, and the optional routing / delegation
+/// control lines (work turns only — the reviewer gets the `VERDICT:` instruction instead).
+fn group_turn_task(task: &str, bot: &Bot, is_review: bool, round: u32, reworks: u32) -> String {
+    let mut out = String::new();
+    let base = task.trim();
+    if !base.is_empty() {
+        out.push_str(base);
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!("[群聊 · 第 {round} 轮] 你是群成员「{}」。", bot.name));
+    if reworks > 0 {
+        out.push_str("上一轮审核打了回来，请按群聊记录里的审核意见修改你的部分。");
+    }
+    if is_review {
+        out.push_str(
+            "本轮由你审核：逐条检查其他成员的产出（改动的事实 / 新增的细节 / 漏掉的指令 / 回归），\n\
+             最后单独一行给出结论：\n\
+             VERDICT: PASS\n\
+             或\n\
+             VERDICT: REWORK | <具体修改点>",
+        );
+    } else {
+        out.push_str("只输出你这一棒的产出，不要重复别人的内容。");
+        out.push_str("\n如需指定下一位发言者，可写 @成员名。");
+        out.push_str("\n如需群外 Bot 帮忙，另起一行写 DELEGATE: <Bot 名或 ID> | <任务>（可选）。");
+    }
+    out
 }
