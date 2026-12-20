@@ -1128,6 +1128,18 @@ const TEST_SRC = String.raw`
   const sf = await dragPort(portBtn("video", "video", "out"), portBtn("video", "refImages", "in"));
   ok("P8.36: dropping on the same node is rejected (不能连自己)", sf.bad && updCalls().length === nUpd && $("wb-edit-error").textContent.indexOf("不能连自己") >= 0, $("wb-edit-error").textContent);
 
+  // 4b) the click flow rejects a self-loop with the same wording (rev55 NOTE 1)
+  nUpd = updCalls().length;
+  portBtn("video", "video", "out").click();
+  await sleep(20);
+  const linkArmed = !!(wb.linkFrom && wb.linkFrom.node === "video" && wb.linkFrom.port === "video");
+  portBtn("video", "refImages", "in").click();
+  await sleep(60);
+  ok("P8.36: clicking a node's own input port is rejected too (不能连自己)", linkArmed && updCalls().length === nUpd && $("wb-edit-error").textContent.indexOf("不能连自己") >= 0, linkArmed + " / " + $("wb-edit-error").textContent);
+  wb.editError = "";
+  renderProject();
+  await sleep(20);
+
   // 5) valid out -> in (video.video json -> compose.clips json)
   nUpd = updCalls().length;
   const gd = await dragPort(portBtn("video", "video", "out"), portBtn("compose", "clips", "in"));
@@ -1187,6 +1199,30 @@ const TEST_SRC = String.raw`
   await sleep(40);
   ok("P8.36: Escape cancels an in-flight port drag", ghostEsc && wb.drag === null && $("wb-ghost").classList.contains("hidden") && updCalls().length === nUpd && !document.body.classList.contains("port-dragging"), ghostEsc + " / " + wb.drag);
 
+  // 8b) the click the browser fires right after a drag is swallowed (mutePortClick) — rev55 NOTE 7
+  const pm = portBtn("video", "video", "out");
+  const pmr = pm.getBoundingClientRect();
+  const pcx = pmr.left + pmr.width / 2;
+  const pcy = pmr.top + pmr.height / 2;
+  pm.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: pcx, clientY: pcy, pointerId: 11 }));
+  await sleep(10);
+  window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: pcx + 30, clientY: pcy + 30, pointerId: 11 }));
+  await sleep(10);
+  window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: pcx + 30, clientY: pcy + 30, pointerId: 11 }));
+  // same task as pointerup: the synthetic click a real browser emits next must be ignored
+  portBtn("video", "video", "out").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  const mutedNow = wb.portClickMuted === true;
+  await sleep(30);
+  const afterMute = wb.linkFrom;
+  portBtn("video", "video", "out").click();
+  await sleep(20);
+  const armedAfterMute = !!(wb.linkFrom && wb.linkFrom.node === "video" && wb.linkFrom.port === "video");
+  wb.linkFrom = null;
+  wb.editError = "";
+  renderProject();
+  await sleep(20);
+  ok("P8.36: the click that follows a drag is muted, the next click links", mutedNow && afterMute === null && armedAfterMute, mutedNow + " / " + JSON.stringify(afterMute) + " / " + armedAfterMute);
+
   // 9) dragging a port never moves the card itself (the canvas geometry stays put)
   ok("P8.36: port drags left every card exactly where it was", (() => {
     const c = document.querySelector('.node-card[data-node-id="video"]');
@@ -1212,11 +1248,27 @@ const TEST_SRC = String.raw`
   const bar3 = document.querySelector('.node-card[data-node-id="video"] .node-progress-bar');
   const txt3 = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
   ok("P8.36: an interrupted task shows the status without a percentage", !!bar3 && bar3.style.width === "0%" && !!txt3 && txt3.textContent === "interrupted", (bar3 && bar3.style.width) + " / " + (txt3 && txt3.textContent));
-  ok("P8.36: compose cards carry no progress bar", !document.querySelector('.node-card[data-node-id="compose"] .node-progress'));
-  wb.events.push({ id: "ev-vid-4", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "compose", botId: null, text: "composed c-compose-1.mp4 (1080x1920, cover)" });
+  ok("P8.36: (invariant) only video_generate cards render a progress bar, so compose has none", !document.querySelector('.node-card[data-node-id="compose"] .node-progress'));
+  // rev55 NOTE 4: keywords beat the percentage regex, and a submit-busy event is its own state
+  wb.events.push({ id: "ev-vid-3b", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "video", botId: "bot-1", text: "vt-1a2b3c4d submit busy, retrying: site overloaded (503)" });
   renderProject();
   await sleep(20);
-  ok("P8.36: a composed task renders no bar either (only video_generate shows one)", !document.querySelector('.node-card[data-node-id="compose"] .node-progress'));
+  const barBusy = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
+  ok("P8.36: a submit-busy event shows busy instead of falling back to an older event", !!barBusy && barBusy.textContent === "busy", barBusy && barBusy.textContent);
+  wb.events.push({ id: "ev-vid-3d", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "video", botId: "bot-1", text: "vt-1a2b3c4d cancelled 40%" });
+  renderProject();
+  await sleep(20);
+  const barCan = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
+  ok("P8.36: a cancelled tick shows the cancelled status without a percentage", !!barCan && barCan.textContent === "cancelled", barCan && barCan.textContent);
+  wb.events.push({ id: "ev-vid-3c", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "video", botId: "bot-1", text: "vt-1a2b3c4d failed: config: ffmpeg exited with 30%" });
+  renderProject();
+  await sleep(20);
+  const barFail = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
+  ok("P8.36: a failed text ending in a percent is not read as a progress tick", !!barFail && barFail.textContent === "failed", barFail && barFail.textContent);  wb.events.push({ id: "ev-vid-4", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "compose", botId: null, text: "composed c-compose-1.mp4 (1080x1920, cover)" });
+  renderProject();
+  await sleep(20);
+  const vidTxtAfterCompose = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
+  ok("P8.36: a compose event renders no bar on the compose card and never bleeds into the video_generate bar", !document.querySelector('.node-card[data-node-id="compose"] .node-progress') && !!vidTxtAfterCompose && vidTxtAfterCompose.textContent === "failed", vidTxtAfterCompose && vidTxtAfterCompose.textContent);
 
   // ---- video output text on the card (file name instead of a raw JSON blob)
   wb.graphState = { projectId: vpId, runs: {} };

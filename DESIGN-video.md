@@ -31,7 +31,7 @@
 | `api/`（routes · validation · auth · SSE） | `POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/media/{file}` | 图节点 `video_generate`（一次 `run` 内完成 submit+poll+download）；Tauri 命令 `video_tasks` / `video_cancel`；项目事件 `node.video_task` 顶替 SSE（`bot_cmds.rs::emit_report` 已有事件流） |
 | `services/` Gateway | 选号、failover、busy 重试 | executor 的 `run_video`：选号 = 节点 `config.botId` → `bot.accountId`；过载重试 `busyRetries` |
 | `services/` TaskManager | 后台任务表、progress、重启后标 `interrupted` | 新增 `musedesk-runtime/src/video.rs`：`VideoTaskStore`（`projects/<id>/video/tasks.json`）+ `recover_interrupted()` |
-| `accounts/` | 池：lru/round_robin/affinity、并发上限、失败冷却、续期 | 现有 `bots.rs` / `account.rs` + `account_turn_lock`（`bot_cmds.rs:1000`）；视频节点按 botId 绑号，不新建池 |
+| `accounts/` | 池：lru/round_robin/affinity、并发上限、失败冷却、续期 | 现有 `bots.rs` / `account.rs` + `account_turn_lock`（`bot_cmds.rs:1034`）；视频节点按 botId 绑号，不新建池 |
 | `core/` | 模型别名、prompt 转换、媒体存储 | `catalog.rs` 的 `default_config`；`store.rs` 新增二进制 artifact 写读 |
 | `drivers/` | `MuseDriver`：mock / browser(CDP) / http | 新 trait `VideoDriver`：`MockVideoDriver`（runtime 内，测试）/ `WebviewVideoDriver`（desktop，`eval_value` 驱动现有账号 webview，`theater_cmds.rs:36`）/ `HttpVideoDriver` 预留 |
 | `upstream/` | muse.ai URL、cookie 名、session API | 新文件 `apps/desktop/src/video_site.rs`：全部选择器 / URL / JS 片段集中一处（站点改版只改这一个文件，带 `SITE_SCRIPT_VERSION`） |
@@ -62,7 +62,7 @@ outputs: video: Json（任务快照 {taskId,status,progress,url,file,width,heigh
          file: Text（artifact 文件名，如 video-vt-3f9a1c2b-1.mp4 = artifacts/<nodeId>-<taskId>-<attempt>.mp4）
 ```
 
-`catalog.rs` 的 `default_config`（9 键 + 3 扩展）：
+`catalog.rs` 的 `default_config`（9 键）：
 
 ```json
 {
@@ -357,7 +357,7 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 1. **「不变形」的所指**：本设计按「两者都保」写 —— (a) 画布连线/节点几何不变形（端口锚点、拖线不动卡片）；(b) 视频画幅 9:16 / 16:9 不拉伸（`object-fit: contain` + ffmpeg `force_original_aspect_ratio`）。若你指的是画面内容（如人物比例）或别的，请指出。
 2. **视频从哪来、先做哪期**：`video_generate` 走站点异步任务（muse2api 同款：提交 → 轮询 → 下载 mp4 落 artifacts），`video_compose` 走本地 ffmpeg 合成；还是两者都做。M1 拖拽连线无论如何都先做（它不依赖视频来源）。
 
-## 8. v0.1 → 实现偏差（P8.36 落地后回填）
+## 10. v0.1 → 实现偏差（P8.36 落地后回填）
 
 - 校验范围以代码为准：`timeoutSec` 1..=1800、`pollMs` 1..=60000、`busyRetries` 0..=5、`maxRefImages` ≤ 4（默认 3）；UI 的 `clampCfgNum` 同范围，空串删键让 executor 默认值生效。
 - `video_compose` 没有 `transitionSec`：`filter_complex` 里逐段 fit 后直接 `concat=n=N:v=1:a=0`，单段用 `[v0]null[vout]`；音频只做 `-map {i}:a? -c:a aac -shortest`。
@@ -365,3 +365,12 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 - 产物名 `artifacts/<safe(nodeId)>-<safe(taskId)>-<attempt>.mp4`（`Store::write_artifact_bytes`）。
 - 预览走 `project_artifact_media`（base64，`MAX_MEDIA_BYTES = 8 MB`）+ Blob URL；超过 8 MB 只 `alert`，设计里提到的 asset protocol 兜底尚未实现。
 - `compose_clips` 额外接受**裸字符串**（`InputText` / `file` 端口直接接进来的单个 clip 名）；以 `[` / `{` 开头且能 `serde_json::from_str` 的仍按 JSON 递归。
+
+## 11. rev55 修订（rev54 的 7 条 NOTE）
+
+- **自连**：`edgeVerdict` 加 `from.node === to.node → "不能连自己"`，点选路径与拖拽路径共用同一句文案（`dragVerdict` 不再重复判定）。
+- **poll 终态**：轮询快照若已是 `cancelled` / `interrupted`，立即按 `VideoError::Config` 失败（不重试），不再空转到 `timeoutSec`；循环末尾的 sleep 改为 `!task.status.is_terminal()` 才睡。
+- **submit busy 退避受 deadline 约束**：submit 循环顶部检查 `Instant::now() >= deadline`，busy 等待 `min(backoff, remaining)`；超时走与 poll 循环同一个 `video_timeout` 助手（Cancel 远端 + 行标 `timeout after Ns` + 事件 + retryable）。
+- **`videoProgressOf`**：关键字分支先于百分比正则（`failed: … 30%` 不再被当成进度），正则收紧为 `^\S+ ([a-z_]+) (\d+)%$`（只认 `TASKID STATUS N%`），新增 `submit busy` → `busy` 与 `cancelled` → `cancelled` 分支（`cancelled` 在 `failed` 之后判，`failed: … task cancelled …` 仍读作 `failed`），删掉不可达的 `composed` 分支。
+- **文档**：本节标题由重复的 `## 8.` 改为 `## 10.`；§1 表 `bot_cmds.rs` 行号 `1000` → `1034`；§2 的「9 键 + 3 扩展」改为「9 键」；`VERIFICATION.md` 末尾过期的 DESIGN 括注已改写。
+- **smoke**：新增点选自连（`不能连自己`）、`mutePortClick`（拖拽后紧跟的 click 被吞、下一次 click 正常连线）、`busy`、`cancelled 40%`、`failed … 30%` 五条断言；恒真的「compose 无进度条」标题标注为 invariant，`composed` 事件那条改为「compose 卡片无进度条且不串到 video_generate 卡片」。

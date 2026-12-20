@@ -506,6 +506,87 @@ fn video_generate_timeout_cancels_the_remote_and_fails_retryable() {
 }
 
 #[test]
+fn video_generate_poll_snapshot_already_terminal_stops_polling() {
+    // NOTE 2 (rev55): a poll snapshot that reports the task cancelled / interrupted on the site
+    // is terminal — the loop stops at once instead of spinning until the deadline.
+    for (tag, status, needle) in [
+        ("poll-cancelled", VideoStatus::Cancelled, "cancelled on the site"),
+        ("poll-interrupted", VideoStatus::Interrupted, "interrupted"),
+    ] {
+        let (store, project, bot) = setup(tag);
+        let runner = VideoRunner::new();
+        runner.snap(status, 40, None);
+        let mut cfg = video_cfg(&bot);
+        cfg["timeoutSec"] = json!(30);
+        cfg["pollMs"] = json!(1);
+        let started = std::time::Instant::now();
+        let exec = run(
+            &store,
+            &project,
+            single(NodeKind::VideoGenerate, cfg),
+            &runner,
+            3_000,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{tag}: spun to the 30s deadline instead of stopping ({elapsed:?})"
+        );
+        assert_eq!(exec.state.runs["v"].state, NodeState::Failed, "{tag}");
+        let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+        assert!(err.contains(needle), "{tag}: {err}");
+        assert!(runner.count("poll") <= 1, "{tag}: {:?}", runner.actions());
+        assert_eq!(runner.count("download"), 0, "{tag}");
+        let rows = tasks(&store, &project.id);
+        assert_eq!(rows.len(), 1, "{tag}: {rows:?}");
+        assert_eq!(rows[0].status, VideoStatus::Failed, "{tag}");
+        assert!(
+            rows[0].error.as_deref().unwrap_or("").contains(needle),
+            "{tag}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn video_generate_busy_backoff_never_overshoots_the_deadline() {
+    // NOTE 3 (rev55): the submit busy backoff (pollMs -> 2x -> ...) is clamped by the deadline.
+    // 600ms -> 1.2s -> 2.4s under a 1s budget must time out after ~1s per attempt, not sleep
+    // through the ladder (which would be ~8.4s for both attempts).
+    let (store, project, bot) = setup("busy-deadline");
+    let runner = VideoRunner::new();
+    runner.submit_busy(8);
+    let mut cfg = video_cfg(&bot);
+    cfg["timeoutSec"] = json!(1);
+    cfg["pollMs"] = json!(600);
+    cfg["busyRetries"] = json!(3);
+    let started = std::time::Instant::now();
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, cfg),
+        &runner,
+        3_000,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "backoff overshot the 1s deadline: {elapsed:?}"
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("timed out after 1s"), "{err}");
+    assert_eq!(runner.count("cancel"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("download"), 0);
+    let rows = tasks(&store, &project.id);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|r| r.status == VideoStatus::Failed
+            && r.error.as_deref().unwrap_or("").contains("timeout after 1s")),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn video_generate_cancel_flag_marks_the_task_cancelled() {
     let (store, project, bot) = setup("cancel");
     let runner = VideoRunner::new();

@@ -1648,6 +1648,22 @@ memory); `model` reaches `VideoSubmit` but `submit_script` ignores it, and `firs
 download base64 round-trip doubles memory for large files; the drag was exercised only with
 synthetic `PointerEvent`s in headless Chrome (no real pointer / touch / high-DPI pass).
 
+Thirty-ninth pass (P8.36 rev55 — the 7 low-severity notes from rev54). `edgeVerdict` now rejects
+self-loops (`from.node === to.node` → `不能连自己`) so the click flow and the drag share one
+verdict; the poll loop treats a `cancelled` / `interrupted` snapshot as terminal instead of
+spinning to `timeoutSec` (and the trailing sleep is `!task.status.is_terminal()`); the submit busy
+backoff is clamped by the deadline (`Instant::now() >= deadline` at the top of the loop,
+`sleep(min(backoff, remaining))`, one shared `video_timeout` helper for both the submit and poll
+timeout paths); `videoProgressOf` checks keywords before the percentage regex and only accepts the
+exact `TASKID STATUS N%` shape, plus `busy` (`submit busy, retrying`) and `cancelled` branches
+(`cancelled` is checked after `failed`, so `failed: … task cancelled …` still reads as failed;
+the dead `composed` branch is gone). Smoke grew 326 → 331 (click-flow self-loop, `mutePortClick`, `busy`, `cancelled 40%`,
+`failed … 30%`; the tautological "compose has no bar" is labelled an invariant and the compose
+event case now asserts it never bleeds into the video_generate bar); `p8_video` grew 13 → 15 (terminal poll snapshot, busy backoff deadline).
+Counterfactuals G1–G3 (`verify-shell/p836_cf_rev55.py`): 2 / 1 / 1 red, restored identical. Docs
+synced: `DESIGN-video.md` §10 heading de-duplicated, `bot_cmds.rs:1034`, "9 keys", new §11;
+`VERIFICATION.md` stale DESIGN parenthetical rewritten.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site

@@ -1,5 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
-<!-- rev: p8.36-video rev1 -->
+<!-- rev: p8.36-video rev2 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
 <!-- rev: p8.32-sidebar-filter-reorder -->
@@ -3234,3 +3234,46 @@ if let Some(rv) = &reviewer_id {
 **PASS WITH NOTES** —— 高 0 / 中 0 / 低 7。
 
 理由：两套测试独立复跑与文档数字逐项一致（cargo `0/35/23/6/23/13/4/26/13/32/13/13` 全绿；smoke 326/0/326，`PASS P8.36` 70 条），F2（4 红）与 F4（1 红）独立重做红名与留档完全一致且无残留补丁；关键实现点（`edgeVerdict` 唯一判定、`onDragEnd` 四分支、`compose_clip_filter` 无裸 `scale`、`recover_interrupted` 只改非终态、`task_from` 只在无 `status` 时映射错误类、`video_eval` 持锁、8 MB 上限、`closePreview` 释放 URL）逐条与文档相符；未发现语义缺陷、崩溃路径、静默错数据或文档虚报。7 条低级别问题均为：click 路径自环缺本地拦截（后端仍拦、不落盘）、poll 对 cancelled/interrupted 快照不终态（真驱动不可达）、submit 退避不看 deadline（只多等）、进度条正则边界与 `composed` 分支不可达、以及 3 处文档/测试小瑕（VERIFICATION 对 DESIGN 的过期括注、DESIGN 自身笔误、smoke 一条结构性恒真断言 + `mutePortClick` 未覆盖）。均不阻塞。
+
+## rev55：P8.36（rev54 的 7 条低级别 NOTE 收尾）审议
+
+独立审议者：general-purpose sub-agent（只读，未改仓库文件；评审期留档 `verify-shell/rev55_*.out` / `rev55_*.log` / `rev55_diff_before.patch`）。审议对象：工作区未提交 diff（7 文件，+264/−30 起），文件：`rust/apps/desktop/ui/app.js`、`rust/crates/musedesk-runtime/src/executor.rs`、`rust/crates/musedesk-runtime/tests/p8_video.rs`、`rust/scripts/ui_smoke.mjs`、`DESIGN-video.md`、`VERIFICATION.md`、`rust/README.md`。
+
+### 核查事实
+
+- **NOTE 1（自连）**：`app.js:857` 在节点存在性检查后加 `if (from.node === to.node) return { verdict: "bad", reason: "不能连自己" }`；`dragVerdict`（:929-941）删重复判定、直接 `edgeVerdict(from, target)`；同方向端口仍先由 `to.dir === d.dir` 拦。自连判定在类型检查之前，「同节点 + 类型不匹配」报 `不能连自己`，`VERIFICATION.md` 已注明。
+- **NOTE 2（poll 终态）**：`executor.rs:2211-2225` 新增 `matches!(task.status, VideoStatus::Cancelled | VideoStatus::Interrupted)` → `fail_video(VideoError::Config(...))`（`Config.retryable() == false`，不重试）；`:2276` sleep 条件改 `!task.status.is_terminal()`。
+- **NOTE 3（busy 退避 deadline）**：`deadline` 仍在 `:2122`（`timeout_sec ∈ 1..=1800` 由 `video.rs:587-592` 保证）；submit 循环顶 `:2142` 检查 deadline，busy 分支 `:2158-2178` `sleep(min(backoff, remaining))`；`video_timeout`（`:2399-2424`）与旧 poll 超时块逐句等价（Cancel → `Failed` + `timeout after Ns` → `save_video_task` → `node.video_task` 事件 → `NodeFail::retryable`）。正常 submit 第一次循环距 deadline ≥ 1 s，不误伤。
+- **NOTE 4（`videoProgressOf`）**：`app.js:1188-1194` 顺序 `completed:` → `interrupted` → `submit busy` → `timeout|failed` → `cancelled`（评审后补，置于 `failed` 之后）→ `submitted` → 正则 `^\S+ ([a-z_]+) (\d+)%$`；删 `composed`。四条样例实测：`completed: file`→completed/100、`processing 40%`→processing/40、`submit busy, retrying: …`→busy/null（条宽 0%）、`failed: config: … 30%`→failed/null；`cancelled 40%`→cancelled/null；runtime 发出的全部 `node.video_task` 文本（`executor.rs:2113/2176/2190/2256/2349/2386/2419`）都有分支覆盖。
+- **NOTE 5 / 6（文档）**：`VERIFICATION.md` 末条括注改为「`DESIGN-video.md` 已与实现同步（§10 / §11）」；`DESIGN-video.md` 标题序列 `## 8.`(:344) / `## 9.`(:355) / `## 10.`(:360) / `## 11.`(:369) 无重号，`:34` 为 `bot_cmds.rs:1034`（实测即 `fn account_turn_lock`），`:65` 为「（9 键）」（与 `catalog.rs:84-94` 一致）。
+- **NOTE 7（smoke）**：新增断言均非恒真——点选自连带 `linkArmed` 前置；`mutePortClick` 在 `pointerup` 同任务内同步 `click` 必须被吞（`mutedNow && afterMute === null`），30 ms 后 `.click()` 能置 `linkFrom`；`busy`、`cancelled 40%`、`failed … 30%` 各一条；`composed` 事件那条改为「compose 卡片无进度条且 video 卡片仍显示 `failed`」；`ok(` 326 → 331，`PASS P8.36` 70 → 75。
+- **独立复跑**：`cargo test --offline` → `EXIT=0`，计数 `0 / 35 / 23 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 15 / 13`（`p8_video` 15 passed，含两条新测试；`verify-shell/rev55_cargo_test.out`）；`node rust/scripts/ui_smoke.mjs` → `330 passed, 0 failed`（该次复跑在评审后补的 `cancelled` 断言之前；补后本地复跑为 **331 passed, 0 failed, 331 total**，`verify-shell/p836_smoke_rev55.out`）。
+- **对照复跑**：G1 = 2 红（328/2，两条红均报 `Error: invalid graph: graph contains a cycle`）；G2 = 1 红（14/1，60.12 s，panic `poll-cancelled: spun to the 30s deadline instead of stopping (60.05s)`，`p8_video.rs:531`）；G3 = 1 红（14/1，8.58 s，panic `backoff overshot the 1s deadline: 8.508986s`）；每组 `restored identical: True`，跑后 `git diff --stat` 与 `git diff | sha256sum` 与跑前一致（`3877ed55…7424d`），`app.js` / `executor.rs` sha256 与 `.p836r55.bak` 相同。
+- **换行**：`VERIFICATION.md` 2280/2280 CRLF、`ui_smoke.mjs` 1674/1674 CRLF、`rust/README.md` 评审时 17 行 LF（本轮新增段）→ 已统一为全 CRLF（1831 行）；`app.js` / `executor.rs` / `p8_video.rs` / `DESIGN-video.md` 全 LF。
+
+### 发现表
+
+| 编号 | 级别 | 文件:行 | 问题 | 处置 |
+| --- | --- | --- | --- | --- |
+| 1 | 低 | `VERIFICATION.md` NOTE 2 行 | 引 `executor.rs :2209-2227`，实际分支 `:2209-2225`（`:2226` 已是 `poll_cancel`） | 已改 `:2209-2225` |
+| 2 | 低 | `VERIFICATION.md` G2 描述 | 写「2 次尝试 × 2 子例」，实测 panic 在第一子例即中止、第二子例未执行（60.12 s = 2 × 30 s） | 已改写 |
+| 3 | 低 | `rust/README.md` 新增 17 行 LF | 工作区 CRLF 混用 | 已全文件统一 CRLF |
+| 4 | 低 | `executor.rs:2269-2273` / `:2277` | poll 的 Busy 分支与正常轮询 `sleep(cfg.poll_ms)` 未被 deadline 钳制，最坏超期一个 `pollMs`（上限 60 s） | 不阻塞，记入 NOTE |
+| 5 | 低 | `bot_cmds.rs:1085-1095` + `video_site.rs:135-147` | submit 阶段超时 `remote_id` 为空仍发 Cancel → 走 `video_eval`（提窗 + `ensure_video_page` 20 s 超时）并点页面上第一个停止按钮；per-account 锁保证不会误停别的任务 | 不阻塞，记入 NOTE |
+| 6 | 低 | `ui_smoke.mjs:1251` / `:1260` | `compose cards carry no progress bar` 仍结构性恒真；`instead of falling back to an older submitted` 措辞不准（旧代码会显示 `interrupted`） | 标题已标注 invariant / 改为 `older event` |
+| 7 | 低 | `app.js` `videoProgressOf` | 无 `cancelled` 分支：`vt-xxx cancelled 40%` 会短暂显示 `cancelled 40%`（随后被 `failed: …` 覆盖） | 已加 `cancelled` 分支（置于 `failed` 之后）+ 1 条 smoke 断言 |
+
+### NOTE（不阻塞）
+
+- `video_timeout` 未设 `task.updated_at`（与旧 poll 超时块一致；`fail_video` 会设），无行为差异。
+- poll 侧 `sleep(cfg.poll_ms)` 未按 `remaining` 钳制（发现表 4）：循环顶 deadline 检查保证不空转，最坏超期一个 `pollMs`；如需完全收紧可照 `:2158-2178` 的写法改成 `sleep(poll_ms.min(remaining))`。
+- `video_timeout` 在 submit 阶段（`remote_id == None`）仍发 Cancel（发现表 5）：建议后续 `if task.remote_id.is_some()` 才发，或 submit 分支单独收尾。
+- G3 panic 里的耗时数值随运行波动（本轮 `8.5110026s` / 复审 `8.508986s`），计时类断言属正常。
+
+### 必须修改项（若有）
+
+无。
+
+### 结论
+
+**PASS WITH NOTES** — 高 0 项、中 0 项、低 7 项（其中 6 项已在本轮顺手修掉，剩 4/5 两条记入 NOTE 作为后续）；rev54 的 7 条 NOTE 全部真实落地，全量 Rust 测试与 smoke 独立复跑全绿，三组对照独立复现 2/1/1 红且工作区前后一致。

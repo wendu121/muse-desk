@@ -854,6 +854,7 @@ function edgeVerdict(from, to) {
   const fromNode = (g.nodes || []).find((n) => n.id === from.node);
   const toNode = (g.nodes || []).find((n) => n.id === to.node);
   if (!fromNode || !toNode) return { verdict: "bad", reason: "节点不存在" };
+  if (from.node === to.node) return { verdict: "bad", reason: "不能连自己" };
   const ft = portType(fromNode.type, from.port, "out");
   const tt = portType(toNode.type, to.port, "in");
   if (!ft || !tt) {
@@ -935,7 +936,7 @@ function dragVerdict(d, hit) {
   // normalize to out -> in, whichever end the drag started from
   const from = d.dir === "out" ? { node: d.node, port: d.port } : { node: to.node, port: to.port };
   const target = d.dir === "out" ? { node: to.node, port: to.port } : { node: d.node, port: d.port };
-  if (from.node === target.node) return { verdict: "bad", reason: "不能连自己" };
+  // self-loops are rejected by edgeVerdict too, so the click flow and the drag share one wording
   return edgeVerdict(from, target);
 }
 
@@ -1175,20 +1176,23 @@ function nodeOutputText(run) {
 }
 
 /* P8.36: the newest `node.video_task` event for a node, parsed into a progress bar state.
-   Event texts look like `vt-xxxx processing 40%`, `vt-xxxx completed: file`, `vt-xxxx failed: …`. */
+   Event texts look like `vt-xxxx processing 40%`, `vt-xxxx completed: file`, `vt-xxxx failed: …`.
+   Keyword branches run before the percentage regex so `failed: config: … 30%` is not read as a
+   progress tick; the regex only accepts the exact `TASKID STATUS N%` shape the runtime emits. */
 function videoProgressOf(nodeId) {
   for (let i = wb.events.length - 1; i >= 0; i--) {
     const ev = wb.events[i];
     if (!ev || ev.type !== "node.video_task" || ev.taskId !== nodeId) continue;
     const text = typeof ev.text === "string" ? ev.text : "";
     if (!text) continue;
-    const pct = /([a-z_]+) (\d+)%$/.exec(text);
-    if (pct) return { status: pct[1], percent: Number(pct[2]) };
     if (text.indexOf("completed:") >= 0) return { status: "completed", percent: 100 };
     if (text.indexOf("interrupted") >= 0) return { status: "interrupted", percent: null };
+    if (text.indexOf("submit busy") >= 0) return { status: "busy", percent: null };
     if (text.indexOf("timeout") >= 0 || text.indexOf("failed") >= 0) return { status: "failed", percent: null };
+    if (text.indexOf("cancelled") >= 0) return { status: "cancelled", percent: null };
     if (text.indexOf("submitted") >= 0) return { status: "submitted", percent: 0 };
-    if (text.indexOf("composed") >= 0) return { status: "completed", percent: 100 };
+    const pct = /^\S+ ([a-z_]+) (\d+)%$/.exec(text);
+    if (pct) return { status: pct[1], percent: Number(pct[2]) };
   }
   return null;
 }

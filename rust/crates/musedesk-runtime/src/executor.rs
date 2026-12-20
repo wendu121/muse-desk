@@ -2137,6 +2137,11 @@ impl Executor {
                     "video_generate {node_id}: cancelled by user"
                 )));
             }
+            // NOTE 3: the busy backoff sleep is clamped to the remaining budget, so this catches
+            // the moment the deadline is reached without ever oversleeping the ladder.
+            if Instant::now() >= deadline {
+                return Err(self.video_timeout(runner, node_id, &mut task, &bot_id, cfg.timeout_sec));
+            }
             match runner.video(&VideoAction::Submit(submit.clone())) {
                 Ok(VideoReply::Task(snap)) => {
                     absorb_video(&mut task, snap);
@@ -2148,6 +2153,18 @@ impl Executor {
                     )))
                 }
                 Err(e) if matches!(e, VideoError::Busy(_)) && busy_left > 0 => {
+                    // NOTE 3: the busy backoff must never sleep past the deadline — clamp the
+                    // wait to what is left, and time out once nothing is left.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(self.video_timeout(
+                            runner,
+                            node_id,
+                            &mut task,
+                            &bot_id,
+                            cfg.timeout_sec,
+                        ));
+                    }
                     busy_left -= 1;
                     task.warnings
                         .push(format!("submit busy: {} (retry)", e.message()));
@@ -2158,7 +2175,7 @@ impl Executor {
                         Some(bot_id.clone()),
                         Some(format!("{task_id} submit busy, retrying: {}", e.message())),
                     )?;
-                    std::thread::sleep(Duration::from_millis(backoff));
+                    std::thread::sleep(Duration::from_millis(backoff).min(remaining));
                     backoff = backoff.saturating_mul(2).min(MAX_BUSY_BACKOFF_MS);
                     continue;
                 }
@@ -2189,6 +2206,23 @@ impl Executor {
                     .unwrap_or_else(|| "site reported failure".into());
                 return Err(self.fail_video(node_id, &mut task, VideoError::Config(msg), &bot_id));
             }
+            // NOTE 2: a snapshot can come back already terminal (cancelled on the site, or the
+            // row was interrupted by a restart) — stop polling instead of spinning to the deadline.
+            if matches!(task.status, VideoStatus::Cancelled | VideoStatus::Interrupted) {
+                let fallback = if task.status == VideoStatus::Cancelled {
+                    "cancelled on the site".to_string()
+                } else {
+                    "interrupted".to_string()
+                };
+                let msg = task.error.clone().unwrap_or(fallback);
+                let st = task.status.as_str();
+                return Err(self.fail_video(
+                    node_id,
+                    &mut task,
+                    VideoError::Config(format!("task {st}: {msg}")),
+                    &bot_id,
+                ));
+            }
             if self.poll_cancel() {
                 let _ = runner.video(&VideoAction::Cancel {
                     task_id: task_id.clone(),
@@ -2203,24 +2237,7 @@ impl Executor {
                 )));
             }
             if Instant::now() >= deadline {
-                let _ = runner.video(&VideoAction::Cancel {
-                    task_id: task_id.clone(),
-                    account_id: account_id.clone(),
-                    remote_id: task.remote_id.clone(),
-                });
-                task.status = VideoStatus::Failed;
-                task.error = Some(format!("timeout after {}s", cfg.timeout_sec));
-                let _ = save_video_task(&self.store, self.persist, &self.project.id, &task);
-                let _ = self.record_event_bot(
-                    "node.video_task",
-                    Some(node_id.to_string()),
-                    Some(bot_id.clone()),
-                    Some(format!("{task_id} timeout after {}s", cfg.timeout_sec)),
-                );
-                return Err(NodeFail::retryable(format!(
-                    "video_generate {node_id}: timed out after {}s (task {task_id})",
-                    cfg.timeout_sec
-                )));
+                return Err(self.video_timeout(runner, node_id, &mut task, &bot_id, cfg.timeout_sec));
             }
             match runner.video(&VideoAction::Poll {
                 task_id: task_id.clone(),
@@ -2256,7 +2273,7 @@ impl Executor {
                 }
                 Err(e) => return Err(self.fail_video(node_id, &mut task, e, &bot_id)),
             }
-            if task.status != VideoStatus::Completed && task.status != VideoStatus::Failed {
+            if !task.status.is_terminal() {
                 std::thread::sleep(Duration::from_millis(cfg.poll_ms));
             }
         }
@@ -2374,6 +2391,37 @@ impl Executor {
         } else {
             NodeFail::config(msg)
         }
+    }
+
+    /// P8.36 (rev55): the one "timed out waiting for the site" path — shared by the submit busy
+    /// backoff and the poll loop. Cancels the remote task, marks the row failed with
+    /// `timeout after Ns`, records one `node.video_task` event and fails retryable.
+    fn video_timeout<R: NodeRunner>(
+        &mut self,
+        runner: &R,
+        node_id: &str,
+        task: &mut VideoTask,
+        bot_id: &str,
+        timeout_sec: u64,
+    ) -> NodeFail {
+        let _ = runner.video(&VideoAction::Cancel {
+            task_id: task.task_id.clone(),
+            account_id: task.account_id.clone(),
+            remote_id: task.remote_id.clone(),
+        });
+        task.status = VideoStatus::Failed;
+        task.error = Some(format!("timeout after {timeout_sec}s"));
+        let _ = save_video_task(&self.store, self.persist, &self.project.id, task);
+        let _ = self.record_event_bot(
+            "node.video_task",
+            Some(node_id.to_string()),
+            Some(bot_id.to_string()),
+            Some(format!("{} timeout after {}s", task.task_id, timeout_sec)),
+        );
+        NodeFail::retryable(format!(
+            "video_generate {node_id}: timed out after {timeout_sec}s (task {})",
+            task.task_id
+        ))
     }
 
     /// `video_compose`: local ffmpeg. `clips` (JSON array of artifact names / absolute paths,
