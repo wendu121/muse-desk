@@ -36,6 +36,11 @@ let wb = {
   linkFrom: null,
   paletteOpen: false,
   editError: "",
+  /* P8.36: port drag-to-connect state (`null` when no drag is in flight) + the click that
+     follows a drag's pointerup is muted so it does not start the click-to-link flow */
+  drag: null,
+  portClickMuted: false,
+  previewUrl: null,
 };
 
 function isHibernated(id) {
@@ -688,6 +693,8 @@ function memberBotIdsOf(graph) {
         if (cfg[key] && !ids.includes(cfg[key])) ids.push(cfg[key]);
       }
     }
+    // P8.36: a video_generate runs on the account webview of its bot
+    if (n.type === "video_generate" && cfg.botId && !ids.includes(cfg.botId)) ids.push(cfg.botId);
   }
   return ids;
 }
@@ -698,6 +705,8 @@ const NODE_ID_BASE = {
   bot_chat: "bot",
   bot_pool: "pool",
   group_chat: "group",
+  video_generate: "video",
+  video_compose: "compose",
   merge_concat: "concat",
   merge_vote: "vote",
   merge_judge: "judge",
@@ -760,7 +769,7 @@ async function addNode(kind) {
     const id = nextNodeId(g, kind);
     const config = JSON.parse(JSON.stringify(info.defaultConfig || {}));
     const first = wb.bots.find((b) => b.enabled) || wb.bots[0];
-    if (kind === "bot_chat") config.botId = first ? first.id : "";
+    if (kind === "bot_chat" || kind === "video_generate") config.botId = first ? first.id : "";
     if (kind === "bot_pool") config.botIds = first ? [first.id] : [];
     if (kind === "group_chat") {
       // P8.35: default round table = the first two enabled bots as members, the third (if any)
@@ -819,6 +828,7 @@ function selectNode(id) {
 
 function onPortClick(nodeId, port, dir, ty) {
   if (wb.busy) return;
+  if (wb.portClickMuted) return;
   if (dir === "out") {
     const same = wb.linkFrom && wb.linkFrom.node === nodeId && wb.linkFrom.port === port;
     wb.linkFrom = same ? null : { node: nodeId, port, ty };
@@ -836,33 +846,42 @@ function onPortClick(nodeId, port, dir, ty) {
   connectPorts(from, { node: nodeId, port });
 }
 
-async function connectPorts(from, to) {
-  if (!wb.project || wb.busy) return;
-  wb.editError = "";
-  const g = cloneGraph(wb.project.graph);
-  const fromNode = g.nodes.find((n) => n.id === from.node);
-  const toNode = g.nodes.find((n) => n.id === to.node);
-  if (!fromNode || !toNode) return;
+/* P8.36: single source of truth for "may these two ports be connected" — used by the click flow
+   (`connectPorts`) and by the drag ghost verdict, so both paths reject the same edges with the
+   same wording. `from` must be an out port, `to` an in port. */
+function edgeVerdict(from, to) {
+  const g = (wb.project && wb.project.graph) || { nodes: [], edges: [] };
+  const fromNode = (g.nodes || []).find((n) => n.id === from.node);
+  const toNode = (g.nodes || []).find((n) => n.id === to.node);
+  if (!fromNode || !toNode) return { verdict: "bad", reason: "节点不存在" };
   const ft = portType(fromNode.type, from.port, "out");
   const tt = portType(toNode.type, to.port, "in");
   if (!ft || !tt) {
-    wb.editError = `未知端口：${from.node}.${from.port} → ${to.node}.${to.port}`;
-    renderProject();
-    return;
+    return { verdict: "bad", reason: `未知端口：${from.node}.${from.port} → ${to.node}.${to.port}` };
   }
   if (!typesCompatible(ft, tt)) {
-    wb.editError = `端口类型不匹配：${from.node}.${from.port}(${ft}) → ${to.node}.${to.port}(${tt})`;
-    renderProject();
-    return;
+    return {
+      verdict: "bad",
+      reason: `端口类型不匹配：${from.node}.${from.port}(${ft}) → ${to.node}.${to.port}(${tt})`,
+    };
   }
-  const dup = g.edges.some(
+  const dup = (g.edges || []).some(
     (e) => e.from.node === from.node && e.from.port === from.port && e.to.node === to.node && e.to.port === to.port
   );
-  if (dup) {
-    wb.editError = "这条连线已经存在";
+  if (dup) return { verdict: "bad", reason: "这条连线已经存在" };
+  return { verdict: "ok", reason: "" };
+}
+
+async function connectPorts(from, to) {
+  if (!wb.project || wb.busy) return;
+  wb.editError = "";
+  const v = edgeVerdict(from, to);
+  if (v.verdict !== "ok") {
+    wb.editError = v.reason;
     renderProject();
     return;
   }
+  const g = cloneGraph(wb.project.graph);
   g.edges.push({ from: { node: from.node, port: from.port }, to: { node: to.node, port: to.port } });
   await saveGraph(g);
 }
@@ -887,6 +906,211 @@ function anchorOf(canvas, cr, ref, dir) {
   };
 }
 
+/* ---- P8.36: drag a port to connect (canvas geometry stays put) ---------- */
+
+const DRAG_THRESHOLD = 6;
+
+function portAnchor(canvas, cr, el, dir) {
+  const r = el.getBoundingClientRect();
+  return {
+    x: r.left - cr.left + canvas.scrollLeft + (dir === "out" ? r.width : 0),
+    y: r.top - cr.top + canvas.scrollTop + r.height / 2,
+  };
+}
+
+function portElOf(canvas, ref) {
+  if (!ref) return null;
+  return canvas.querySelector(
+    `.port.${ref.dir}[data-node-id="${cssEsc(ref.node)}"][data-port="${cssEsc(ref.port)}"]`
+  );
+}
+
+function dragVerdict(d, hit) {
+  if (!hit) return { verdict: "none", reason: "" };
+  const to = { node: hit.dataset.nodeId, port: hit.dataset.port, dir: hit.dataset.dir };
+  if (!to.node || !to.port) return { verdict: "none", reason: "" };
+  if (to.dir === d.dir) {
+    return { verdict: "bad", reason: "只能把输出端口连到输入端口（一边一个）" };
+  }
+  // normalize to out -> in, whichever end the drag started from
+  const from = d.dir === "out" ? { node: d.node, port: d.port } : { node: to.node, port: to.port };
+  const target = d.dir === "out" ? { node: to.node, port: to.port } : { node: d.node, port: d.port };
+  if (from.node === target.node) return { verdict: "bad", reason: "不能连自己" };
+  return edgeVerdict(from, target);
+}
+
+function onPortPointerDown(ev, portEl) {
+  if (wb.busy || !wb.project) return;
+  if (ev.button !== undefined && ev.button !== 0) return;
+  const node = portEl.dataset.nodeId;
+  const port = portEl.dataset.port;
+  const dir = portEl.dataset.dir;
+  const ty = portEl.dataset.ty;
+  if (!node || !port || !dir) return;
+  ev.stopPropagation();
+  wb.drag = {
+    node,
+    port,
+    dir,
+    ty,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    x: ev.clientX,
+    y: ev.clientY,
+    moved: false,
+    hover: null,
+    hoverEl: null,
+    verdict: "none",
+    reason: "",
+  };
+  window.addEventListener("pointermove", onDragMove);
+  window.addEventListener("pointerup", onDragEnd);
+  window.addEventListener("pointercancel", onDragCancel);
+}
+
+function removeDragListeners() {
+  window.removeEventListener("pointermove", onDragMove);
+  window.removeEventListener("pointerup", onDragEnd);
+  window.removeEventListener("pointercancel", onDragCancel);
+}
+
+function onDragMove(ev) {
+  const d = wb.drag;
+  if (!d) return;
+  d.x = ev.clientX;
+  d.y = ev.clientY;
+  if (!d.moved) {
+    if (Math.hypot(d.x - d.startX, d.y - d.startY) < DRAG_THRESHOLD) return;
+    d.moved = true;
+    // a drag replaces any half-finished click-to-link selection
+    if (wb.linkFrom) {
+      wb.linkFrom = null;
+      for (const p of document.querySelectorAll("#wb-canvas .port.target")) p.classList.remove("target");
+    }
+    document.body.classList.add("port-dragging");
+    showGhost(true);
+  }
+  ev.preventDefault();
+  updateDragHover();
+  drawGhost();
+}
+
+function showGhost(on) {
+  const ghost = $("wb-ghost");
+  if (!ghost) return;
+  ghost.classList.toggle("hidden", !on);
+}
+
+function updateDragHover() {
+  const d = wb.drag;
+  const canvas = $("wb-canvas");
+  const el = document.elementFromPoint(d.x, d.y);
+  const hit = el && el.closest ? el.closest(".port") : null;
+  const res = hit ? dragVerdict(d, hit) : { verdict: "none", reason: "" };
+  if (d.hoverEl && d.hoverEl !== hit) d.hoverEl.classList.remove("drop-ok", "drop-bad");
+  if (hit) {
+    hit.classList.toggle("drop-ok", res.verdict === "ok");
+    hit.classList.toggle("drop-bad", res.verdict === "bad");
+  }
+  d.hoverEl = hit;
+  d.hover = hit
+    ? { node: hit.dataset.nodeId, port: hit.dataset.port, dir: hit.dataset.dir }
+    : null;
+  d.verdict = res.verdict;
+  d.reason = res.reason;
+  const hint = $("wb-link-hint");
+  if (hint) {
+    const from = d.dir === "out" ? `${d.node}.${d.port}` : d.hover ? `${d.hover.node}.${d.hover.port}` : "";
+    const to = d.dir === "out" ? (d.hover ? `${d.hover.node}.${d.hover.port}` : "") : `${d.node}.${d.port}`;
+    let text = "拖到目标端口上松手（Esc 取消）";
+    if (res.verdict === "ok") text = `松手连线 ${from} → ${to}`;
+    if (res.verdict === "bad") text = res.reason;
+    hint.textContent = text;
+    hint.classList.remove("hidden");
+  }
+}
+
+function drawGhost() {
+  const d = wb.drag;
+  const ghost = $("wb-ghost");
+  const canvas = $("wb-canvas");
+  if (!ghost || !canvas) return;
+  if (!d || !d.moved) {
+    showGhost(false);
+    return;
+  }
+  const cr = canvas.getBoundingClientRect();
+  const edgesSvg = $("wb-edges");
+  if (edgesSvg) {
+    ghost.setAttribute("width", edgesSvg.getAttribute("width") || "2400");
+    ghost.setAttribute("height", edgesSvg.getAttribute("height") || "1600");
+  }
+  const path = ghost.querySelector(".ghost-line");
+  if (!path) return;
+  const fromEl = portElOf(canvas, d);
+  if (!fromEl) {
+    showGhost(false);
+    return;
+  }
+  const a = portAnchor(canvas, cr, fromEl, d.dir);
+  const hoverEl = d.hover ? portElOf(canvas, d.hover) : null;
+  const b = hoverEl
+    ? portAnchor(canvas, cr, hoverEl, d.hover.dir)
+    : { x: d.x - cr.left + canvas.scrollLeft, y: d.y - cr.top + canvas.scrollTop };
+  // the curve always runs out -> in, so an in->out drag draws the same shape reversed
+  const out = d.dir === "out" ? a : b;
+  const inn = d.dir === "out" ? b : a;
+  const dx = Math.max(36, Math.abs(inn.x - out.x) / 2);
+  path.setAttribute("d", `M ${out.x} ${out.y} C ${out.x + dx} ${out.y}, ${inn.x - dx} ${inn.y}, ${inn.x} ${inn.y}`);
+  path.classList.toggle("bad", d.verdict === "bad");
+  showGhost(true);
+}
+
+function endDragCommon() {
+  const d = wb.drag;
+  if (!d) return null;
+  removeDragListeners();
+  if (d.hoverEl) d.hoverEl.classList.remove("drop-ok", "drop-bad");
+  document.body.classList.remove("port-dragging");
+  showGhost(false);
+  const hint = $("wb-link-hint");
+  if (hint) {
+    hint.textContent = "";
+    hint.classList.add("hidden");
+  }
+  wb.drag = null;
+  return d;
+}
+
+function mutePortClick() {
+  wb.portClickMuted = true;
+  setTimeout(() => {
+    wb.portClickMuted = false;
+  }, 0);
+}
+
+function onDragEnd(ev) {
+  const d = endDragCommon();
+  if (!d) return;
+  if (!d.moved) return; // a plain click: the click handler runs the click-to-link flow
+  mutePortClick();
+  if (!d.hover || d.verdict === "none") return; // dropped on empty canvas: silent cancel
+  if (d.verdict === "bad") {
+    wb.editError = d.reason;
+    renderProject();
+    return;
+  }
+  const from = d.dir === "out" ? { node: d.node, port: d.port } : { node: d.hover.node, port: d.hover.port };
+  const to = d.dir === "out" ? { node: d.hover.node, port: d.hover.port } : { node: d.node, port: d.port };
+  wb.linkFrom = null;
+  connectPorts(from, to);
+}
+
+function onDragCancel() {
+  const d = endDragCommon();
+  if (d && d.moved) mutePortClick();
+}
+
 function drawEdges(project) {
   const svg = $("wb-edges");
   const canvas = $("wb-canvas");
@@ -900,17 +1124,25 @@ function drawEdges(project) {
     const b = anchorOf(canvas, cr, e.to, "in");
     if (!a || !b) return;
     const dx = Math.max(36, Math.abs(b.x - a.x) / 2);
-    const path = document.createElementNS(ns, "path");
-    path.setAttribute("d", `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`);
-    path.setAttribute("data-edge-index", String(index));
+    const d = `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`;
+    // P8.36: a 14 px transparent hit path (easy to click for delete) under the visible line
+    const hit = document.createElementNS(ns, "path");
+    hit.setAttribute("d", d);
+    hit.setAttribute("class", "edge-hit");
+    hit.setAttribute("data-edge-index", String(index));
     const title = document.createElementNS(ns, "title");
     title.textContent = `${e.from.node}.${e.from.port} → ${e.to.node}.${e.to.port}（点击删除）`;
-    path.appendChild(title);
-    path.addEventListener("click", () => {
+    hit.appendChild(title);
+    hit.addEventListener("click", () => {
       if (wb.busy) return;
       if (!window.confirm(`删除连线 ${e.from.node}.${e.from.port} → ${e.to.node}.${e.to.port}？`)) return;
       deleteEdge(index);
     });
+    svg.appendChild(hit);
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("class", "edge-line");
+    path.setAttribute("data-edge-index", String(index));
     svg.appendChild(path);
   });
   // grow the svg so scrolled content stays drawn
@@ -929,6 +1161,7 @@ function nodeOutputText(run) {
   const out = run.output;
   if (typeof out === "string") return out;
   if (typeof out === "object") {
+    if (out.video && typeof out.file === "string" && out.file.trim()) return out.file;
     if (typeof out.out === "string" && out.out.trim()) return out.out;
     if (typeof out.raw === "string" && out.raw.trim()) return out.raw;
     if (out.status) return `status: ${out.status}`;
@@ -939,6 +1172,25 @@ function nodeOutputText(run) {
     }
   }
   return String(out);
+}
+
+/* P8.36: the newest `node.video_task` event for a node, parsed into a progress bar state.
+   Event texts look like `vt-xxxx processing 40%`, `vt-xxxx completed: file`, `vt-xxxx failed: …`. */
+function videoProgressOf(nodeId) {
+  for (let i = wb.events.length - 1; i >= 0; i--) {
+    const ev = wb.events[i];
+    if (!ev || ev.type !== "node.video_task" || ev.taskId !== nodeId) continue;
+    const text = typeof ev.text === "string" ? ev.text : "";
+    if (!text) continue;
+    const pct = /([a-z_]+) (\d+)%$/.exec(text);
+    if (pct) return { status: pct[1], percent: Number(pct[2]) };
+    if (text.indexOf("completed:") >= 0) return { status: "completed", percent: 100 };
+    if (text.indexOf("interrupted") >= 0) return { status: "interrupted", percent: null };
+    if (text.indexOf("timeout") >= 0 || text.indexOf("failed") >= 0) return { status: "failed", percent: null };
+    if (text.indexOf("submitted") >= 0) return { status: "submitted", percent: 0 };
+    if (text.indexOf("composed") >= 0) return { status: "completed", percent: 100 };
+  }
+  return null;
 }
 
 function renderEditBars() {
@@ -1003,6 +1255,15 @@ function setCfgField(key, value) {
   if (value === "" || value === null || value === undefined) delete cfg[key];
   else cfg[key] = value;
   writeConfigArea(cfg);
+}
+
+/* P8.36: read a numeric inspector input, clamp it into `[min, max]` and write it back into the
+   config JSON; a blank input removes the key so the executor default applies. */
+function clampCfgNum(inputId, key, min, max) {
+  const raw = ($(inputId).value || "").trim();
+  if (raw === "") return setCfgField(key, "");
+  const n = parseInt(raw, 10);
+  setCfgField(key, Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : "");
 }
 
 function syncPoolBots() {
@@ -1090,6 +1351,8 @@ function renderInspector() {
   $("ins-sub-row").classList.toggle("hidden", node.type !== "subgraph");
   $("ins-cron-row").classList.toggle("hidden", node.type !== "trigger_schedule");
   $("ins-group-row").classList.toggle("hidden", node.type !== "group_chat");
+  $("ins-video-row").classList.toggle("hidden", node.type !== "video_generate");
+  $("ins-compose-row").classList.toggle("hidden", node.type !== "video_compose");
 
   if (node.type === "bot_chat") {
     const sel = $("ins-bot");
@@ -1212,6 +1475,28 @@ function renderInspector() {
       syncGroupDelegates
     );
   }
+
+  /* ---- P8.36: video_generate / video_compose typed fields ---- */
+
+  if (node.type === "video_generate") {
+    const cfg = node.config || {};
+    fillGroupBotSelect($("ins-video-bot"), "（选择跑任务的 Bot）", cfg.botId || "");
+    $("ins-video-duration").value = String(cfg.durationSec || 8);
+    $("ins-video-aspect").value = cfg.aspect === "16:9" ? "16:9" : "9:16";
+    $("ins-video-prompt").value = typeof cfg.prompt === "string" ? cfg.prompt : "";
+    $("ins-video-timeout").value = cfg.timeoutSec === undefined || cfg.timeoutSec === null ? "" : String(cfg.timeoutSec);
+    $("ins-video-poll").value = cfg.pollMs === undefined || cfg.pollMs === null ? "" : String(cfg.pollMs);
+    $("ins-video-busy").value = cfg.busyRetries === undefined || cfg.busyRetries === null ? "" : String(cfg.busyRetries);
+  }
+
+  if (node.type === "video_compose") {
+    const cfg = node.config || {};
+    $("ins-compose-aspect").value = cfg.aspect === "16:9" ? "16:9" : "9:16";
+    $("ins-compose-height").value = cfg.height === undefined || cfg.height === null ? "" : String(cfg.height);
+    $("ins-compose-fps").value = cfg.fps === undefined || cfg.fps === null ? "" : String(cfg.fps);
+    $("ins-compose-fit").value = cfg.fit === "cover" ? "cover" : "contain";
+    $("ins-compose-ffmpeg").value = typeof cfg.ffmpegPath === "string" ? cfg.ffmpegPath : "";
+  }
 }
 
 function renderProject() {
@@ -1316,6 +1601,17 @@ function renderProject() {
         bits.push(`审核 ${rv ? rv.name : node.config.reviewerBotId}`);
       }
     }
+    if (node.type === "video_generate" && node.config) {
+      const vb = wb.bots.find((b) => b.id === node.config.botId);
+      if (vb) bits.push(vb.name);
+      if (node.config.durationSec) bits.push(`${node.config.durationSec}s`);
+      if (node.config.aspect) bits.push(node.config.aspect);
+    }
+    if (node.type === "video_compose" && node.config) {
+      if (node.config.fit) bits.push(node.config.fit);
+      if (node.config.height) bits.push(`${node.config.height}p`);
+      if (node.config.fps) bits.push(`${node.config.fps}fps`);
+    }
     meta.textContent = bits.join(" · ");
     card.appendChild(meta);
 
@@ -1324,6 +1620,21 @@ function renderProject() {
       card.appendChild(el("div", "node-err", run.error));
     } else if (outText) {
       card.appendChild(el("div", "node-out", outText.slice(0, 220)));
+    }
+
+    // P8.36: video task progress bar, driven by the newest `node.video_task` event
+    if (node.type === "video_generate") {
+      const vp = videoProgressOf(node.id);
+      if (vp) {
+        const wrap = el("div", "node-progress");
+        const bar = el("div", "node-progress-bar");
+        bar.style.width = (vp.percent === null ? 0 : Math.max(0, Math.min(100, vp.percent))) + "%";
+        wrap.appendChild(bar);
+        wrap.appendChild(
+          el("span", "node-progress-text", vp.percent === null ? vp.status : `${vp.status} ${vp.percent}%`)
+        );
+        card.appendChild(wrap);
+      }
     }
 
     if (ns === "waiting_human") {
@@ -1468,17 +1779,93 @@ function formatTime(ts) {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/* P8.36: which artifacts preview as video (`<video controls>`), keyed by extension */
+const MEDIA_MIME = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+};
+
+function artifactMediaMime(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(name || "");
+  return m ? MEDIA_MIME[m[1].toLowerCase()] || "" : "";
+}
+
 async function openArtifact(name) {
+  const mime = artifactMediaMime(name);
+  if (mime) {
+    openVideoArtifact(name, mime);
+    return;
+  }
   try {
     const text = await invoke("project_artifact_text", {
       projectId: wb.projectId,
       name,
     });
     $("wb-preview-name").textContent = name;
+    $("wb-preview-stage").classList.add("hidden");
+    $("wb-preview-text").classList.remove("hidden");
     $("wb-preview-text").textContent = text;
     $("wb-preview").classList.remove("hidden");
   } catch (e) {
     alert(String(e));
+  }
+}
+
+/* P8.36: video preview. The mp4 bytes come from `project_artifact_media` (base64, <= 8 MB) and
+   are shown through a Blob URL; the stage takes the clip's own aspect ratio and the element is
+   `object-fit: contain`, so the frame is never stretched. */
+async function openVideoArtifact(name, fallbackMime) {
+  try {
+    const media = await invoke("project_artifact_media", {
+      projectId: wb.projectId,
+      name,
+    });
+    const b64 = (media && media.base64) || "";
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: (media && media.mime) || fallbackMime });
+    if (wb.previewUrl) URL.revokeObjectURL(wb.previewUrl);
+    wb.previewUrl = URL.createObjectURL(blob);
+    const stage = $("wb-preview-stage");
+    const v = $("wb-preview-video");
+    stage.style.aspectRatio = "";
+    stage.classList.remove("hidden");
+    $("wb-preview-text").classList.add("hidden");
+    $("wb-preview-text").textContent = "";
+    $("wb-preview-name").textContent = name;
+    v.src = wb.previewUrl;
+    v.onloadedmetadata = () => {
+      if (v.videoWidth && v.videoHeight) {
+        stage.style.aspectRatio = v.videoWidth + " / " + v.videoHeight;
+      }
+    };
+    $("wb-preview").classList.remove("hidden");
+  } catch (e) {
+    alert(String(e));
+  }
+}
+
+function closePreview() {
+  $("wb-preview").classList.add("hidden");
+  const v = $("wb-preview-video");
+  if (v) {
+    try {
+      v.pause();
+    } catch (_) {
+      /* no media loaded */
+    }
+    v.removeAttribute("src");
+    if (typeof v.load === "function") v.load();
+  }
+  $("wb-preview-stage").classList.add("hidden");
+  $("wb-preview-stage").style.aspectRatio = "";
+  $("wb-preview-text").classList.remove("hidden");
+  if (wb.previewUrl) {
+    URL.revokeObjectURL(wb.previewUrl);
+    wb.previewUrl = null;
   }
 }
 
@@ -1809,7 +2196,7 @@ $("wb-cancel").addEventListener("click", async () => {
 });
 
 $("wb-preview-close").addEventListener("click", () => {
-  $("wb-preview").classList.add("hidden");
+  closePreview();
 });
 
 /* ---- P5: canvas editing controls --------------------------------------- */
@@ -1870,6 +2257,33 @@ $("ins-group-max-turns").addEventListener("input", () => {
   setCfgField("maxTurns", Number.isFinite(n) ? Math.max(1, Math.min(24, n)) : "");
 });
 
+/* ---- P8.36: video_generate / video_compose typed fields → config JSON ---- */
+
+$("ins-video-bot").addEventListener("change", () => setCfgField("botId", $("ins-video-bot").value));
+$("ins-video-duration").addEventListener("change", () => {
+  const n = parseInt($("ins-video-duration").value, 10);
+  setCfgField("durationSec", Number.isFinite(n) ? n : "");
+});
+$("ins-video-aspect").addEventListener("change", () => setCfgField("aspect", $("ins-video-aspect").value));
+$("ins-video-prompt").addEventListener("input", () => setCfgField("prompt", $("ins-video-prompt").value));
+$("ins-video-timeout").addEventListener("input", () => clampCfgNum("ins-video-timeout", "timeoutSec", 1, 1800));
+$("ins-video-poll").addEventListener("input", () => clampCfgNum("ins-video-poll", "pollMs", 1, 60000));
+$("ins-video-busy").addEventListener("input", () => clampCfgNum("ins-video-busy", "busyRetries", 0, 5));
+$("ins-compose-aspect").addEventListener("change", () => setCfgField("aspect", $("ins-compose-aspect").value));
+$("ins-compose-height").addEventListener("input", () => clampCfgNum("ins-compose-height", "height", 16, 4320));
+$("ins-compose-fps").addEventListener("input", () => clampCfgNum("ins-compose-fps", "fps", 1, 120));
+$("ins-compose-fit").addEventListener("change", () => setCfgField("fit", $("ins-compose-fit").value));
+$("ins-compose-ffmpeg").addEventListener("input", () =>
+  setCfgField("ffmpegPath", $("ins-compose-ffmpeg").value.trim())
+);
+
+/* P8.36: port drag-to-connect — delegated from the canvas so it survives re-renders */
+$("wb-canvas").addEventListener("pointerdown", (ev) => {
+  const portEl = ev.target && ev.target.closest ? ev.target.closest(".port") : null;
+  if (!portEl) return;
+  onPortPointerDown(ev, portEl);
+});
+
 $("ins-save").addEventListener("click", async () => {
   const nodeId = wb.selectedNodeId;
   if (!nodeId || !wb.project || wb.busy) return;
@@ -1909,9 +2323,15 @@ $("ins-delete").addEventListener("click", () => {
 });
 
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && wb.linkFrom) {
-    wb.linkFrom = null;
-    renderProject();
+  if (ev.key === "Escape") {
+    if (wb.drag) {
+      onDragCancel();
+      return;
+    }
+    if (wb.linkFrom) {
+      wb.linkFrom = null;
+      renderProject();
+    }
   }
 });
 

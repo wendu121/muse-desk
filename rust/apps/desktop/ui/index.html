@@ -172,6 +172,9 @@
             <div id="wb-link-hint" class="link-hint hidden"></div>
             <div id="wb-canvas" class="canvas">
               <svg id="wb-edges" class="edges" width="2400" height="1600"></svg>
+              <svg id="wb-ghost" class="ghost-layer hidden" width="2400" height="1600">
+                <path class="ghost-line" d=""></path>
+              </svg>
             </div>
             <aside class="wb-side">
               <div id="wb-inspector" class="wb-inspector hidden">
@@ -208,6 +211,46 @@
                   <div id="ins-path-row" class="hidden">
                     <label>文件路径（相对项目目录）<input id="ins-path" placeholder="notes/brief.txt" /></label>
                   </div>
+                  <div id="ins-video-row" class="hidden">
+                    <label>跑任务的 Bot<select id="ins-video-bot"></select></label>
+                    <label>时长
+                      <select id="ins-video-duration">
+                        <option value="5">5 秒</option>
+                        <option value="6">6 秒</option>
+                        <option value="8">8 秒</option>
+                        <option value="10">10 秒</option>
+                      </select>
+                    </label>
+                    <label>画幅
+                      <select id="ins-video-aspect">
+                        <option value="9:16">9:16 竖屏</option>
+                        <option value="16:9">16:9 横屏</option>
+                      </select>
+                    </label>
+                    <label>提示词兜底（prompt 端口为空时用）<textarea id="ins-video-prompt" rows="2" spellcheck="false"></textarea></label>
+                    <label>超时秒（1–1800，默认 600）<input id="ins-video-timeout" type="number" min="1" max="1800" step="1" placeholder="600" /></label>
+                    <label>轮询毫秒（1–60000，默认 3000）<input id="ins-video-poll" type="number" min="1" max="60000" step="1" placeholder="3000" /></label>
+                    <label>忙时重试次数（0–5，默认 3）<input id="ins-video-busy" type="number" min="0" max="5" step="1" placeholder="3" /></label>
+                    <div class="ins-label">任务状态落 projects/&lt;id&gt;/video/tasks.json；重启后未完成的任务标 interrupted</div>
+                  </div>
+                  <div id="ins-compose-row" class="hidden">
+                    <label>画幅
+                      <select id="ins-compose-aspect">
+                        <option value="9:16">9:16 竖屏</option>
+                        <option value="16:9">16:9 横屏</option>
+                      </select>
+                    </label>
+                    <label>高度像素（16–4320，默认 1920）<input id="ins-compose-height" type="number" min="16" max="4320" step="1" placeholder="1920" /></label>
+                    <label>帧率（1–120，默认 30）<input id="ins-compose-fps" type="number" min="1" max="120" step="1" placeholder="30" /></label>
+                    <label>适配方式
+                      <select id="ins-compose-fit">
+                        <option value="contain">contain（留黑边，不裁不变形）</option>
+                        <option value="cover">cover（裁边填满，不拉伸）</option>
+                      </select>
+                    </label>
+                    <label>ffmpeg 路径（留空 = PATH 里的 ffmpeg）<input id="ins-compose-ffmpeg" placeholder="ffmpeg" /></label>
+                    <div class="ins-label">滤镜恒为 force_original_aspect_ratio + pad/crop，绝不裸 scale 拉伸</div>
+                  </div>
                   <div id="ins-judge-row" class="hidden">
                     <label>评审 Bot<select id="ins-judge"></select></label>
                     <div class="ins-label">不选 = 本地关键词评分（不派发 Bot）</div>
@@ -242,6 +285,9 @@
             <div class="preview-head">
               <span id="wb-preview-name"></span>
               <button id="wb-preview-close">关闭</button>
+            </div>
+            <div id="wb-preview-stage" class="preview-stage hidden">
+              <video id="wb-preview-video" controls playsinline preload="metadata"></video>
             </div>
             <pre id="wb-preview-text"></pre>
           </div>

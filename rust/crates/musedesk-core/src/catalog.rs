@@ -44,6 +44,8 @@ fn label(kind: NodeKind) -> &'static str {
         BotChat => "Bot 对话",
         BotPool => "Bot 池（扇出）",
         GroupChat => "Bot 群聊（圆桌）",
+        VideoGenerate => "视频生成（站点任务）",
+        VideoCompose => "视频合成（ffmpeg）",
         MergeConcat => "合并·拼接",
         MergeVote => "合并·投票",
         MergeJudge => "合并·评审",
@@ -76,6 +78,29 @@ fn default_config(kind: NodeKind) -> Value {
             "maxReworks": 3,
             "maxTurns": 12,
             "delegateBotIds": [],
+        }),
+        // P8.36: video_generate — every key the executor reads has a default here.
+        // `durationSec` ∈ {5,6,8,10}; `aspect` ∈ {"9:16","16:9"}; `pollMs` default 3 s;
+        // `timeoutSec` total budget from submit; `busyRetries` over-load retries.
+        VideoGenerate => json!({
+            "botId": "",
+            "model": "",
+            "durationSec": 8,
+            "aspect": "9:16",
+            "prompt": "",
+            "timeoutSec": 600,
+            "pollMs": 3000,
+            "busyRetries": 3,
+            "maxRefImages": 3,
+        }),
+        // P8.36: video_compose — `height` + `aspect` fix the output canvas; `fit` is
+        // contain (letterbox, default) or cover (crop). Never a bare stretch.
+        VideoCompose => json!({
+            "aspect": "9:16",
+            "height": 1920,
+            "fps": 30,
+            "fit": "contain",
+            "ffmpegPath": "",
         }),
         MergeConcat => json!({}),
         MergeVote => json!({}),

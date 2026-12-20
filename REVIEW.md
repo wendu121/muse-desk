@@ -1,5 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
-<!-- rev: p8.35-group-chat rev2 -->
+<!-- rev: p8.36-video rev1 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
 <!-- rev: p8.32-sidebar-filter-reorder -->
@@ -3165,3 +3165,72 @@ if let Some(rv) = &reviewer_id {
 ### 结论
 
 **PASS WITH NOTES**（高 0 / 中 0 / 低 0；NOTE 5）——rev52 的 1 中 4 低全部闭合且逐条实测：`round_sequence` 改成「完整环 + reviewer 挪队尾」后中间 / 首位 reviewer 两场景都由新测试钉住（独立 F1 对照 2 红复现，断言值逐个对上）；`group_decide` 改为 `(Option<usize>, Option<String>)` 后 `turns == ok + failed` 在成员 / 委派 / 决策三条路径上成立、降级结果不再进缓存（独立 F2 对照 1 红复现）；context 改为 `## 群聊记录` 在前 + 上游截 1200 后，长上游不再挤掉最新 turn（独立 F3 对照 1 红复现）；UI 标签与 `syncGroupBots` 的文档顺序一致；`transcript` 端口三处文档与 `extract_port` 行为一致。全量 `0 / 35 / 1 / 23 / 13 / 4 / 26 / 13 / 32 / 13 / 0 / 0`、p8_group_chat 32 passed、smoke 256 passed、`cargo check -p musedesk-desktop` exit=0、文档生成器逐字一致、`VERIFICATION.md` / `rust/README.md` 全 CRLF、行号行数计数全部对上、`executor.rs` 与 rev52 备份字节相同（确认本轮未再动源码）。剩余 5 条 NOTE 都是观察项（决策 bot 缺失分支的潜在记账破口、`ok` 口径说明可再显式一句、测试模块头措辞、`lead == reviewer` 怪例、`maxTurns` 双 warning），不影响本轮结论。
+
+## rev54：P8.36（拖拽连线 + 视频节点）审议
+
+独立复跑环境：`E:/第二电脑/Muse desk/muse-desk/rust`，`cargo test --offline`、`node scripts/ui_smoke.mjs`；对照实验在仓库文件上就地打补丁、`finally` 从 `/tmp` 备份恢复，恢复后与 `verify-shell/*.p836.bak` 逐字节相同。全程只写 `REVIEW.md`。
+
+### 核查事实（逐项，带行号/数字）
+
+**A. 独立复跑**
+
+1. `cargo test --offline`（exit 0）：`0 / 35 / 23 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 13 / 13` 全绿，与 `verify-shell/p836_test.out` 一致。`p8_video` **13 passed**；`video_site::tests` **6** 条（`submit_script_quotes_the_prompt_and_the_chosen_chip`、`poll_script_returns_a_plain_object_and_quotes_the_remote_id`、`download_script_stashes_the_bytes_on_window`、`task_from_maps_each_error_class`、`task_from_reads_the_live_snapshot`、`video_url_of_keeps_scheme_and_host_only`）；`video::tests` **5** 条（`size_keeps_the_aspect_and_stays_even`、`clip_filter_never_stretches`、`filter_graph_concats_every_clip`、`args_map_the_filter_and_audio`、`tkhd_dimensions_are_read_from_a_synthetic_mp4`）。
+2. `node scripts/ui_smoke.mjs`：**326 passed, 0 failed, 326 total**；`PASS P8.36` 数得 **70** 条，`FAIL` 0 条；与 `verify-shell/p836_smoke.out` 一致。
+3. 对照实验独立重做 2 组：
+   - F2（`app.js` 删 `edgeVerdict` 的 `typesCompatible` 分支）：**322 passed, 4 failed, 326 total**；4 红为 `P5: type mismatch blocked locally (no update_project)`、`P5: type mismatch error shown`、`P8.36: a mismatched drop marks the target bad and the ghost red`、`P8.36: mismatch writes nothing and surfaces in the error bar`，与 `p836_cf_F2.out` 逐名一致。
+   - F4（`executor.rs` 把 `recover_interrupted(now)` 换成空操作）：runtime 只有 `p8_video` **12 passed; 1 failed**，红名 `video_generate_restart_marks_unfinished_tasks_interrupted`（left `Processing` / right `Interrupted`），其余 runtime 套件仍绿；与 `p836_cf_F4.out` 一致。
+   - 每组恢复后 `restored identical: True`；`cmp` 确认仓库文件与 `verify-shell/app.js.p836.bak`（80,983 B）、`executor.rs.p836.bak`（137,035 B）、`video.rs.p836.bak`（33,559 B）字节相同；`git status --short` 仍为 14 `M` + 4 `??`（`DESIGN-video.md`、`video_site.rs`、`video.rs`、`p8_video.rs`），无残留补丁。
+4. 本机 `ffmpeg` / `ffprobe` 均不在 PATH —— 与文档「本机无 ffmpeg，真跑未验证」一致。
+
+**B. 代码逐条**
+
+- `domain.rs`：`VideoGenerate` :83、`VideoCompose` :85（在 `GroupChat` 之后）；`ALL: [NodeKind; 17]` :100（`VideoGenerate` :106、`VideoCompose` :107）；`as_str` :129/:130；`node_ports` :193 `video_generate` 入 `prompt:Text, firstFrame:Text, refImages:Json, context:Text` / 出 `video:Json, file:Text`，:199 `video_compose` 入 `clips:Json, audio:Text` / 出同上。
+- `catalog.rs`：label :47/:48；`default_config` `video_generate` 9 键 :85（`botId, model, durationSec:8, aspect:"9:16", prompt, timeoutSec:600, pollMs:3000, busyRetries:3, maxRefImages:3`）、`video_compose` 5 键 :98；`is_executable` :35 走 `ALL.contains`。
+- `executor.rs`：`run_node` 分派 :457-458；`run_video` :2023 起 —— config 校验 :2039、bot 存在且 enabled :2070/:2072、`task_id` 生成后 `recover_interrupted(now)` 调用 :2106 且逐条记事件 :2113；`backoff = poll_ms.max(1)` :2121、`deadline` :2122；submit 循环 cancel :2127-2138、`Busy && busy_left>0` 退避 :2150-2163（`sleep(backoff)` :2161、`backoff = (backoff*2).min(MAX_BUSY_BACKOFF_MS)` :2162）；poll 循环顺序 `Completed` :2182 → `Failed` :2185 → `poll_cancel` :2192 → `deadline` :2205（`Cancel` 远端 + `Failed` + `"timeout after Ns"` + 事件 + `NodeFail::retryable` :2220）→ `Poll` :2226；download `DOWNLOAD_RETRIES` :2267、`Io && dl_left>0` :2281、空字节 :2292、`mp4_dimensions` 兜底 :2300、`write_artifact_bytes(&self.project.id, node_id, &task_id, attempt, "mp4", &bytes)` :2308 → `artifacts/<safe(node_id)>-<safe(task_id)>-<attempt>.mp4`（store.rs:173）；`fail_video` :2354-2379（`retryable()` 决定 `NodeFail`）；`run_compose` :2383 起（缺 ffmpeg → `NodeFail::config("… ffmpeg not found ({ffmpeg})")`、非零退出 → 删 tmp + stderr 尾 400 字符 → config，:2488 `mp4_dimensions` 兜底、:2492 写产物）；`cacheable` :2988-2996 对两视频节点只在 `value["status"] == "completed"`；`compose_clips` :2934-2982 含 `Value::String` 分支（trim 空 → 空；`[`/`{` 开头且 `from_str` 成功且是 array/object → 递归；否则裸 clip 名）。
+- `video.rs`：`compose_clip_filter` :768-780 —— contain :773 `scale=W:H:force_original_aspect_ratio=decrease,pad=…,setsar=1`、cover :776 `scale=W:H:force_original_aspect_ratio=increase,crop=W:H,setsar=1`，其它 fit → `Err`；grep `scale=` 仅 :773/:776 与测试断言 :907/:916/:917/:941，**全模块无裸 `scale=W:H`**；`compose_filter_graph` :784-804（n==0 报错、n==1 `[v0]null[vout]`、n>1 `[v0]…[vN-1]concat=n=N:v=1:a=0[vout]`）；`ComposeConfig::size()` :746-762（16:9 → `h*16/9`、否则 `h*9/16`、`even()` max(2) 奇数减 1）；`recover_interrupted` :511-526（只改非终态行 → `Interrupted` + `error="app restarted mid-task"` + `updated_at=now`，保留 `progress`，终态行不动，`changed` 非空才 save）；`b64_decode` :863；`mp4_dimensions` :682-697 + `find_box` :653-678（`tkhd` 末 8 字节 16.16，size==1 走 64 位 largesize，size==0 到 EOF）；常量 :27-48（`MAX_BUSY_BACKOFF_MS = 8_000` :42）；`task_id` :530。
+- `video_site.rs`：所有脚本都是同步 IIFE 返回普通对象（`submit_script` :38-80、`poll_script` :85-132、`cancel_script` :135-148、`download_start_script` :153-179、`DOWNLOAD_READ_SCRIPT` :182），无 `async`/`await`；`task_from` :186-232 —— 仅当 `v["status"]` 不是字符串且 `error` 是字符串时映射 `{error:kind}`，否则按 status 映射（未知 → `Processing`），`progress … .min(100) as u8`，`error` 只在 `Failed` 时取；`video_url_of` :235-245 只留 `scheme://host` + `/video`；`ensure_video_page` :249-278（href 不含 `/video` 先导航 + 800 ms，再 400 ms 轮询到 20 s deadline）。
+- `bot_cmds.rs`：`WebviewRunner::video` :1069-1104（Submit/Poll/Cancel → `video_eval`，Download 无 url → `Config`，否则 `video_download`）；`video_eval` :1106-1138 持 `account_turn_lock`（:1123）后 `activate_window → ensure_video_page → eval_value`；`video_download` :1140-1163（`download_start_script` → 每 400 ms 读 → `done` 时 `error` → `Io`，否则 `b64_decode`，空 → `Io("the video page returned 0 bytes")`，120 s 上限 → `Io("video download timed out after 120s")`）；`project_artifact_media` :270-296（`MAX_MEDIA_BYTES = 8*1024*1024` :275，`artifact_path` → 超限报错 → `fs::read` → `{name, mime, bytes, base64}`）；`main.rs` 注册命令。
+- `app.js`：`edgeVerdict` :852-873（未知节点/未知端口/`!typesCompatible`/重复边 → bad，否则 ok），`connectPorts` :875-887 与 `dragVerdict` :928-940 都调它（:878 / :939）；`dragVerdict` 另拦同方向（:932）与自连（:938）；`onPortClick` :829-847 有 `portClickMuted` 早退（:831）；`DRAG_THRESHOLD = 6` :911；`onPortPointerDown` :942-969；`onDragMove` :977-996（过阈值才 `preventDefault` + 清 `linkFrom` + `port-dragging` + ghost）；`updateDragHover` :1004-1031（`elementFromPoint` → `.closest(".port")` → `dragVerdict`，清旧 `drop-ok/drop-bad`）；`drawGhost` :1033-1067（恒 out→in，`bad` 类）；`endDragCommon` :1069-1083；`mutePortClick` :1085-1090（`setTimeout 0` 复位）；`onDragEnd` :1092-1107 四分支（`!d.moved` → return 走 click；无 hover/none → 静默；bad → `editError` + `renderProject`；ok → 归一化 + `connectPorts`）；`onDragCancel` :1109-1112；`drawEdges` :1114-1157（每条边先 `edge-hit` 后 `edge-line`，两者都挂 `data-edge-index`，click 绑在 hit 上，含 `<title>`）；`videoProgressOf` :1179-1194；`clampCfgNum` :1262-1267；inspector 行显隐 :1354-1355、回填 :1481-1499；meta :1604-1614；进度条只 `video_generate` :1626-1638；端口按钮 :1673-1700；`MEDIA_MIME` :1783-1788、`openVideoArtifact` :1819-1849（先 revoke 旧 URL :1832-1835、`onloadedmetadata` 设 `aspect-ratio`）、`closePreview` :1851-1870（`pause` + `removeAttribute("src")` + `load()` + revoke 并置 null）；Esc 处理 :2325-2337（`wb.drag` 先 `onDragCancel`）。
+- `index.html` / `style.css`：`#wb-ghost`、`#ins-video-row`、`#ins-compose-row`、`#wb-preview-stage` + `<video id="wb-preview-video">` 均在；`.edges path.edge-line{pointer-events:none}`、`.edges path.edge-hit{stroke-width:14;pointer-events:stroke}`、`.ghost-layer`/`.ghost-line`/`.ghost-line.bad`/`.port.drop-ok`/`.port.drop-bad`/`body.port-dragging`、`.preview-stage video{object-fit:contain}` 均在；`.port` 无 `touch-action:none`（已列缺口）。
+
+**C. 文档核对**
+
+- 行数/字节与文档一致：`video.rs` 971 行 33,559 B（5 单测）、`p8_video.rs` 945 行（13 tests）、`video_site.rs` 379 行（6 tests）、`executor.rs` 3347 行 137,035 B、`app.js` 2374 行 80,983 B、`index.html` 302 行、`style.css` 1564 行、`ui_smoke.mjs` 1626 行、`VERIFICATION.md` 2250 行、`rust/README.md` 1815 行、`DESIGN-video.md` 367 行 24,507 B。
+- 行尾：`VERIFICATION.md` CRLF 2250 / bare LF 0；`rust/README.md` CRLF 1815 / bare LF 0；`DESIGN-video.md` CRLF 0 / LF 367；`REVIEW.md` CRLF 0；`ui_smoke.mjs` CRLF 1626 / bare LF 0；`app.js` CRLF 0。与约定一致。
+- `VERIFICATION.md` 对照红数（F1 6 / F2 4 / F3 3 / F4 1）、smoke 数（326 / P8.36 70）、cargo 数、备份文件名与字节数均与实测一致；`rust/README.md` 的 `v-vt-xxxxxxxx-<attempt>.mp4` 与 `write_artifact_bytes` 实参（`node_id` 为 `v` 时）一致。
+- `DESIGN-video.md` §8（:360-367）的偏差表与代码一致（校验范围、无 `transitionSec`、站点选择器在 `apps/desktop/src/video_site.rs`、产物名、`project_artifact_media` 8 MB、无 asset protocol、`compose_clips` 裸字符串）——唯 §8 未提 `default_config` 的「9 键 + 3 扩展」笔误（见发现表）。
+
+### 发现表
+
+| 严重度 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- |
+| 低 | `app.js:852-873` `edgeVerdict` | 不查自连：click 路径（`onPortClick` :846 → `connectPorts` :875）可提交同节点自环边（如 `video.video`(json out) → `video.refImages`(json in)，类型兼容），本地判 ok 并 `saveGraph`，后端 `validate` 才以 `Cycle` 拒，错误条显示后端文案而非本地「不能连自己」；拖拽路径由 `dragVerdict` :938 本地拦。不落盘、不丢数据 | `app.js:852-873, :875-887, :938, :747-753`；`graph.rs:101-124, :127-179`（`Cycle` :177） |
+| 低 | `executor.rs:2179-2223` poll 循环 | 只把 `Completed`/`Failed` 当终态快照；`task_from`（`video_site.rs:211-217`）能产出 `Cancelled`/`Interrupted` 快照，进 poll 后既不 break 也不 fail，一直轮询到 deadline 再标 `Failed("timeout after Ns")`（retryable，自动重试会重投）。当前 `poll_script` 只返回 completed/failed/processing，真驱动下不可达 | `executor.rs:2182-2190, :2205-2223`；`video_site.rs:85-132, :211-217` |
+| 低 | `executor.rs:2122, :2150-2163` | `deadline` 在 submit 循环前定，busy 退避 `sleep(backoff)` 不检查 deadline；`timeoutSec` 很小 + `busyRetries>0` 时最多超出约 Σ min(pollMs·2^k, 8000)（≤ 40 s）才进 poll 立刻判超时 | `executor.rs:2121-2122, :2150-2163`；`video.rs:42`（`MAX_BUSY_BACKOFF_MS = 8_000`） |
+| 低 | `app.js:1179-1194` `videoProgressOf` | 正则 `/([a-z_]+) (\d+)%$/` 先于关键字分支；`fail_video` 事件文本 `failed: {kind}: {message}`（`executor.rs:2369`）若站点 message 尾恰为 `word NN%`（如 `code 30%`）会显示 `code 30%` 而非 `failed`；`composed` 分支（:1192）对只渲染 `video_generate` 进度条（:1626-1638）不可达；`submit busy, retrying` 事件（`executor.rs:2159`）不命中任何分支，会回退到更旧的 `submitted` | `app.js:1179-1194, :1626-1638`；`executor.rs:2159, :2369` |
+| 低 | `VERIFICATION.md` 末「未验证/已知缺口（P8.36 后）」 | 括注称 `DESIGN-video.md` 写 `timeoutSec ≥ 30` / `pollMs ≥ 1000`，实际 `DESIGN-video.md:81` 已写 `pollMs ∈ [1, 60000]` / `timeoutSec ∈ [1, 1800]`，同文件 :362 亦以代码为准 —— 该描述对 DESIGN 现状过期 | `DESIGN-video.md:81, :360-367` |
+| 低 | `DESIGN-video.md` | 自身小瑕：:65「9 键 + 3 扩展」而 `catalog.rs:85` 实为 9 键无扩展；两个 `## 8.` 标题（:344、:360）；:34 引 `bot_cmds.rs:1000`，`account_turn_lock` 现为 :1034 | 行号如上 |
+| 低 | `ui_smoke.mjs:1219` 等 | `P8.36: a composed task renders no bar either` 结构性恒真（compose 卡片永不渲染 `.node-progress`，push 事件前后相同）；`dragPort`（:1078-1100）只发 `PointerEvent` 不发 `click`，`mutePortClick`（`app.js:1085-1090`）无断言覆盖 | `ui_smoke.mjs:1078-1100, :1215-1219`；`app.js:831, :1085-1090` |
+
+### NOTE（不阻塞）
+
+- 状态机出口齐全：config 错误发生在建行前；submit 错误 / busy 耗尽 / poll 失败 / 超时 / 取消 / download 失败都经 `fail_video` 或显式分支落盘并记事件；`save_video_task` 失败时返回 `NodeFail::retryable`，行留非终态，下次 `recover_interrupted` 收口，不会留下永久的「假 processing」。
+- `recover_interrupted` 与新任务行同 id：`task_id` 含 `now` 与 `attempt`（`video.rs:530`），同毫秒同 attempt 才可能撞；调用点在 `task_id` 生成之后、新行 save 之前（`executor.rs:2106` vs `:2125`），撞了也只是新 queued 行覆盖 interrupted 行 —— 概率极低，可忽略。
+- `cacheable` 不会把半成品当 completed：`status:"completed"` 只在完整字节写入后由 `run_video` / `run_compose` 构造；空字节走 `fail_video(Io)` 不进缓存。
+- `compose_clips` 字符串分支：`[`/`{` 开头且 `serde_json::from_str` 成功且是 array/object 才递归，否则当裸 clip 名；clip 文件名恰为合法 JSON 对象字面量（如 `{"file":"a.mp4"}`）才会歧义，极怪例。
+- `clampCfgNum`（`app.js:1262-1267`）：空串删键（走 executor 默认）；`"0"` 保留 0（`busyRetries` min 0，smoke 已断言）；`"abc"` → NaN → 删键；`"12abc"` → `parseInt` 12（非严格）。与 `VideoConfig::from_node` / `ComposeConfig::from_node` 范围一致（`video.rs:571-622, :713-742`）。
+- `elementFromPoint` 与 `edge-hit` 14 px：`.edges` 在 `#wb-canvas` 中先于卡片绘制，卡片内 `.port` 在后同层 → 端口中心命中的是 `.port` 不是 `path.edge-hit`（smoke 的 9 项拖拽在 `placeCards` 布局下已走通）；此结论依赖 `#wb-edges` 保持在卡片之前的 DOM 顺序，若把 edges/ghost 挪到卡片之后就需重测。ghost 层 `pointer-events:none` 不参与命中。
+- `project_artifact_media`（`bot_cmds.rs:270-296`）：`len > 8 MB` 拒、恰好 8 MB 允许（base64 后 ~10.7 MB 过 IPC，设计如此）；`artifact_path` → `safe_artifact_name` 拒 `/ \ .. :` 且 `is_file()`；`project_id` 未单独校验，与既有 `project_artifact_text` 同模式。
+- `b64_decode`（`video.rs:863`）与 `mp4_dimensions`（`video.rs:682-697`）：`tkhd` 取末 8 字节 16.16 定点；`size==1` 走 64 位 largesize、`size==0` 到 EOF；`moov` 在文件尾的大文件整段读入内存（文档已列缺口）。
+- `video_eval` 持 `account_turn_lock`（`bot_cmds.rs:1123`）—— 每号串行，与设计一致；`video_download` 400 ms 轮询 / 120 s 上限（:1150-1162）。
+- 验证环境：本机无 ffmpeg/ffprobe，`video_compose` 真跑与 `video_site.rs` 选择器真站验收均未执行，文档已如实列在「未验证 / 已知缺口」，不构成虚报。
+
+### 必须修改项（若有）
+
+无。
+
+### 结论
+
+**PASS WITH NOTES** —— 高 0 / 中 0 / 低 7。
+
+理由：两套测试独立复跑与文档数字逐项一致（cargo `0/35/23/6/23/13/4/26/13/32/13/13` 全绿；smoke 326/0/326，`PASS P8.36` 70 条），F2（4 红）与 F4（1 红）独立重做红名与留档完全一致且无残留补丁；关键实现点（`edgeVerdict` 唯一判定、`onDragEnd` 四分支、`compose_clip_filter` 无裸 `scale`、`recover_interrupted` 只改非终态、`task_from` 只在无 `status` 时映射错误类、`video_eval` 持锁、8 MB 上限、`closePreview` 释放 URL）逐条与文档相符；未发现语义缺陷、崩溃路径、静默错数据或文档虚报。7 条低级别问题均为：click 路径自环缺本地拦截（后端仍拦、不落盘）、poll 对 cancelled/interrupted 快照不终态（真驱动不可达）、submit 退避不看 deadline（只多等）、进度条正则边界与 `composed` 分支不可达、以及 3 处文档/测试小瑕（VERIFICATION 对 DESIGN 的过期括注、DESIGN 自身笔误、smoke 一条结构性恒真断言 + `mutePortClick` 未覆盖）。均不阻塞。

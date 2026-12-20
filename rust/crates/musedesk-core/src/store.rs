@@ -167,6 +167,55 @@ impl Store {
         Ok(p)
     }
 
+    /// P8.36: binary artifact named `{task_id}-{tag}-{attempt}.{ext}` (video / audio / image).
+    /// `ext` goes through `safe_artifact_ext` so a bad config cannot drop an executable file
+    /// into `artifacts/`.
+    pub fn write_artifact_bytes(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        tag: &str,
+        attempt: u32,
+        ext: &str,
+        bytes: &[u8],
+    ) -> io::Result<PathBuf> {
+        let ext = safe_artifact_ext(ext);
+        let dir = self.project_dir(project_id).join("artifacts");
+        fs::create_dir_all(&dir)?;
+        let p = dir.join(format!(
+            "{}-{}-{attempt}.{ext}",
+            safe_component(task_id),
+            safe_component(tag)
+        ));
+        atomic_write(&p, bytes)?;
+        Ok(p)
+    }
+
+    /// Absolute path of one artifact by bare file name, or `None` when the name tries to escape
+    /// `artifacts/` (separators, `..`, drive letters) or the file does not exist.
+    pub fn artifact_path(&self, project_id: &str, name: &str) -> Option<PathBuf> {
+        if !safe_artifact_name(name) {
+            return None;
+        }
+        let p = self.project_dir(project_id).join("artifacts").join(name);
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    /// P8.36: reads one binary artifact (mp4 / image / audio) by bare file name.
+    pub fn read_artifact_bytes(&self, project_id: &str, name: &str) -> io::Result<Vec<u8>> {
+        let p = self.artifact_path(project_id, name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("artifact not found: {name}"),
+            )
+        })?;
+        fs::read(p)
+    }
+
     pub fn write_summary(&self, project_id: &str, text: &str) -> io::Result<()> {
         let p = self.project_dir(project_id).join("summary.md");
         atomic_write(&p, text.as_bytes())
@@ -182,6 +231,25 @@ fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
     let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{line}")?;
     Ok(())
+}
+
+/// Bare artifact file name guard (shared by `artifact_path` and the desktop artifact commands):
+/// not empty, no path separator, no `..`, no `:` (drive letter / NTFS stream).
+pub fn safe_artifact_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains(':')
+}
+
+/// Whitelisted binary artifact extensions; anything else becomes `bin`.
+pub fn safe_artifact_ext(ext: &str) -> String {
+    let e = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match e.as_str() {
+        "mp4" | "mov" | "webm" | "png" | "jpg" | "jpeg" | "m4a" | "mp3" | "wav" => e,
+        _ => "bin".to_string(),
+    }
 }
 
 /// File-name safe component for artifact names: keeps unicode alphanumerics plus `-` and `_`,

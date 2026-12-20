@@ -1,0 +1,945 @@
+//! P8.36: the video nodes — `video_generate` (site async task, muse2api-style) and
+//! `video_compose` (local ffmpeg).
+//!
+//! Contract pinned here:
+//! - `video_generate` drives submit -> poll (every `pollMs`) -> download -> binary artifact,
+//!   persisting `video/tasks.json` after every state change; the output carries the task
+//!   snapshot on `video` and the artifact name on `file`;
+//! - submit `Busy` backs off and retries at most `busyRetries` times; `SiteChanged` / `Auth` /
+//!   config errors are not retried; a timed-out task cancels the remote and fails retryable;
+//! - a cancel flag (or `state.cancelled`) cancels the remote and marks the row `cancelled`;
+//! - a non-terminal row left by a previous process becomes `interrupted` on the next run;
+//! - a download `Io` error is retried twice; the mp4's real frame size is read from `tkhd`;
+//! - only a `completed` video is cached — failed / cancelled rows are resubmitted on a rerun;
+//! - `video_compose` validates clips, builds a `contain` / `cover` filter graph that never
+//!   stretches, and reports a missing ffmpeg as a deterministic config error.
+
+use musedesk_core::domain::{Bot, BotRole, Edge, Graph, Node, NodeKind, PortRef, Project};
+use musedesk_core::graph::NodeState;
+use musedesk_core::store::Store;
+use musedesk_runtime::bots::*;
+use musedesk_runtime::executor::*;
+use musedesk_runtime::projects::*;
+use musedesk_runtime::video::*;
+use serde_json::json;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("musedesk-p8v-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn bot_draft(name: &str) -> BotDraft {
+    BotDraft {
+        account_id: "acc-1".into(),
+        name: name.into(),
+        role: Some(BotRole::Worker),
+        role_card: format!("你是{name}"),
+        output_format: "Markdown".into(),
+        private_memory: String::new(),
+    }
+}
+
+fn project_draft(member: &str) -> ProjectDraft {
+    ProjectDraft {
+        name: "P8.36 视频".into(),
+        brief: "出一段视频".into(),
+        goal: String::new(),
+        member_bot_ids: vec![member.to_string()],
+        graph: None,
+        max_dispatches: None,
+        require_human_approval: false,
+    }
+}
+
+fn node(id: &str, kind: NodeKind, config: serde_json::Value) -> Node {
+    Node {
+        id: id.into(),
+        kind,
+        title: id.into(),
+        config,
+    }
+}
+
+fn edge(from: (&str, &str), to: (&str, &str)) -> Edge {
+    Edge {
+        from: PortRef {
+            node: from.0.into(),
+            port: from.1.into(),
+        },
+        to: PortRef {
+            node: to.0.into(),
+            port: to.1.into(),
+        },
+    }
+}
+
+fn set_graph(store: &Store, project_id: &str, graph: Graph) {
+    update_project(
+        store,
+        project_id,
+        ProjectPatch {
+            graph: Some(graph),
+            ..Default::default()
+        },
+        1_500,
+    )
+    .unwrap();
+}
+
+fn exec_for(store: &Store, project_id: &str) -> Executor {
+    Executor::new(
+        store.clone(),
+        load_project(store, project_id).unwrap(),
+        list_bots(store).unwrap(),
+    )
+}
+
+fn setup(tag: &str) -> (Store, Project, Bot) {
+    let dir = temp_dir(tag);
+    let store = Store::new(&dir);
+    let bot = create_bot(&store, bot_draft("画师"), 1_000).unwrap();
+    let placeholder = create_bot(&store, bot_draft("占位成员"), 900).unwrap();
+    let project = create_project(&store, project_draft(&placeholder.id), 2_000).unwrap();
+    (store, project, bot)
+}
+
+fn events_of(store: &Store, project_id: &str, kind: &str) -> Vec<String> {
+    store
+        .read_events(project_id)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == kind)
+        .map(|e| e.text.clone().unwrap_or_default())
+        .collect()
+}
+
+fn tasks(store: &Store, project_id: &str) -> Vec<VideoTask> {
+    VideoTaskStore::new(store.clone(), project_id)
+        .load()
+        .into_values()
+        .collect()
+}
+
+/// A tiny but structurally valid mp4 header: `ftyp` + `moov/trak/tkhd(w x h)`.
+fn fake_mp4(w: u32, h: u32) -> Vec<u8> {
+    let mut tkhd_payload = vec![0u8; 84];
+    let n = tkhd_payload.len();
+    tkhd_payload[n - 8..n - 4].copy_from_slice(&(w << 16).to_be_bytes());
+    tkhd_payload[n - 4..].copy_from_slice(&(h << 16).to_be_bytes());
+    let mut tkhd = Vec::new();
+    tkhd.extend_from_slice(&((8 + tkhd_payload.len()) as u32).to_be_bytes());
+    tkhd.extend_from_slice(b"tkhd");
+    tkhd.extend_from_slice(&tkhd_payload);
+    let mut trak = Vec::new();
+    trak.extend_from_slice(&((8 + tkhd.len()) as u32).to_be_bytes());
+    trak.extend_from_slice(b"trak");
+    trak.extend_from_slice(&tkhd);
+    let mut moov = Vec::new();
+    moov.extend_from_slice(&((8 + trak.len()) as u32).to_be_bytes());
+    moov.extend_from_slice(b"moov");
+    moov.extend_from_slice(&trak);
+    let mut file = Vec::new();
+    file.extend_from_slice(&20u32.to_be_bytes());
+    file.extend_from_slice(b"ftypisom");
+    file.extend_from_slice(&[0u8; 8]);
+    file.extend_from_slice(&moov);
+    file
+}
+
+/// Scripted `NodeRunner::video`: wraps `MockVideoDriver`, logs every action, and lets a test
+/// fail the next N submit / poll / download actions with a chosen error.
+struct VideoRunner {
+    driver: MockVideoDriver,
+    actions: RefCell<Vec<String>>,
+    submit_fail: RefCell<VecDeque<VideoError>>,
+    poll_fail: RefCell<VecDeque<VideoError>>,
+    download_fail: RefCell<VecDeque<VideoError>>,
+    /// `(action label, store, project_id)`: when the driver is asked to do that action it also
+    /// raises the project cancel flag, the way a user pressing Stop mid-task would.
+    cancel_on: RefCell<Option<(String, Store, String)>>,
+}
+
+impl VideoRunner {
+    fn new() -> Self {
+        Self {
+            driver: MockVideoDriver::new(),
+            actions: RefCell::new(Vec::new()),
+            submit_fail: RefCell::new(VecDeque::new()),
+            poll_fail: RefCell::new(VecDeque::new()),
+            download_fail: RefCell::new(VecDeque::new()),
+            cancel_on: RefCell::new(None),
+        }
+    }
+
+    /// Raises the cancel flag as soon as the driver performs `label` (`submit` / `poll` / ...).
+    fn cancel_on(&self, label: &str, store: &Store, project_id: &str) -> &Self {
+        *self.cancel_on.borrow_mut() = Some((label.to_string(), store.clone(), project_id.to_string()));
+        self
+    }
+
+    fn snap(&self, status: VideoStatus, progress: u8, url: Option<&str>) -> &Self {
+        let mut t = MockVideoDriver::snapshot("remote-1", status, progress);
+        t.url = url.map(str::to_string);
+        self.driver.push_poll(Ok(t));
+        self
+    }
+
+    fn download_ok(&self, bytes: Vec<u8>) -> &Self {
+        self.driver.push_download(Ok(bytes));
+        self
+    }
+
+    fn submit_busy(&self, n: usize) -> &Self {
+        for _ in 0..n {
+            self.submit_fail
+                .borrow_mut()
+                .push_back(VideoError::Busy("site overloaded (503)".into()));
+        }
+        self
+    }
+
+    fn count(&self, label: &str) -> usize {
+        self.actions.borrow().iter().filter(|a| *a == label).count()
+    }
+
+    fn actions(&self) -> Vec<String> {
+        self.actions.borrow().clone()
+    }
+}
+
+impl NodeRunner for VideoRunner {
+    fn run(&self, _req: &NodeRequest) -> Result<NodeOutput, String> {
+        Err("video runner: `run` is not used".into())
+    }
+
+    fn video(&self, action: &VideoAction) -> Result<VideoReply, VideoError> {
+        let label = action.label().to_string();
+        self.actions.borrow_mut().push(label.clone());
+        if let Some((want, store, project_id)) = self.cancel_on.borrow().clone() {
+            if want == label {
+                let _ = store.request_cancel(&project_id);
+            }
+        }
+        match action {
+            VideoAction::Submit(s) => {
+                if let Some(e) = self.submit_fail.borrow_mut().pop_front() {
+                    return Err(e);
+                }
+                self.driver.submit(s).map(VideoReply::Task)
+            }
+            VideoAction::Poll {
+                task_id, remote_id, ..
+            } => {
+                if let Some(e) = self.poll_fail.borrow_mut().pop_front() {
+                    return Err(e);
+                }
+                self.driver
+                    .poll(task_id, remote_id.as_deref())
+                    .map(VideoReply::Task)
+            }
+            VideoAction::Download { task_id, url, .. } => {
+                if let Some(e) = self.download_fail.borrow_mut().pop_front() {
+                    return Err(e);
+                }
+                self.driver
+                    .download(task_id, url.as_deref())
+                    .map(VideoReply::Bytes)
+            }
+            VideoAction::Cancel {
+                task_id, remote_id, ..
+            } => self
+                .driver
+                .cancel(task_id, remote_id.as_deref())
+                .map(VideoReply::Task),
+        }
+    }
+}
+
+fn video_cfg(bot: &Bot) -> serde_json::Value {
+    json!({
+        "botId": bot.id,
+        "durationSec": 8,
+        "aspect": "9:16",
+        "prompt": "出一段视频",
+        "timeoutSec": 30,
+        "pollMs": 1,
+        "busyRetries": 3,
+    })
+}
+
+fn single(node_kind: NodeKind, cfg: serde_json::Value) -> Graph {
+    Graph {
+        nodes: vec![node("v", node_kind, cfg)],
+        edges: vec![],
+    }
+}
+
+/// Runs one single-node graph with the given node config and returns the executor.
+fn run(store: &Store, project: &Project, graph: Graph, runner: &VideoRunner, now: i64) -> Executor {
+    set_graph(store, &project.id, graph);
+    let mut exec = exec_for(store, &project.id);
+    exec.start(now, runner).unwrap();
+    exec
+}
+
+// ---------------------------------------------------------------------------
+// video_generate: happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn video_generate_submits_polls_downloads_and_writes_the_mp4() {
+    let (store, project, bot) = setup("happy");
+    let mp4 = fake_mp4(1080, 1920);
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Processing, 10, None)
+        .snap(VideoStatus::Processing, 60, None)
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(mp4.clone());
+
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, video_cfg(&bot)),
+        &runner,
+        3_000,
+    );
+
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+    let out = exec.state.runs["v"].output.clone().unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    let file = out["file"].as_str().unwrap().to_string();
+    assert!(file.starts_with("v-vt-"), "{file}");
+    assert!(file.ends_with("-1.mp4"), "{file}");
+    assert_eq!(out["video"]["taskId"], out["video"]["taskId"].as_str().unwrap());
+    assert_eq!(out["video"]["progress"].as_u64(), Some(100));
+    assert_eq!(out["video"]["durationSec"].as_u64(), Some(8));
+    assert_eq!(out["video"]["aspect"], "9:16");
+    // the driver reported no frame size: it is read from the mp4's tkhd box
+    assert_eq!(out["video"]["width"].as_u64(), Some(1080), "{out}");
+    assert_eq!(out["video"]["height"].as_u64(), Some(1920), "{out}");
+    assert_eq!(
+        out["video"]["url"],
+        "https://cdn.example/v.mp4",
+        "{out}"
+    );
+
+    // the artifact is on disk, byte-identical
+    let written = store.read_artifact_bytes(&project.id, &file).unwrap();
+    assert_eq!(written, mp4);
+
+    // one row in video/tasks.json, completed
+    let rows = tasks(&store, &project.id);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.status, VideoStatus::Completed);
+    assert_eq!(row.progress, 100);
+    assert_eq!(row.file.as_deref(), Some(file.as_str()));
+    assert_eq!(row.account_id, "acc-1");
+    assert_eq!(row.prompt, "出一段视频".to_string() + "");
+    assert_eq!(row.aspect, "9:16");
+    assert_eq!(row.width, 1080);
+    assert_eq!(row.height, 1920);
+    assert!(row.remote_id.is_some());
+
+    // submit once, poll three times (until completed), download once
+    assert_eq!(
+        runner.actions(),
+        vec!["submit", "poll", "poll", "poll", "download"]
+    );
+
+    // events: submitted -> progress -> completed -> artifact
+    let ev = events_of(&store, &project.id, "node.video_task");
+    assert!(ev.iter().any(|t| t.contains("submitted (8s, 9:16)")), "{ev:?}");
+    assert!(ev.iter().any(|t| t.contains("processing 10%")), "{ev:?}");
+    assert!(ev.iter().any(|t| t.contains("processing 60%")), "{ev:?}");
+    assert!(ev.iter().any(|t| t.contains("completed:")), "{ev:?}");
+    assert_eq!(events_of(&store, &project.id, "node.artifact").len(), 1);
+}
+
+#[test]
+fn video_generate_prompt_comes_from_the_input_port_and_context_is_appended() {
+    let (store, project, bot) = setup("prompt");
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+
+    let mut cfg = video_cfg(&bot);
+    cfg["prompt"] = json!("config 兜底文案");
+    let graph = Graph {
+        nodes: vec![
+            node("t", NodeKind::InputText, json!({ "text": "画一只在月球上写代码的猫" })),
+            node("c", NodeKind::InputText, json!({ "text": "9:16 竖屏，镜头缓慢推近" })),
+            node("v", NodeKind::VideoGenerate, cfg),
+        ],
+        edges: vec![
+            edge(("t", "out"), ("v", "prompt")),
+            edge(("c", "out"), ("v", "context")),
+        ],
+    };
+    let exec = run(&store, &project, graph, &runner, 3_000);
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+    let submits = runner.driver.submits();
+    assert_eq!(submits.len(), 1);
+    assert_eq!(
+        submits[0].prompt,
+        "画一只在月球上写代码的猫\n\n9:16 竖屏，镜头缓慢推近"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// video_generate: busy / timeout / cancel / restart / download retry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn video_generate_busy_submit_retries_then_succeeds() {
+    let (store, project, bot) = setup("busy-ok");
+    let runner = VideoRunner::new();
+    runner.submit_busy(2);
+    runner
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, video_cfg(&bot)),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+    assert_eq!(
+        runner.actions(),
+        vec!["submit", "submit", "submit", "poll", "download"]
+    );
+    let row = &tasks(&store, &project.id)[0];
+    assert_eq!(row.status, VideoStatus::Completed);
+    assert!(
+        row.warnings.iter().any(|w| w.contains("submit busy")),
+        "{:?}",
+        row.warnings
+    );
+    assert_eq!(row.warnings.len(), 2, "{:?}", row.warnings);
+}
+
+#[test]
+fn video_generate_busy_exhausted_fails_and_is_not_cached() {
+    let (store, project, bot) = setup("busy-fail");
+    // 3 retries per attempt, 2 attempts (maxAttempts = 2): 8 Busy replies exhaust both
+    let runner = VideoRunner::new();
+    runner.submit_busy(8);
+    let cfg = video_cfg(&bot);
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, cfg.clone()),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("busy"), "{err}");
+    assert_eq!(runner.count("submit"), 8, "{:?}", runner.actions());
+    assert_eq!(runner.count("poll"), 0);
+    // one failed row per attempt
+    let rows = tasks(&store, &project.id);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.status == VideoStatus::Failed), "{rows:?}");
+    assert!(!events_of(&store, &project.id, "node.retrying").is_empty());
+
+    // drop state (graph changed) keep cache: a failed video must be resubmitted, not replayed
+    let runner2 = VideoRunner::new();
+    runner2
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+    let graph2 = Graph {
+        nodes: vec![
+            node("v", NodeKind::VideoGenerate, cfg),
+            node("z", NodeKind::InputText, json!({ "text": "无关" })),
+        ],
+        edges: vec![],
+    };
+    set_graph(&store, &project.id, graph2);
+    let mut exec2 = exec_for(&store, &project.id);
+    exec2.start(3_500, &runner2).unwrap();
+    assert_eq!(runner2.count("submit"), 1, "failed video was not served from cache");
+    assert_eq!(exec2.state.runs["v"].state, NodeState::Done);
+}
+
+#[test]
+fn video_generate_timeout_cancels_the_remote_and_fails_retryable() {
+    let (store, project, bot) = setup("timeout");
+    let runner = VideoRunner::new();
+    // a single Processing snapshot repeats forever (MockVideoDriver repeats the last reply)
+    runner.snap(VideoStatus::Processing, 30, None);
+    let mut cfg = video_cfg(&bot);
+    cfg["timeoutSec"] = json!(1);
+    cfg["pollMs"] = json!(1);
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, cfg),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("timed out after 1s"), "{err}");
+    // both attempts timed out and cancelled their remote task
+    assert_eq!(runner.count("submit"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("cancel"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("download"), 0);
+    let rows = tasks(&store, &project.id);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows
+        .iter()
+        .all(|r| r.status == VideoStatus::Failed && r.error.as_deref().unwrap_or("").contains("timeout after 1s")));
+    assert!(events_of(&store, &project.id, "node.video_task")
+        .iter()
+        .any(|t| t.contains("timeout after 1s")));
+}
+
+#[test]
+fn video_generate_cancel_flag_marks_the_task_cancelled() {
+    let (store, project, bot) = setup("cancel");
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Processing, 20, None)
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+    // the user hits Stop while the remote task is still processing: the first poll raises the
+    // cancel flag, the next loop tick sees it and cancels the remote task
+    runner.cancel_on("poll", &store, &project.id);
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, video_cfg(&bot)),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Cancelled);
+    assert_eq!(runner.count("poll"), 1, "{:?}", runner.actions());
+    assert_eq!(runner.count("cancel"), 1, "{:?}", runner.actions());
+    assert_eq!(runner.count("download"), 0, "{:?}", runner.actions());
+    let rows = tasks(&store, &project.id);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].status, VideoStatus::Cancelled);
+    assert_eq!(rows[0].error.as_deref(), Some("cancelled by user"));
+    assert!(
+        events_of(&store, &project.id, "project.cancelled").len() == 1,
+        "{:?}",
+        events_of(&store, &project.id, "project.cancelled")
+    );
+}
+
+#[test]
+fn video_generate_restart_marks_unfinished_tasks_interrupted() {
+    let (store, project, bot) = setup("restart");
+    // a task left `processing` by a previous process
+    let mut orphan = VideoTask::queued(
+        "vt-orphan",
+        &VideoSubmit {
+            prompt: "旧任务".into(),
+            first_frame: None,
+            ref_images: vec![],
+            duration_sec: 8,
+            aspect: "9:16".into(),
+            model: String::new(),
+            account_id: "acc-1".into(),
+            bot_id: bot.id.clone(),
+            project_id: project.id.clone(),
+            node_id: "v".into(),
+            attempt: 1,
+        },
+        1_000,
+    );
+    orphan.status = VideoStatus::Processing;
+    orphan.progress = 40;
+    VideoTaskStore::new(store.clone(), &project.id)
+        .put(&orphan)
+        .unwrap();
+    // a finished row must be left alone
+    let mut done = orphan.clone();
+    done.task_id = "vt-done".into();
+    done.status = VideoStatus::Completed;
+    VideoTaskStore::new(store.clone(), &project.id)
+        .put(&done)
+        .unwrap();
+
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, video_cfg(&bot)),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+
+    let all = VideoTaskStore::new(store.clone(), &project.id).load();
+    let orphan = all.get("vt-orphan").unwrap();
+    assert_eq!(orphan.status, VideoStatus::Interrupted);
+    assert_eq!(orphan.error.as_deref(), Some("app restarted mid-task"));
+    assert_eq!(orphan.progress, 40, "progress is kept as evidence");
+    assert_eq!(all.get("vt-done").unwrap().status, VideoStatus::Completed);
+    assert!(
+        events_of(&store, &project.id, "node.video_task")
+            .iter()
+            .any(|t| t.contains("vt-orphan interrupted")),
+        "{:?}",
+        events_of(&store, &project.id, "node.video_task")
+    );
+    // the new run made its own task row
+    assert_eq!(all.len(), 3, "{all:?}");
+}
+
+#[test]
+fn video_generate_download_io_error_is_retried_twice() {
+    let (store, project, bot) = setup("dl-retry");
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+    runner
+        .download_fail
+        .borrow_mut()
+        .push_back(VideoError::Io("connection reset".into()));
+    runner
+        .download_fail
+        .borrow_mut()
+        .push_back(VideoError::Io("connection reset".into()));
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, video_cfg(&bot)),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+    assert_eq!(runner.count("download"), 3, "{:?}", runner.actions());
+    let row = &tasks(&store, &project.id)[0];
+    assert_eq!(row.status, VideoStatus::Completed);
+    assert_eq!(
+        row.warnings
+            .iter()
+            .filter(|w| w.contains("download failed"))
+            .count(),
+        2,
+        "{:?}",
+        row.warnings
+    );
+}
+
+// ---------------------------------------------------------------------------
+// video_generate: config errors + caching
+// ---------------------------------------------------------------------------
+
+#[test]
+fn video_generate_config_errors_are_not_retried_and_never_reach_the_driver() {
+    let (store, project, bot) = setup("cfg");
+    let base = video_cfg(&bot);
+    let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+        ("bad duration", json!({ "durationSec": 7 }), "durationSec"),
+        ("bad aspect", json!({ "aspect": "1:1" }), "aspect"),
+        ("bad timeout", json!({ "timeoutSec": 0 }), "timeoutSec"),
+        ("bad poll", json!({ "pollMs": 0 }), "pollMs"),
+        ("bad retries", json!({ "busyRetries": 9 }), "busyRetries"),
+        ("no bot", json!({ "botId": "" }), "botId"),
+        ("no prompt", json!({ "prompt": "" }), "prompt"),
+    ];
+    for (tag, patch, needle) in cases {
+        let mut cfg = base.clone();
+        for (k, v) in patch.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let runner = VideoRunner::new();
+        let exec = run(
+            &store,
+            &project,
+            single(NodeKind::VideoGenerate, cfg),
+            &runner,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+        );
+        assert_eq!(exec.state.runs["v"].state, NodeState::Failed, "{tag}");
+        let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+        assert!(err.contains(needle), "{tag}: {err}");
+        assert!(
+            runner.actions().is_empty(),
+            "{tag}: config error reached the driver: {:?}",
+            runner.actions()
+        );
+        assert!(
+            events_of(&store, &project.id, "node.retrying").is_empty(),
+            "{tag}: config error was retried"
+        );
+    }
+}
+
+#[test]
+fn video_generate_completed_video_is_cached_a_failed_one_is_not() {
+    // (a) completed -> cached: same graph/config/inputs, second run makes no driver call
+    {
+        let (store, project, bot) = setup("cache-ok");
+        let cfg = video_cfg(&bot);
+        let r1 = VideoRunner::new();
+        r1.snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+            .download_ok(fake_mp4(1080, 1920));
+        let exec = run(
+            &store,
+            &project,
+            single(NodeKind::VideoGenerate, cfg.clone()),
+            &r1,
+            3_000,
+        );
+        assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+        let file1 = exec.state.runs["v"].output.clone().unwrap()["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        set_graph(
+            &store,
+            &project.id,
+            Graph {
+                nodes: vec![
+                    node("v", NodeKind::VideoGenerate, cfg),
+                    node("z", NodeKind::InputText, json!({ "text": "无关" })),
+                ],
+                edges: vec![],
+            },
+        );
+        let r2 = VideoRunner::new();
+        let mut exec2 = exec_for(&store, &project.id);
+        exec2.start(3_500, &r2).unwrap();
+        assert!(r2.actions().is_empty(), "cached video hit the driver: {:?}", r2.actions());
+        let out2 = exec2.state.runs["v"].output.clone().unwrap();
+        assert_eq!(out2["file"].as_str(), Some(file1.as_str()), "{out2}");
+        assert!(!events_of(&store, &project.id, "node.cache_hit").is_empty());
+    }
+    // (b) failed -> not cached: rerun submits again
+    {
+        let (store, project, bot) = setup("cache-fail");
+        let cfg = video_cfg(&bot);
+        let r1 = VideoRunner::new();
+        r1.snap(VideoStatus::Failed, 0, None);
+        let exec = run(
+            &store,
+            &project,
+            single(NodeKind::VideoGenerate, cfg.clone()),
+            &r1,
+            3_000,
+        );
+        assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+        assert!(r1.count("submit") >= 1);
+
+        set_graph(
+            &store,
+            &project.id,
+            Graph {
+                nodes: vec![
+                    node("v", NodeKind::VideoGenerate, cfg),
+                    node("z", NodeKind::InputText, json!({ "text": "无关" })),
+                ],
+                edges: vec![],
+            },
+        );
+        let r2 = VideoRunner::new();
+        r2.snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+            .download_ok(fake_mp4(1080, 1920));
+        let mut exec2 = exec_for(&store, &project.id);
+        exec2.start(3_500, &r2).unwrap();
+        assert_eq!(r2.count("submit"), 1, "failed video was served from cache");
+        assert_eq!(exec2.state.runs["v"].state, NodeState::Done);
+    }
+}
+
+#[test]
+fn video_generate_ref_images_are_passed_and_capped() {
+    let (store, project, bot) = setup("refs");
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+    let mut cfg = video_cfg(&bot);
+    cfg["maxRefImages"] = json!(2);
+    // (a) a JSON array of two names reaches the driver: an empty Transform template parses the
+    // text into a real JSON array (a non-empty template would emit a string instead)
+    let graph = Graph {
+        nodes: vec![
+            node("t", NodeKind::InputText, json!({ "text": "用这两张图做参考" })),
+            node("rt", NodeKind::InputText, json!({ "text": "[\"a.png\",\"b.png\"]" })),
+            node("r", NodeKind::Transform, json!({ "template": "" })),
+            node("v", NodeKind::VideoGenerate, cfg.clone()),
+        ],
+        edges: vec![
+            edge(("t", "out"), ("v", "prompt")),
+            edge(("rt", "out"), ("r", "in")),
+            edge(("r", "out"), ("v", "refImages")),
+        ],
+    };
+    let exec = run(&store, &project, graph, &runner, 3_000);
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+    let submits = runner.driver.submits();
+    assert_eq!(submits.len(), 1);
+    assert_eq!(
+        submits[0].ref_images,
+        vec!["a.png".to_string(), "b.png".to_string()]
+    );
+
+    // (b) a string on the refImages port (a template with `{{in}}` emits text) is a config
+    // error, never silently ignored
+    let graph_str = Graph {
+        nodes: vec![
+            node("t", NodeKind::InputText, json!({ "text": "用这两张图做参考" })),
+            node("rt", NodeKind::InputText, json!({ "text": "[\"a.png\",\"b.png\"]" })),
+            node("r", NodeKind::Transform, json!({ "template": "\"{{in_str}}\"" })),
+            node("v", NodeKind::VideoGenerate, cfg),
+        ],
+        edges: vec![
+            edge(("t", "out"), ("v", "prompt")),
+            edge(("rt", "out"), ("r", "in")),
+            edge(("r", "out"), ("v", "refImages")),
+        ],
+    };
+    let exec2 = run(&store, &project, graph_str, &runner, 3_500);
+    assert_eq!(exec2.state.runs["v"].state, NodeState::Failed);
+    let err = exec2.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("refImages"), "{err}");
+    assert_eq!(runner.count("submit"), 1, "config error reached the driver");
+
+    // (c) the cap is enforced, not silently truncated
+    let ok = ref_images_from(Some(&json!(["a.png", "b.png"])), 2).unwrap();
+    assert_eq!(ok, vec!["a.png".to_string(), "b.png".to_string()]);
+    let too_many = ref_images_from(Some(&json!(["a.png", "b.png", "c.png"])), 2);
+    assert!(too_many.is_err(), "{too_many:?}");
+    assert!(ref_images_from(Some(&json!("a.png")), 2).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// video_compose
+// ---------------------------------------------------------------------------
+
+/// `clips` is a `Json` port, so a text clip name goes through a `Transform` (Json out) that
+/// emits it as a JSON string. Returns the two nodes + edges to wire into a compose graph.
+fn clip_nodes(text: &str) -> (Node, Node) {
+    (
+        node("t", NodeKind::InputText, json!({ "text": text })),
+        node("r", NodeKind::Transform, json!({ "template": "\"{{in_str}}\"" })),
+    )
+}
+
+#[test]
+fn video_compose_reports_missing_ffmpeg_and_bad_clips_as_config_errors() {
+    let (store, project, bot) = setup("compose-cfg");
+    let _ = &bot;
+    // a real artifact so the clip check passes and the ffmpeg probe is reached
+    let clip = store
+        .write_artifact_bytes(&project.id, "v", "vt-1", 1, "mp4", &fake_mp4(1080, 1920))
+        .unwrap();
+    let clip_name = clip.file_name().unwrap().to_string_lossy().to_string();
+
+    let runner = VideoRunner::new();
+    let cfg = json!({ "aspect": "9:16", "height": 1920, "fps": 30, "fit": "contain", "ffmpegPath": "definitely-not-ffmpeg-xyz" });
+    let (t, r) = clip_nodes(&clip_name);
+    let graph = Graph {
+        nodes: vec![t, r, node("v", NodeKind::VideoCompose, cfg)],
+        edges: vec![edge(("t", "out"), ("r", "in")), edge(("r", "out"), ("v", "clips"))],
+    };
+    let exec = run(&store, &project, graph, &runner, 3_000);
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("ffmpeg not found"), "{err}");
+    assert!(runner.actions().is_empty());
+    assert!(events_of(&store, &project.id, "node.retrying").is_empty());
+
+    // missing clip file -> config error before any process is spawned
+    let runner2 = VideoRunner::new();
+    let (t2, r2) = clip_nodes("no-such-clip.mp4");
+    let graph2 = Graph {
+        nodes: vec![
+            t2,
+            r2,
+            node(
+                "v",
+                NodeKind::VideoCompose,
+                json!({ "aspect": "9:16", "height": 1920, "fps": 30, "fit": "contain" }),
+            ),
+        ],
+        edges: vec![edge(("t", "out"), ("r", "in")), edge(("r", "out"), ("v", "clips"))],
+    };
+    let exec2 = run(&store, &project, graph2, &runner2, 4_000);
+    assert_eq!(exec2.state.runs["v"].state, NodeState::Failed);
+    let err2 = exec2.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err2.contains("clip not found"), "{err2}");
+
+    // bad fit value -> config error
+    let runner3 = VideoRunner::new();
+    let (t3, r3) = clip_nodes(&clip_name);
+    let graph3 = Graph {
+        nodes: vec![
+            t3,
+            r3,
+            node(
+                "v",
+                NodeKind::VideoCompose,
+                json!({ "aspect": "9:16", "height": 1920, "fps": 30, "fit": "stretch" }),
+            ),
+        ],
+        edges: vec![edge(("t", "out"), ("r", "in")), edge(("r", "out"), ("v", "clips"))],
+    };
+    let exec3 = run(&store, &project, graph3, &runner3, 5_000);
+    assert_eq!(exec3.state.runs["v"].state, NodeState::Failed);
+    let err3 = exec3.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err3.contains("fit must be contain or cover"), "{err3}");
+}
+
+#[test]
+fn video_compose_accepts_a_single_video_object_from_an_upstream_node() {
+    // clips may be a single `{file}` object (the `video` output of video_generate)
+    let (store, project, bot) = setup("compose-obj");
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+    let graph = Graph {
+        nodes: vec![
+            node("v", NodeKind::VideoGenerate, video_cfg(&bot)),
+            node(
+                "c",
+                NodeKind::VideoCompose,
+                json!({
+                    "aspect": "9:16", "height": 1920, "fps": 30, "fit": "contain",
+                    "ffmpegPath": "definitely-not-ffmpeg-xyz"
+                }),
+            ),
+        ],
+        edges: vec![edge(("v", "video"), ("c", "clips"))],
+    };
+    let exec = run(&store, &project, graph, &runner, 3_000);
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+    let gen = exec.state.runs["v"].output.clone().unwrap();
+    assert_eq!(
+        gen["video"]["file"].as_str(),
+        gen["file"].as_str(),
+        "the `video` port carries the artifact name: {gen}"
+    );
+    // the `{ file }` object was accepted as one clip: compose got past the clip check and
+    // reached the ffmpeg probe instead of failing with a clips-shape error
+    assert_eq!(exec.state.runs["c"].state, NodeState::Failed);
+    let err = exec.state.runs["c"].error.clone().unwrap_or_default();
+    assert!(err.contains("ffmpeg not found"), "{err}");
+    assert!(!err.contains("clips must be"), "{err}");
+    assert!(!err.contains("clip not found"), "{err}");
+}

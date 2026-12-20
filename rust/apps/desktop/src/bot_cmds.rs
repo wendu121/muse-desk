@@ -28,6 +28,7 @@ use musedesk_runtime::projects::{
 };
 use musedesk_runtime::site::is_muse_host;
 use musedesk_runtime::theater::extract_last_reply_script;
+use musedesk_runtime::video::{VideoAction, VideoError, VideoReply};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -256,6 +257,39 @@ pub fn project_artifact_text(
     } else {
         Ok(text)
     }
+}
+
+// ---------------------------------------------------------------------------
+// P8.36: binary artifacts for the <video> preview
+// ---------------------------------------------------------------------------
+
+/// One binary artifact (mp4 / webm / mov / m4a) as base64 so the UI can play it from a Blob URL.
+/// Capped at 8 MB: a bigger clip is refused with a message rather than pushed through the IPC
+/// bridge in one piece.
+#[tauri::command]
+pub fn project_artifact_media(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    const MAX_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
+    let store = workspace(&state);
+    let path = store
+        .artifact_path(&project_id, &name)
+        .ok_or_else(|| format!("artifact not found: {name}"))?;
+    let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    if len > MAX_MEDIA_BYTES {
+        return Err(format!(
+            "artifact {name} is {len} bytes; the preview bridge caps at {MAX_MEDIA_BYTES} bytes"
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "name": name,
+        "mime": musedesk_runtime::video::artifact_mime(&name),
+        "bytes": bytes.len(),
+        "base64": musedesk_runtime::video::b64_encode(&bytes),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +1061,103 @@ impl NodeRunner for WebviewRunner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         tauri::async_runtime::block_on(run_prompt_in_webview(app, account_id, prompt))
+    }
+
+    /// P8.36: one video driver action on the account's webview (`submit` / `poll` / `cancel` /
+    /// `download`). Each call takes the same per-account turn lock as a chat turn, so a video
+    /// task and a BotChat never type over each other on one account.
+    fn video(&self, action: &VideoAction) -> Result<VideoReply, VideoError> {
+        match action {
+            VideoAction::Submit(s) => {
+                let script = crate::video_site::submit_script(s);
+                let raw = video_eval(&self.app, &s.account_id, &script, 30_000)?;
+                Ok(VideoReply::Task(crate::video_site::task_from(&raw, "submit")?))
+            }
+            VideoAction::Poll {
+                task_id,
+                account_id,
+                remote_id,
+            } => {
+                let script = crate::video_site::poll_script(remote_id.as_deref().unwrap_or(""));
+                let raw = video_eval(&self.app, account_id, &script, 20_000)?;
+                Ok(VideoReply::Task(crate::video_site::task_from(&raw, task_id)?))
+            }
+            VideoAction::Cancel {
+                task_id,
+                account_id,
+                remote_id,
+            } => {
+                let script = crate::video_site::cancel_script(remote_id.as_deref().unwrap_or(""));
+                let raw = video_eval(&self.app, account_id, &script, 20_000)?;
+                Ok(VideoReply::Task(crate::video_site::task_from(&raw, task_id)?))
+            }
+            VideoAction::Download { account_id, url, .. } => {
+                let url = url.clone().ok_or_else(|| {
+                    VideoError::Config("download: the task has no result url yet".into())
+                })?;
+                Ok(VideoReply::Bytes(video_download(&self.app, account_id, &url)?))
+            }
+        }
+    }
+}
+
+/// Runs one video script on the account webview: activates the window, makes sure it is on the
+/// video page, then evals the script while holding the per-account turn lock.
+fn video_eval(
+    app: &AppHandle,
+    account_id: &str,
+    script: &str,
+    timeout_ms: u64,
+) -> Result<Value, VideoError> {
+    let state = app.state::<AppState>();
+    let account = {
+        let inner = state.inner.lock().map_err(|_| VideoError::Io(lock_err()))?;
+        inner
+            .book
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| VideoError::Config(format!("unknown account: {account_id}")))?
+    };
+    let turn = account_turn_lock(account_id);
+    let _turn = turn
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tauri::async_runtime::block_on(async {
+        let win = activate_window(app, &state, &account)
+            .await
+            .map_err(VideoError::Io)?;
+        crate::video_site::ensure_video_page(&win, &account.url).await?;
+        eval_value(&win, script, timeout_ms)
+            .await
+            .map_err(VideoError::Io)
+    })
+}
+
+/// Starts the in-page fetch (credentials included) and reads `window.__musedeskVideoDl` back
+/// until the bytes land, the page reports an error, or 120 s pass.
+fn video_download(app: &AppHandle, account_id: &str, url: &str) -> Result<Vec<u8>, VideoError> {
+    let start = crate::video_site::download_start_script(url);
+    video_eval(app, account_id, &start, 20_000)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let v = video_eval(app, account_id, crate::video_site::DOWNLOAD_READ_SCRIPT, 20_000)?;
+        if v.get("done").and_then(Value::as_bool) == Some(true) {
+            if let Some(err) = v.get("error").and_then(Value::as_str) {
+                return Err(VideoError::Io(err.to_string()));
+            }
+            let b64 = v.get("base64").and_then(Value::as_str).unwrap_or("");
+            let bytes = musedesk_runtime::video::b64_decode(b64).map_err(VideoError::Io)?;
+            if bytes.is_empty() {
+                return Err(VideoError::Io("the video page returned 0 bytes".into()));
+            }
+            return Ok(bytes);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(VideoError::Io("video download timed out after 120s".into()));
+        }
     }
 }
 

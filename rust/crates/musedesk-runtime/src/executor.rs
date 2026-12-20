@@ -20,6 +20,11 @@
 //! implements `NodeRunner` with a blocking bridge over `eval_with_callback`.
 
 use crate::projects::role_salt;
+use crate::video::{
+    compose_args, mp4_dimensions, ref_images_from, ComposeConfig, VideoAction, VideoConfig,
+    VideoError, VideoReply, VideoStatus, VideoSubmit, VideoTask, VideoTaskStore,
+    MAX_BUSY_BACKOFF_MS,
+};
 use musedesk_core::contract::{parse_output_contract, OutputContract};
 use musedesk_core::domain::{Bot, Id, NodeKind, Project, ProjectEvent, ProjectStatus};
 use musedesk_core::graph::{reduce_graph, Command, GraphInput, GraphState};
@@ -28,7 +33,8 @@ use musedesk_core::store::{atomic_write, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 fn input_now(input: &GraphInput) -> i64 {
     match input {
@@ -94,6 +100,15 @@ impl NodeOutput {
 /// Executes one node. The shell implements this against an account webview; tests use a fake.
 pub trait NodeRunner {
     fn run(&self, req: &NodeRequest) -> Result<NodeOutput, String>;
+
+    /// P8.36: one atomic video driver action (`submit` / `poll` / `download` / `cancel`). The
+    /// shell runs it against the account webview; tests script a mock. The default is a config
+    /// error, so runners that never touch video keep compiling unchanged.
+    fn video(&self, _action: &VideoAction) -> Result<VideoReply, VideoError> {
+        Err(VideoError::Config(
+            "video driver not wired in this runner".into(),
+        ))
+    }
 }
 
 /// A node failure plus whether the reducer should spend a retry dispatch on it (R3).
@@ -439,6 +454,8 @@ impl Executor {
             }
             NodeKind::BotPool => self.run_pool(node_id, inputs, attempt, runner),
             NodeKind::GroupChat => self.run_group_chat(node_id, inputs, attempt, runner),
+            NodeKind::VideoGenerate => self.run_video(node_id, inputs, attempt, runner),
+            NodeKind::VideoCompose => self.run_compose(node_id, inputs, attempt),
             NodeKind::Subgraph => self.run_subgraph(node_id, inputs, attempt, runner),
             _ => match self.build_request(node_id, kind, inputs, attempt) {
                 Ok(req) => runner
@@ -1994,6 +2011,518 @@ impl Executor {
         (parse_choice(&text, names.len() + 1), None)
     }
 
+    // -- P8.36: video_generate (site async task) / video_compose (local ffmpeg) -----------
+
+    /// `video_generate`: muse2api's async task flow as one blocking node.
+    ///
+    /// `submit` (busy -> backoff, at most `busyRetries`) -> `poll` every `pollMs` until the
+    /// driver reports `completed` / `failed` -> `download` (Io retried twice) -> the mp4 is
+    /// written as a binary artifact and the task row is persisted in `video/tasks.json` after
+    /// every state change. `timeoutSec` is the whole budget from submit; the poll loop checks
+    /// `poll_cancel` every tick and cancels the remote task on the way out.
+    fn run_video<R: NodeRunner>(
+        &mut self,
+        node_id: &str,
+        inputs: &BTreeMap<String, Value>,
+        attempt: u32,
+        runner: &R,
+    ) -> Result<Value, NodeFail> {
+        let node = self
+            .project
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
+        let cfg = VideoConfig::from_node(&node.config)
+            .map_err(|e| NodeFail::config(format!("video_generate {node_id}: {e}")))?;
+
+        let from_input = inputs.get("prompt").map(value_to_text).unwrap_or_default();
+        let base = if from_input.trim().is_empty() {
+            cfg.prompt.clone()
+        } else {
+            from_input
+        };
+        let base = base.trim().to_string();
+        if base.is_empty() {
+            return Err(NodeFail::config(format!(
+                "video_generate {node_id}: prompt is empty (connect the `prompt` input or set config.prompt)"
+            )));
+        }
+        let context = inputs.get("context").map(value_to_text).unwrap_or_default();
+        let prompt = if context.trim().is_empty() {
+            base
+        } else {
+            format!("{base}\n\n{}", context.trim())
+        };
+
+        if cfg.bot_id.trim().is_empty() {
+            return Err(NodeFail::config(format!(
+                "video_generate {node_id}: config.botId is required (the bound account webview runs the task)"
+            )));
+        }
+        let bot_id = cfg.bot_id.trim().to_string();
+        let bot = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .ok_or_else(|| NodeFail::config(format!("video_generate {node_id}: unknown bot {bot_id}")))?;
+        if !bot.enabled {
+            return Err(NodeFail::config(format!(
+                "video_generate {node_id}: bot {bot_id} is disabled"
+            )));
+        }
+        let account_id = bot.account_id.clone();
+
+        let first_frame = inputs
+            .get("firstFrame")
+            .map(value_to_text)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ref_images = ref_images_from(inputs.get("refImages"), cfg.max_ref_images)
+            .map_err(|e| NodeFail::config(format!("video_generate {node_id}: {e}")))?;
+
+        let now = self.now;
+        let task_id = crate::video::task_id(&self.project.id, node_id, attempt, now);
+        let submit = VideoSubmit {
+            prompt,
+            first_frame,
+            ref_images,
+            duration_sec: cfg.duration_sec,
+            aspect: cfg.aspect.clone(),
+            model: cfg.model.clone(),
+            account_id: account_id.clone(),
+            bot_id: bot_id.clone(),
+            project_id: self.project.id.clone(),
+            node_id: node_id.to_string(),
+            attempt,
+        };
+        let mut task = VideoTask::queued(&task_id, &submit, now);
+
+        // muse2api TaskManager: rows left unfinished by a previous process become `interrupted`
+        if self.persist {
+            if let Ok(ids) =
+                VideoTaskStore::new(self.store.clone(), &self.project.id).recover_interrupted(now)
+            {
+                for id in ids {
+                    self.record_event_bot(
+                        "node.video_task",
+                        Some(node_id.to_string()),
+                        Some(bot_id.clone()),
+                        Some(format!("{id} interrupted (app restarted mid-task)")),
+                    )?;
+                }
+            }
+        }
+
+        // -- submit: busy -> backoff (pollMs, 2x, capped 8 s) up to `busyRetries` -------------
+        let mut busy_left = cfg.busy_retries;
+        let mut backoff = cfg.poll_ms.max(1);
+        let deadline = Instant::now() + Duration::from_secs(cfg.timeout_sec);
+        task.status = VideoStatus::Submitting;
+        task.updated_at = now;
+        save_video_task(&self.store, self.persist, &self.project.id, &task)?;
+        loop {
+            if self.poll_cancel() {
+                let _ = runner.video(&VideoAction::Cancel {
+                    task_id: task_id.clone(),
+                    account_id: account_id.clone(),
+                    remote_id: task.remote_id.clone(),
+                });
+                task.status = VideoStatus::Cancelled;
+                task.error = Some("cancelled by user".into());
+                let _ = save_video_task(&self.store, self.persist, &self.project.id, &task);
+                return Err(NodeFail::config(format!(
+                    "video_generate {node_id}: cancelled by user"
+                )));
+            }
+            match runner.video(&VideoAction::Submit(submit.clone())) {
+                Ok(VideoReply::Task(snap)) => {
+                    absorb_video(&mut task, snap);
+                    break;
+                }
+                Ok(VideoReply::Bytes(_)) => {
+                    return Err(NodeFail::config(format!(
+                        "video_generate {node_id}: driver returned bytes for submit"
+                    )))
+                }
+                Err(e) if matches!(e, VideoError::Busy(_)) && busy_left > 0 => {
+                    busy_left -= 1;
+                    task.warnings
+                        .push(format!("submit busy: {} (retry)", e.message()));
+                    save_video_task(&self.store, self.persist, &self.project.id, &task)?;
+                    self.record_event_bot(
+                        "node.video_task",
+                        Some(node_id.to_string()),
+                        Some(bot_id.clone()),
+                        Some(format!("{task_id} submit busy, retrying: {}", e.message())),
+                    )?;
+                    std::thread::sleep(Duration::from_millis(backoff));
+                    backoff = backoff.saturating_mul(2).min(MAX_BUSY_BACKOFF_MS);
+                    continue;
+                }
+                Err(e) => return Err(self.fail_video(node_id, &mut task, e, &bot_id)),
+            }
+        }
+        save_video_task(&self.store, self.persist, &self.project.id, &task)?;
+        self.record_event_bot(
+            "node.video_task",
+            Some(node_id.to_string()),
+            Some(bot_id.clone()),
+            Some(format!(
+                "{task_id} submitted ({}s, {})",
+                cfg.duration_sec, cfg.aspect
+            )),
+        )?;
+
+        // -- poll until a terminal snapshot ------------------------------------------------
+        let mut poll_busy_left = cfg.busy_retries;
+        loop {
+            if task.status == VideoStatus::Completed {
+                break;
+            }
+            if task.status == VideoStatus::Failed {
+                let msg = task
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "site reported failure".into());
+                return Err(self.fail_video(node_id, &mut task, VideoError::Config(msg), &bot_id));
+            }
+            if self.poll_cancel() {
+                let _ = runner.video(&VideoAction::Cancel {
+                    task_id: task_id.clone(),
+                    account_id: account_id.clone(),
+                    remote_id: task.remote_id.clone(),
+                });
+                task.status = VideoStatus::Cancelled;
+                task.error = Some("cancelled by user".into());
+                let _ = save_video_task(&self.store, self.persist, &self.project.id, &task);
+                return Err(NodeFail::config(format!(
+                    "video_generate {node_id}: cancelled by user"
+                )));
+            }
+            if Instant::now() >= deadline {
+                let _ = runner.video(&VideoAction::Cancel {
+                    task_id: task_id.clone(),
+                    account_id: account_id.clone(),
+                    remote_id: task.remote_id.clone(),
+                });
+                task.status = VideoStatus::Failed;
+                task.error = Some(format!("timeout after {}s", cfg.timeout_sec));
+                let _ = save_video_task(&self.store, self.persist, &self.project.id, &task);
+                let _ = self.record_event_bot(
+                    "node.video_task",
+                    Some(node_id.to_string()),
+                    Some(bot_id.clone()),
+                    Some(format!("{task_id} timeout after {}s", cfg.timeout_sec)),
+                );
+                return Err(NodeFail::retryable(format!(
+                    "video_generate {node_id}: timed out after {}s (task {task_id})",
+                    cfg.timeout_sec
+                )));
+            }
+            match runner.video(&VideoAction::Poll {
+                task_id: task_id.clone(),
+                account_id: account_id.clone(),
+                remote_id: task.remote_id.clone(),
+            }) {
+                Ok(VideoReply::Task(snap)) => {
+                    let before = (task.status, task.progress);
+                    absorb_video(&mut task, snap);
+                    save_video_task(&self.store, self.persist, &self.project.id, &task)?;
+                    if (task.status, task.progress) != before {
+                        self.record_event_bot(
+                            "node.video_task",
+                            Some(node_id.to_string()),
+                            Some(bot_id.clone()),
+                            Some(format!(
+                                "{task_id} {} {}%",
+                                task.status.as_str(),
+                                task.progress
+                            )),
+                        )?;
+                    }
+                }
+                Ok(VideoReply::Bytes(_)) => {
+                    return Err(NodeFail::config(format!(
+                        "video_generate {node_id}: driver returned bytes for poll"
+                    )))
+                }
+                Err(e) if matches!(e, VideoError::Busy(_)) && poll_busy_left > 0 => {
+                    poll_busy_left -= 1;
+                    std::thread::sleep(Duration::from_millis(cfg.poll_ms));
+                    continue;
+                }
+                Err(e) => return Err(self.fail_video(node_id, &mut task, e, &bot_id)),
+            }
+            if task.status != VideoStatus::Completed && task.status != VideoStatus::Failed {
+                std::thread::sleep(Duration::from_millis(cfg.poll_ms));
+            }
+        }
+
+        // -- download (Io retried twice) ---------------------------------------------------
+        task.status = VideoStatus::Downloading;
+        save_video_task(&self.store, self.persist, &self.project.id, &task)?;
+        let mut dl_left = crate::video::DOWNLOAD_RETRIES;
+        let bytes = loop {
+            match runner.video(&VideoAction::Download {
+                task_id: task_id.clone(),
+                account_id: account_id.clone(),
+                remote_id: task.remote_id.clone(),
+                url: task.url.clone(),
+            }) {
+                Ok(VideoReply::Bytes(b)) => break b,
+                Ok(VideoReply::Task(_)) => {
+                    return Err(NodeFail::config(format!(
+                        "video_generate {node_id}: driver returned a task for download"
+                    )))
+                }
+                Err(e) if matches!(e, VideoError::Io(_)) && dl_left > 0 => {
+                    dl_left -= 1;
+                    task.warnings
+                        .push(format!("download failed: {} (retry)", e.message()));
+                    std::thread::sleep(Duration::from_millis(cfg.poll_ms));
+                    continue;
+                }
+                Err(e) => return Err(self.fail_video(node_id, &mut task, e, &bot_id)),
+            }
+        };
+        if bytes.is_empty() {
+            return Err(self.fail_video(
+                node_id,
+                &mut task,
+                VideoError::Io("downloaded 0 bytes".into()),
+                &bot_id,
+            ));
+        }
+        if task.width == 0 || task.height == 0 {
+            if let Some((w, h)) = mp4_dimensions(&bytes) {
+                task.width = w;
+                task.height = h;
+            }
+        }
+        let file = if self.persist {
+            let path = self
+                .store
+                .write_artifact_bytes(&self.project.id, node_id, &task_id, attempt, "mp4", &bytes)
+                .map_err(|e| NodeFail::retryable(e.to_string()))?;
+            self.record_event(
+                "node.artifact",
+                Some(node_id.to_string()),
+                Some(path.to_string_lossy().to_string()),
+            )?;
+            path.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        task.file = if file.is_empty() { None } else { Some(file.clone()) };
+        task.status = VideoStatus::Completed;
+        task.progress = 100;
+        task.completed_at = Some(now);
+        task.updated_at = now;
+        task.error = None;
+        save_video_task(&self.store, self.persist, &self.project.id, &task)?;
+        self.record_event_bot(
+            "node.video_task",
+            Some(node_id.to_string()),
+            Some(bot_id.clone()),
+            Some(format!("{task_id} completed: {file}")),
+        )?;
+        Ok(json!({
+            "status": "completed",
+            "video": {
+                "taskId": task_id,
+                "status": "completed",
+                "progress": 100,
+                "url": task.url,
+                "file": file,
+                "width": task.width,
+                "height": task.height,
+                "durationSec": task.duration_sec,
+                "aspect": task.aspect,
+                "durationMs": task.duration_ms,
+            },
+            "file": file,
+        }))
+    }
+
+    /// Marks a video task failed, persists the row, records the event and turns the error into
+    /// the node failure (retryable only for Busy / Timeout / Io).
+    fn fail_video(
+        &mut self,
+        node_id: &str,
+        task: &mut VideoTask,
+        err: VideoError,
+        bot_id: &str,
+    ) -> NodeFail {
+        task.status = VideoStatus::Failed;
+        task.error = Some(err.to_string());
+        task.updated_at = self.now;
+        let _ = save_video_task(&self.store, self.persist, &self.project.id, task);
+        let _ = self.record_event_bot(
+            "node.video_task",
+            Some(node_id.to_string()),
+            Some(bot_id.to_string()),
+            Some(format!("failed: {err}")),
+        );
+        let msg = format!("video_generate {node_id}: {err}");
+        if err.retryable() {
+            NodeFail::retryable(msg)
+        } else {
+            NodeFail::config(msg)
+        }
+    }
+
+    /// `video_compose`: local ffmpeg. `clips` (JSON array of artifact names / absolute paths,
+    /// or one `{ file }` object) are fitted into the `aspect` + `height` canvas with
+    /// `contain` (letterbox) or `cover` (crop) — never stretched — and concatenated into one
+    /// mp4 artifact. A missing ffmpeg is a deterministic config error.
+    fn run_compose(
+        &mut self,
+        node_id: &str,
+        inputs: &BTreeMap<String, Value>,
+        attempt: u32,
+    ) -> Result<Value, NodeFail> {
+        let node = self
+            .project
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| NodeFail::config(format!("unknown node: {node_id}")))?;
+        let cfg = ComposeConfig::from_node(&node.config)
+            .map_err(|e| NodeFail::config(format!("video_compose {node_id}: {e}")))?;
+        let clips = compose_clips(inputs.get("clips").unwrap_or(&Value::Null))
+            .map_err(|e| NodeFail::config(format!("video_compose {node_id}: {e}")))?;
+        if clips.is_empty() {
+            return Err(NodeFail::config(format!(
+                "video_compose {node_id}: clips is empty (connect a video node's `video`/`file` or a JSON array of clip names)"
+            )));
+        }
+        let artifacts = self.store.project_dir(&self.project.id).join("artifacts");
+        let resolve = |raw: &str| -> PathBuf {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                artifacts.join(raw)
+            }
+        };
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(clips.len());
+        for c in &clips {
+            let p = resolve(c);
+            if !p.is_file() {
+                return Err(NodeFail::config(format!(
+                    "video_compose {node_id}: clip not found: {c}"
+                )));
+            }
+            paths.push(p);
+        }
+        let audio_raw = inputs
+            .get("audio")
+            .map(value_to_text)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let audio_path = match audio_raw {
+            Some(a) => {
+                let p = resolve(&a);
+                if !p.is_file() {
+                    return Err(NodeFail::config(format!(
+                        "video_compose {node_id}: audio not found: {a}"
+                    )));
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let ffmpeg = if cfg.ffmpeg_path.trim().is_empty() {
+            "ffmpeg".to_string()
+        } else {
+            cfg.ffmpeg_path.clone()
+        };
+        let out_tmp = self
+            .store
+            .project_dir(&self.project.id)
+            .join("video")
+            .join(format!("compose-{attempt}-{}.mp4", std::process::id()));
+        if let Some(parent) = out_tmp.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| NodeFail::retryable(e.to_string()))?;
+        }
+        let args = compose_args(&paths, audio_path.as_deref(), &out_tmp, &cfg)
+            .map_err(|e| NodeFail::config(format!("video_compose {node_id}: {e}")))?;
+        let output = std::process::Command::new(&ffmpeg)
+            .args(&args)
+            .output()
+            .map_err(|e| {
+                NodeFail::config(format!(
+                    "video_compose {node_id}: ffmpeg not found ({ffmpeg}): {e}"
+                ))
+            })?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&out_tmp);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr
+                .chars()
+                .rev()
+                .take(400)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            return Err(NodeFail::config(format!(
+                "video_compose {node_id}: ffmpeg exited with {}: {}",
+                output.status,
+                tail.trim()
+            )));
+        }
+        let bytes = std::fs::read(&out_tmp).map_err(|e| {
+            NodeFail::retryable(format!(
+                "video_compose {node_id}: cannot read ffmpeg output: {e}"
+            ))
+        })?;
+        let _ = std::fs::remove_file(&out_tmp);
+        let (w, h) = mp4_dimensions(&bytes).unwrap_or_else(|| cfg.size());
+        let file = if self.persist {
+            let path = self
+                .store
+                .write_artifact_bytes(&self.project.id, node_id, "compose", attempt, "mp4", &bytes)
+                .map_err(|e| NodeFail::retryable(e.to_string()))?;
+            self.record_event(
+                "node.artifact",
+                Some(node_id.to_string()),
+                Some(path.to_string_lossy().to_string()),
+            )?;
+            path.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.record_event_bot(
+            "node.video_task",
+            Some(node_id.to_string()),
+            None,
+            Some(format!("composed {file} ({w}x{h}, {})", cfg.fit)),
+        )?;
+        Ok(json!({
+            "status": "completed",
+            "video": {
+                "status": "completed",
+                "file": file,
+                "width": w,
+                "height": h,
+                "fps": cfg.fps,
+                "aspect": cfg.aspect,
+                "fit": cfg.fit,
+            },
+            "file": file,
+        }))
+    }
+
     fn build_request(
         &self,
         node_id: &str,
@@ -2355,10 +2884,111 @@ fn parse_choice(body: &str, n: usize) -> Option<usize> {
     }
 }
 
+/// Merges a driver snapshot into the executor's task row: the executor keeps its own `task_id`
+/// and the request fields (prompt / duration / aspect), the driver supplies the live state.
+fn absorb_video(task: &mut VideoTask, snap: VideoTask) {
+    task.status = snap.status;
+    task.progress = snap.progress.min(100);
+    if snap.remote_id.is_some() {
+        task.remote_id = snap.remote_id;
+    }
+    if snap.url.is_some() {
+        task.url = snap.url;
+    }
+    if snap.width > 0 {
+        task.width = snap.width;
+    }
+    if snap.height > 0 {
+        task.height = snap.height;
+    }
+    if snap.duration_ms > 0 {
+        task.duration_ms = snap.duration_ms;
+    }
+    if snap.error.is_some() {
+        task.error = snap.error;
+    }
+    for w in snap.warnings {
+        if !task.warnings.contains(&w) {
+            task.warnings.push(w);
+        }
+    }
+}
+
+/// Persists one task row (no-op for a nested `Subgraph` executor, which never writes files).
+fn save_video_task(
+    store: &Store,
+    persist: bool,
+    project_id: &str,
+    task: &VideoTask,
+) -> Result<(), NodeFail> {
+    if !persist {
+        return Ok(());
+    }
+    VideoTaskStore::new(store.clone(), project_id)
+        .put(task)
+        .map_err(|e| NodeFail::retryable(format!("video task table write failed: {e}")))
+}
+
+/// `video_compose.clips` port: a JSON array of clip names / paths (strings or `{file|path}`
+/// objects), or a single `{ file }` object (the `video` output of a `video_generate` node).
+fn compose_clips(v: &Value) -> Result<Vec<String>, String> {
+    let name_of = |o: &serde_json::Map<String, Value>| -> Result<String, String> {
+        let name = o
+            .get("file")
+            .or_else(|| o.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if name.trim().is_empty() {
+            return Err(format!("clip object needs a `file` or `path` string: {o:?}"));
+        }
+        Ok(name.trim().to_string())
+    };
+    let arr = match v {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(a) => a.clone(),
+        Value::Object(o) => {
+            if o.get("file").is_some() || o.get("path").is_some() {
+                return Ok(vec![name_of(o)?]);
+            }
+            return Err(format!("clips must be a JSON array or a {{file}} object, got {v}"));
+        }
+        // a single clip name straight from an `InputText` / `file` port, or JSON text (a
+        // `Transform` node emits text, not a parsed array)
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(Vec::new());
+            }
+            if t.starts_with('[') || t.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                    if parsed.is_array() || parsed.is_object() {
+                        return compose_clips(&parsed);
+                    }
+                }
+            }
+            return Ok(vec![t.to_string()]);
+        }
+        other => return Err(format!("clips must be a JSON array, got {other}")),
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in &arr {
+        match item {
+            Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+            Value::Object(o) => out.push(name_of(o)?),
+            other => return Err(format!("clip must be a string or {{file}} object, got {other}")),
+        }
+    }
+    Ok(out)
+}
+
 /// `false` for a `bot_pool` / `group_chat` that lost turns: that output is degraded, not
 /// deterministic, so it must not be cached (a rerun has to retry the missing bot instead of
-/// replaying the partial result).
+/// replaying the partial result). P8.36: a video node is only cacheable once the video is
+/// `completed` — a failed / cancelled / interrupted task has to be resubmitted on a rerun.
 fn cacheable(kind: NodeKind, value: &Value) -> bool {
+    if kind == NodeKind::VideoGenerate || kind == NodeKind::VideoCompose {
+        return value.get("status").and_then(Value::as_str) == Some("completed");
+    }
     if kind != NodeKind::BotPool && kind != NodeKind::GroupChat {
         return true;
     }

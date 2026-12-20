@@ -79,6 +79,10 @@ pub enum NodeKind {
     /// P8.35: OpenMausBot-style group chat — several bots take turns over one shared transcript,
     /// an optional reviewer answers with a `VERDICT:` line and can send the round back.
     GroupChat,
+    /// P8.36: site video generation as an async task (muse2api-style submit -> poll -> download).
+    VideoGenerate,
+    /// P8.36: local ffmpeg composition (clips -> one mp4, aspect-preserving contain / cover).
+    VideoCompose,
     MergeConcat,
     MergeVote,
     MergeJudge,
@@ -93,12 +97,14 @@ pub enum NodeKind {
 
 impl NodeKind {
     /// Every kind, in the order the UI palette shows them.
-    pub const ALL: [NodeKind; 15] = [
+    pub const ALL: [NodeKind; 17] = [
         NodeKind::InputText,
         NodeKind::InputFile,
         NodeKind::BotChat,
         NodeKind::BotPool,
         NodeKind::GroupChat,
+        NodeKind::VideoGenerate,
+        NodeKind::VideoCompose,
         NodeKind::MergeConcat,
         NodeKind::MergeVote,
         NodeKind::MergeJudge,
@@ -120,6 +126,8 @@ impl NodeKind {
             BotChat => "bot_chat",
             BotPool => "bot_pool",
             GroupChat => "group_chat",
+            VideoGenerate => "video_generate",
+            VideoCompose => "video_compose",
             MergeConcat => "merge_concat",
             MergeVote => "merge_vote",
             MergeJudge => "merge_judge",
@@ -180,6 +188,15 @@ pub fn node_ports(kind: NodeKind) -> (&'static [(&'static str, PortType)], &'sta
         // P8.35: `out` is the rendered transcript (every turn labelled), `transcript` the same
         // thing as JSON for a downstream node that wants `verdict` / `rounds` / per-turn entries.
         GroupChat => (&[("task", Text), ("context", Text)], &[("out", Text), ("transcript", Json)]),
+        // P8.36: `video` is the task snapshot (status / progress / file / width / height / aspect),
+        // `file` the artifact name of the downloaded mp4. `firstFrame` / `refImages` are optional.
+        VideoGenerate => (
+            &[("prompt", Text), ("firstFrame", Text), ("refImages", Json), ("context", Text)],
+            &[("video", Json), ("file", Text)],
+        ),
+        // P8.36: `clips` is a JSON array of artifact names / absolute paths (strings or
+        // `{ "file": "...", "fit": "contain" | "cover" }`); `audio` is an optional artifact / path.
+        VideoCompose => (&[("clips", Json), ("audio", Text)], &[("video", Json), ("file", Text)]),
         MergeConcat => (&[("candidates", Json)], &[("out", Text)]),
         MergeVote => (&[("candidates", Json)], &[("out", Json)]),
         MergeJudge => (&[("candidates", Json), ("criteria", Text)], &[("out", Text)]),

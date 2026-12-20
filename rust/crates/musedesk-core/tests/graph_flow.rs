@@ -843,7 +843,7 @@ fn store_roundtrip() {
 fn catalog_covers_every_kind_and_mirrors_ports() {
     let cat = node_catalog();
     assert_eq!(cat.len(), NodeKind::ALL.len());
-    assert_eq!(cat.len(), 15);
+    assert_eq!(cat.len(), 17);
 
     let mut seen = std::collections::BTreeSet::new();
     for info in &cat {
@@ -877,7 +877,7 @@ fn catalog_covers_every_kind_and_mirrors_ports() {
         assert!(!info.label.is_empty());
     }
 
-    // P7: every kind in the palette now has an execution path (15 of 15; P8.35 added group_chat)
+    // P7: every kind in the palette now has an execution path (17 of 17; P8.35 added group_chat, P8.36 the two video kinds)
     let exec: Vec<&str> = cat
         .iter()
         .filter(|c| c.executable)
@@ -891,6 +891,8 @@ fn catalog_covers_every_kind_and_mirrors_ports() {
             "bot_chat",
             "bot_pool",
             "group_chat",
+            "video_generate",
+            "video_compose",
             "merge_concat",
             "merge_vote",
             "merge_judge",

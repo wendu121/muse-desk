@@ -1,0 +1,367 @@
+# MuseDesk 画布出视频设计稿 v0.1
+
+> 目标：把「画布出视频」做成 muse2api 级别的异步任务架构（提交 → 轮询 → 落盘 → 可恢复 → 可取消），
+> 并把画布连线从「点选式」升级为「拖拽式」，且**连线几何与视频画幅都不变形**。
+> 本文档为设计评审稿，不含实现代码；代码片段是接口契约与骨架，不是可运行文件。
+
+---
+
+## 0. 目标与非目标
+
+**目标**
+
+- 画布新增视频节点族：`video_generate`（站点异步任务生成，主）与 `video_compose`（本地 ffmpeg 合成，辅）。
+- 架构对齐 muse2api 的分层：**driver 抽象**（mock 离线可测 / webview 真站 / http 预留）、**任务状态机**（queued → processing → completed/failed）、**超时 / 过载重试 / 重启标 interrupted**、**媒体落盘**。
+- 画布**拖拽连线**：出端口按下 → ghost 贝塞尔曲线跟随 → 悬停合法入端口高亮 → 松开成边；入 → 出反向同样；不合法即时红显；保留点选回退与 Esc 取消。
+- 「不变形」：连线锚点永远取**端口元素**（不是卡片中心），拖线过程节点不位移；视频按 **9:16 / 16:9 原生画幅**记录、展示与合成，任何环节不做拉伸。
+
+**非目标（v1 不做）**
+
+- 不引入 HTTP 服务端 / OpenAI 兼容 API —— 那是 muse2api 的形态；桌面端用「图节点 + Tauri 命令 + 项目事件流」替代它的 routes + SSE。
+- 不新增需要联网拉取的 crate（cargo 离线），不内置 ffmpeg 二进制（探测 PATH，缺失时节点报明确错误）。
+- 不做画布缩放 / 平移（缩放会让连线锚点坐标换算复杂化，另立设计）。
+- 不新建账号池调度器：复用现有 `bots.rs` / `account.rs` + `account_turn_lock`（每号串行，等价 muse2api 的每号并发上限 = 1）。
+
+---
+
+## 1. muse2api 架构 → MuseDesk 映射表
+
+| muse2api 层 | 职责 | MuseDesk 对应（现有 / 新增） |
+| --- | --- | --- |
+| `api/`（routes · validation · auth · SSE） | `POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/media/{file}` | 图节点 `video_generate`（一次 `run` 内完成 submit+poll+download）；Tauri 命令 `video_tasks` / `video_cancel`；项目事件 `node.video_task` 顶替 SSE（`bot_cmds.rs::emit_report` 已有事件流） |
+| `services/` Gateway | 选号、failover、busy 重试 | executor 的 `run_video`：选号 = 节点 `config.botId` → `bot.accountId`；过载重试 `busyRetries` |
+| `services/` TaskManager | 后台任务表、progress、重启后标 `interrupted` | 新增 `musedesk-runtime/src/video.rs`：`VideoTaskStore`（`projects/<id>/video/tasks.json`）+ `recover_interrupted()` |
+| `accounts/` | 池：lru/round_robin/affinity、并发上限、失败冷却、续期 | 现有 `bots.rs` / `account.rs` + `account_turn_lock`（`bot_cmds.rs:1000`）；视频节点按 botId 绑号，不新建池 |
+| `core/` | 模型别名、prompt 转换、媒体存储 | `catalog.rs` 的 `default_config`；`store.rs` 新增二进制 artifact 写读 |
+| `drivers/` | `MuseDriver`：mock / browser(CDP) / http | 新 trait `VideoDriver`：`MockVideoDriver`（runtime 内，测试）/ `WebviewVideoDriver`（desktop，`eval_value` 驱动现有账号 webview，`theater_cmds.rs:36`）/ `HttpVideoDriver` 预留 |
+| `upstream/` | muse.ai URL、cookie 名、session API | 新文件 `apps/desktop/src/video_site.rs`：全部选择器 / URL / JS 片段集中一处（站点改版只改这一个文件，带 `SITE_SCRIPT_VERSION`） |
+
+**muse2api 环境参数 → 本设计默认值**
+
+| muse2api env | 值 | MuseDesk 对应 |
+| --- | --- | --- |
+| `MUSE2API_VIDEO_TIMEOUT` | 600 s | `config.timeoutSec` 默认 600 |
+| `MUSE2API_BUSY_RETRIES` | 3 | `config.busyRetries` 默认 3 |
+| `MUSE2API_CONCURRENCY` | 2 | 每号 1（`account_turn_lock`），不做全局池 |
+| 时长 | 5 / 6 / 8 / 10 s | `config.durationSec ∈ {5,6,8,10}` |
+| 画幅 | 9:16 / 16:9 | `config.aspect ∈ {"9:16","16:9"}` |
+| 参考图 | 单张首帧 或 `images` 多张（第一张为主起始画面） | `firstFrame: Text`（单张）+ `refImages: Json`（数组，最多 `maxRefImages`） |
+
+---
+
+## 2. 数据模型
+
+### 2.1 节点 `video_generate`
+
+```
+inputs:  prompt: Text（必填；未连线时用 config.prompt 兜底）
+         firstFrame: Text（本地图片路径 / data URL / artifact 名）
+         refImages: Json（字符串数组，最多 maxRefImages 张，第一张为主起始画面）
+         context: Text（附加说明，拼到 prompt 尾部）
+outputs: video: Json（任务快照 {taskId,status,progress,url,file,width,height,durationSec,aspect}）
+         file: Text（artifact 文件名，如 video-vt-3f9a1c2b-1.mp4 = artifacts/<nodeId>-<taskId>-<attempt>.mp4）
+```
+
+`catalog.rs` 的 `default_config`（9 键 + 3 扩展）：
+
+```json
+{
+  "botId": "",
+  "model": "",
+  "durationSec": 8,
+  "aspect": "9:16",
+  "prompt": "",
+  "timeoutSec": 600,
+  "pollMs": 3000,
+  "busyRetries": 3,
+  "maxRefImages": 3
+}
+```
+
+校验（节点 config，`NodeFail::config` 非重试）：`durationSec ∈ {5,6,8,10}`；`aspect ∈ {"9:16","16:9"}`；`pollMs ∈ [1, 60000]`（默认 3000）；`timeoutSec ∈ [1, 1800]`（默认 600）；`busyRetries ≤ 5`；`maxRefImages ≤ 4`（默认 3）；`botId` 必须存在且启用。（`MIN_VIDEO_TIMEOUT_SEC` / `MIN_VIDEO_POLL_MS` / `MAX_REF_IMAGES_CEILING` 见 `video.rs`，UI 输入框同范围 clamp。）
+
+### 2.2 节点 `video_compose`（本地 ffmpeg，辅）
+
+```
+inputs:  clips: Json（[{file|path, fit?}] 或上游 video 节点输出的数组）
+         audio: Text（可选，artifact 名或本地路径）
+outputs: file: Text（mp4 artifact 名）
+         video: Json（{file,width,height,durationSec,fps,fit}）
+```
+
+`default_config`：`{ "aspect": "9:16", "height": 1920, "fps": 30, "fit": "contain", "ffmpegPath": "" }`（`transitionSec` 已删：单条 `filter_complex` 里不做转场，段间直接 `concat`）。
+`aspect=9:16, height=1920 → W=1080`；`aspect=16:9, height=1080 → W=1920`。
+
+**不变形的唯一合法 filter（对照实验会断言字符串）**
+
+```
+contain（默认）: scale=W:H:force_original_aspect_ratio=decrease,pad=W:H:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1
+cover          : scale=W:H:force_original_aspect_ratio=increase,crop=W:H,setsar=1
+```
+
+绝不出现裸 `scale=W:H`（直接拉伸）。ffmpeg 缺失 → `VideoError::Config("ffmpeg not found …")`，非重试。
+
+### 2.3 任务记录 `projects/<id>/video/tasks.json`
+
+```json
+{
+  "version": 1,
+  "tasks": {
+    "vt-3f9a1c2b": {
+      "taskId": "vt-3f9a1c2b",
+      "projectId": "p-…", "nodeId": "video", "attempt": 1,
+      "accountId": "acc-…", "botId": "bot-…",
+      "prompt": "…", "durationSec": 8, "aspect": "9:16", "model": "",
+      "status": "processing",
+      "progress": 42,
+      "remoteId": "站点任务 id（站点有则记，无则空）",
+      "url": "https://…mp4（临时签名，仅内存/记录用）",
+      "file": "video-vt-3f9a1c2b-1.mp4",
+      "width": 0, "height": 0, "durationMs": 0,
+      "error": null, "warnings": [],
+      "createdAt": 0, "updatedAt": 0, "completedAt": null
+    }
+  }
+}
+```
+
+**状态机**
+
+```
+queued ──▶ submitting ──▶ processing ──▶ downloading ──▶ completed
+   │            │              │              │
+   └────────────┴──────────────┴──────────────┴──▶ failed / cancelled / interrupted
+```
+
+- 每次状态变化都 `atomic_write`（`store.rs:227`），中间态也写，为重启恢复留痕。
+- **重启恢复**（对应 muse2api「重启后未完成任务标 interrupted」）：打开项目 / 启动后第一次读任务表时，凡 `status ∈ {queued,submitting,processing,downloading}` → `interrupted`，`error = "app restarted mid-task"`。节点重跑（attempt+1）生成新 `taskId`，不复用 interrupted。
+- 终态只认 `completed / failed / cancelled / interrupted`。
+
+### 2.4 二进制 artifact（`store.rs` 新增）
+
+- `write_artifact_bytes(project_id, task_id, tag, attempt, ext, bytes) -> io::Result<PathBuf>`：文件名 `{safe(task_id)}-{safe(tag)}-{attempt}.{ext}`；`ext` 白名单 `mp4/mov/webm/png/jpg/m4a`，其它 → `bin`；沿用 `safe_component`（`store.rs:195`）与 `atomic_write`（`store.rs:227`）。
+- `read_artifact_bytes(project_id, name) -> io::Result<Vec<u8>>`
+- `artifact_path(project_id, name) -> Option<PathBuf>`（bare name，禁 `/ \ .. :`）
+- `project_artifacts`（`bot_cmds.rs:200`）本来就列 `artifacts/` 全部文件，mp4 自动出现，不改。
+- `project_artifact_text`（`bot_cmds.rs:234`）只读 UTF-8，二进制会报错 → 新增命令 `project_artifact_media(projectId, name) -> { mime, base64 }`（≤ 8 MB 走 IPC）。
+
+---
+
+## 3. 运行时：`VideoDriver` 抽象（`musedesk-runtime/src/video.rs`）
+
+```rust
+pub enum VideoStatus { Queued, Submitting, Processing, Downloading, Completed, Failed, Cancelled, Interrupted }
+
+pub struct VideoSubmit {
+    pub prompt: String,
+    pub first_frame: Option<String>,     // 路径 / data URL / artifact 名
+    pub ref_images: Vec<String>,
+    pub duration_sec: u32,
+    pub aspect: String,                  // "9:16" | "16:9"
+    pub model: String,
+    pub account_id: String,
+    pub project_id: String,
+    pub node_id: String,
+}
+
+pub enum VideoError {
+    Busy(String), Timeout(String), SiteChanged(String), Auth(String), Cancelled, Io(String), Config(String),
+}
+impl VideoError {
+    pub fn retryable(&self) -> bool { matches!(self, VideoError::Busy(_) | VideoError::Timeout(_) | VideoError::Io(_)) }
+}
+
+pub trait VideoDriver {
+    fn submit(&self, req: &VideoSubmit) -> Result<VideoTask, VideoError>;
+    fn poll(&self, task_id: &str) -> Result<VideoTask, VideoError>;
+    fn cancel(&self, task_id: &str) -> Result<(), VideoError>;
+    fn download(&self, task_id: &str) -> Result<Vec<u8>, VideoError>;
+}
+```
+
+- **driver 只做原子动作**；超时、重试、状态机、落盘都在运行时 `run_video`（与 muse2api 的 service 层重试一致）。
+- `MockVideoDriver`（runtime 内）：脚本化 poll 序列 `Vec<Result<VideoTask, VideoError>>`，`submit` 造新 `taskId`，`download` 返回假 mp4（`ftyp` 头 + 固定字节）。全部状态机分支离线可测。
+- `WebviewVideoDriver`（desktop）：持有 `AppHandle` + `account_id`。
+  - `submit`：切窗口（`activate_window`）→ `wait_for_composer` → 选视频模式 → 填 prompt / 首帧 / 参考图 → 点生成 → 读 `remoteId`。
+  - `poll`：`eval_value(VIDEO_TASK_STATE_SCRIPT)` 读进度条 / 状态 / 结果 URL。
+  - `download`：`eval_value(VIDEO_FETCH_B64_SCRIPT)` —— 在页面内 `fetch(url)` → base64 回传（绕开 Rust 侧没有 HTTP 客户端）。
+  - `cancel`：点站点停止按钮（探测不到则只丢本地任务，不报错）。
+- `HttpVideoDriver`：预留，feature `video-http`，需要 reqwest（离线不启用，`Cargo.toml` 不写）。
+- 站点脚本集中在 `apps/desktop/src/video_site.rs`：常量 + 选择器数组 + `SITE_SCRIPT_VERSION`。真站改版时探测脚本返回 `SiteChanged` 而不是 panic。
+
+### 执行器接入（`executor.rs`）
+
+`NodeRunner` 加一个带默认实现的方法，让状态机留在 runtime（可离线测），driver 动作留给壳：
+
+```rust
+pub enum VideoAction {
+    Submit(VideoSubmit),
+    Poll { task_id: String },
+    Download { task_id: String },
+    Cancel { task_id: String },
+}
+pub trait NodeRunner {
+    fn run(&self, req: &NodeRequest) -> Result<NodeOutput, String>;
+    fn video(&self, _req: &NodeRequest, _action: &VideoAction) -> Result<VideoTask, VideoError> {
+        Err(VideoError::Config("video driver not wired".into()))
+    }
+}
+```
+
+`run_video`（executor 新增，对应 `run_group_chat` 的位置）流程：
+
+1. 从 `inputs`/`config` 组 `VideoSubmit`（`prompt` 输入优先，空则 `config.prompt`；空 → `NodeFail::config`）。
+2. `Submit` → 记 `submitting` → 写任务表 → 事件 `node.video_task`。
+3. 循环 `Poll`：每 `pollMs` 一次；每次前 `poll_cancel`（`self.state.cancelled` 或 `store.cancel_requested`）→ 取消路径；`progress` 变化写任务表 + 事件。
+4. `Busy` → 退避（2s / 4s / 8s）重试至多 `busyRetries`；`SiteChanged/Auth/Config` 立即 `NodeFail::config`。
+5. `completed` → `Download`（失败重试 2 次）→ `write_artifact_bytes(..., "mp4", bytes)` → 记 `completed`，`width/height/durationMs` 从站点元数据或 mp4 `tkhd` 宽高读取。
+6. 总预算 `timeoutSec` 从 submit 起算，超时 → `Cancel` 远端 → `failed(timeout)`（retryable）。
+7. 返回 `NodeOutput { value: { video: {…}, file: "…mp4" }, raw: None }`。
+8. `cacheable`：`VideoGenerate` 仅当 `value["video"]["status"] == "completed"` 才缓存（失败/中断不缓存，重跑能重新提交）；`VideoCompose` 同规则。
+
+`run_node` 分派新增：`NodeKind::VideoGenerate => self.run_video(node_id, inputs, attempt, runner)`，`NodeKind::VideoCompose => self.run_compose(node_id, inputs, attempt)`（compose 纯本地，探测 ffmpeg + `Command::new`）。
+
+`domain.rs`：`NodeKind` 加 `VideoGenerate` / `VideoCompose`（`as_str` = `video_generate` / `video_compose`），`ALL` 17 项；`node_ports` 按 §2.1 / §2.2。
+
+---
+
+## 4. 画布拖拽连线（`ui/app.js`）
+
+### 4.1 现状（要改的点）
+
+- 连线是**点选式**：`onPortClick`（`app.js:820`）先点出端口再点入端口 → `connectPorts`（`:846`）校验未知端口 / `typesCompatible` / 重复边 → `g.edges.push`（`:866`）。
+- 边画在 `#wb-edges`（`index.html:174`）里，`drawEdges`（`:891`）用 `anchorOf`（`:868`）取 `.port` 元素的 `getBoundingClientRect` 作为锚点。
+- 卡片拖动 `makeDraggable`（`:1432`）在 `pointerdown` 时 `if (ev.target.closest("button")) return;`（`:1434`）—— 端口就是 `<button class="port">`，所以端口上按下天然不会拖卡片。
+- Esc 只处理 `wb.linkFrom`（`:1912`）。
+
+### 4.2 新增状态
+
+```js
+wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{node,port,dir}|null, verdict:"ok"|"bad"|null, reason:"" }
+```
+
+### 4.3 事件流
+
+| 事件 | 行为 |
+| --- | --- |
+| `.port` `pointerdown` | `stopPropagation` + `preventDefault`；记录 `from`（含 `dir`）与起点锚点（`anchorOf`）；`setPointerCapture`；`wb.drag = {…, moved:false}`；`body.classList.add("linking")` |
+| `pointermove`（captured） | 位移 > 6 px 才 `moved = true`；把指针换算到画布坐标 `x = ev.clientX - cr.left + canvas.scrollLeft`、`y = ev.clientY - cr.top + canvas.scrollTop`；`document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".port")` 命中检测；判定 `verdict`（见 4.4）；重画 ghost；给命中端口加 `target-ok` / `target-bad` |
+| `pointerup` | `moved && hover && verdict==="ok"` → `connectPorts(from, to)`；`moved && hover && verdict==="bad"` → `wb.editError = reason` + `renderProject()`；`moved && !hover` → 静默取消；`!moved` → 走原 `onPortClick` 语义（点选回退） |
+| `pointercancel` / Esc | 取消拖拽：清 ghost、清高亮、`wb.drag = null` |
+| 边缘自动滚动（可选） | 指针在 `#wb-canvas` 边缘 40 px 内时 `scrollLeft/scrollTop ± 12`，ghost 跟着重算 |
+
+### 4.4 判定规则（复用 `connectPorts` 同一套文案）
+
+1. 同方向端口 → 不算候选（ghost 跟随指针，无高亮）。
+2. 自己连自己（`from.node === cand.node`）→ `bad`，`reason = "不能连自己"`。
+3. `portType(kind, port, dir)` 任一为空 → `bad`，`reason = "未知端口：…"`。
+4. `!typesCompatible(ft, tt)` → `bad`，`reason = "端口类型不匹配：from.port(ft) → to.port(tt)"`。
+5. 已存在同一条边 → `bad`，`reason = "这条连线已经存在"`。
+6. 其它 → `ok`。
+7. **反向拖拽**：从 `in` 端口起拖时 `from.dir === "in"`，命中的 `out` 端口作为 `from` 交给 `connectPorts`（`connectPorts` 参数顺序恒为 out→in）。
+
+### 4.5 ghost 渲染（单独图层，不重画整张边图）
+
+- `index.html` 在 `#wb-edges` 之后加 `<svg id="wb-ghost" class="ghost-layer" pointer-events="none"><path class="ghost-line"/></svg>`。
+- 路径与 `drawEdges` 同一套贝塞尔：`M ax ay C ax+dx ay, bx-dx by, bx by`，`dx = max(36, |bx-ax|/2)`。
+- 悬停 `ok` 时终点吸附到目标端口锚点；否则终点 = 指针坐标。
+- CSS：`.ghost-line{fill:none;stroke:var(--accent);stroke-width:2;stroke-dasharray:6 4}`，`bad` 时 `stroke:var(--flag)`。
+
+### 4.6 几何不变形保证（「不变形」的第一层含义）
+
+- 锚点取 `.port` 元素中心（`anchorOf` 用 `getBoundingClientRect`），不是卡片中心 —— 边永远从端口圆点出发，不穿卡片、不偏斜。
+- 拖线过程 `card` 的 `left/top` 不被改动（`makeDraggable` 已忽略 `button` 上的 `pointerdown`；`pointerdown` 里再 `stopPropagation` 双保险）。
+- ghost 画在独立图层，不调用 `drawEdges`（不会触发整张边图的重新布局 / 闪烁）。
+- 滚动/窗口尺寸变化后坐标换算都加 `canvas.scrollLeft/scrollTop`（与 `anchorOf` 一致）。
+- 连线删除命中区：每条边额外叠一条透明宽路径（`stroke-width:14`，`pointer-events:stroke`）便于点中，`title` 文案不变。
+
+### 4.7 UI 其余部分（视频）
+
+- inspector：`video_generate` 表单（bot 选择、时长 5/6/8/10、画幅 9:16/16:9、prompt 兜底、超时、重试）；运行中进度条取 `node.video_task` 事件。
+- 产物列表：mp4 条目加 `▶` 与时长；点击打开预览面板：`<video controls playsinline>`，容器 `aspect-ratio: width / height`（9:16 → `9 / 16`，16:9 → `16 / 9`），`object-fit: contain` —— **不拉伸**（「不变形」的第二层含义）。
+- 媒体加载：≤ 8 MB 走 `project_artifact_media`（base64 → Blob URL）；> 8 MB 走 Tauri asset protocol（`tauri.conf.json` 加 `app.security.assetProtocol: { enable: true, scope: ["$APPDATA/com.musedesk.rust/projects/*/artifacts/*"] }` + `capabilities/default.json` 加 `asset:default`，前端 `convertFileSrc`）；两条都失败再退回 `project_artifact_bytes(offset,length)` 分段拼 Blob。
+
+---
+
+## 5. 事件
+
+`node.video_task` payload：`{ nodeId, taskId, status, progress, file?, error? }`。
+写入路径：`run_video` 每次状态变化 → `record_event_bot("node.video_task", …)` → `projects/<id>/events.jsonl` → 现有事件流 UI 自动显示（`app.js:1411` 的 `wb.events` 列表）；同时 `atomic_write` 任务表。
+
+---
+
+## 6. 失败与恢复矩阵
+
+| 场景 | 处理 | 重试 |
+| --- | --- | --- |
+| 站点 busy / 503 | 退避 2s / 4s / 8s，最多 `busyRetries` 次 | 是（`Busy`） |
+| 轮询超时（`timeoutSec`） | `Cancel` 远端 → `failed(timeout)` | 是（`Timeout`） |
+| 站点改版（探测不到生成按钮 / 任务卡） | `SiteChanged`，错误带 `SITE_SCRIPT_VERSION` | 否 |
+| 账号未登录 / 掉登录 | `Auth` | 否 |
+| 下载失败 | 下载重试 2 次 | 是（`Io`） |
+| 进程重启 | `recover_interrupted()` 把中间态标 `interrupted` | 节点重跑新 taskId |
+| 用户取消 | `poll_cancel` → `driver.cancel` → `cancelled` | — |
+| ffmpeg 缺失（`video_compose`） | `Config("ffmpeg not found …")` | 否 |
+| 时长 / 画幅越界 | `Config`（`NodeFail::config`） | 否 |
+
+---
+
+## 7. 测试计划
+
+**Rust（runtime，离线，`tests/p8_video.rs`）**
+
+1. 状态机主路径：`MockVideoDriver` 脚本 `[progress 10, 40, 80, completed]` → `download` → 任务表 `completed`、`file` 落盘（字节相等）。
+2. busy 重试：`[Busy, Busy, Busy, completed]` 成功；`[Busy×4]` → failed 且错误含 busy。
+3. 超时：`timeoutSec` 极小 + poll 永不完成 → failed(timeout) 且发出 Cancel 动作。
+4. 取消：`store.cancel_requested` 置位 → 任务 `cancelled`，不再 poll。
+5. 重启恢复：写中间态 `tasks.json` → 新建 `VideoTaskStore` → 状态变 `interrupted`。
+6. 下载失败重试：`download` 先 `Io` 两次再成功。
+7. 缓存：`completed` 命中缓存（第二次不调 driver）；`failed` 不缓存（重跑会重新 submit）。
+8. 配置校验：`durationSec=7` / `aspect="1:1"` → 非重试 config 失败，不调 driver。
+9. `video_compose` filter：`contain` / `cover` 字符串含 `force_original_aspect_ratio`，且不含裸 `scale=W:H`（断言）。
+10. `domain`：`ALL.len() == 17`、`video_generate` / `video_compose` 端口表与 `as_str`。
+
+**UI smoke（`rust/scripts/ui_smoke.mjs`，headless Chrome + fake `window.__TAURI__`）**
+
+- 拖拽成边：`pointerdown(out)` → `pointermove(到目标 in 上方)` → 断言 `#wb-ghost` 有路径、目标 `.port` 带 `target-ok` → `pointerup` → `edges +1` 且 `#wb-edges path` 数 +1。
+- 类型不匹配：拖到不兼容 in → `target-bad` → `pointerup` 后 `#wb-edit-error` 含「端口类型不匹配」，`edges` 不变。
+- 反向拖拽：`pointerdown(in)` → `pointermove(out)` → `pointerup` → 成边方向为 out→in。
+- 拖到空白取消：ghost 消失、`edges` 不变。
+- 点击（位移 < 6 px）仍走点选流程。
+- Esc 取消拖拽。
+- **不变形断言**：整个拖线过程中卡片 `style.left/top` 不变。
+- 视频预览：fake `project_artifact_media` → 渲染 `<video>` 且 `style.objectFit === "contain"`、容器 `aspectRatio` 为 `9 / 16`。
+
+**对照实验（写进 `VERIFICATION.md` 的 `## 对照实验`）**
+
+- F1 去掉 `pointerup` 的 `connectPorts` 调用 → smoke 拖拽成边用例失败。
+- F2 去掉 `typesCompatible` 判定（一律 `ok`）→ 类型不匹配用例失败。
+- F3 去掉 `force_original_aspect_ratio`（改回裸 `scale`）→ filter 断言失败。
+- F4 去掉 `recover_interrupted()` → 重启恢复用例失败。
+
+---
+
+## 8. 分期
+
+| 期 | 内容 | 依赖 | 可立即验证 |
+| --- | --- | --- | --- |
+| **M1** | 画布拖拽连线（ghost、命中、类型校验、反向、Esc、点选回退、宽命中区）+ smoke 断言 | 无（纯前端） | 是（headless smoke） |
+| **M2** | `video_generate` 节点 + `VideoDriver` / `MockVideoDriver` + 状态机 + `tasks.json` + `Store` 二进制 artifact + 事件 + `<video>` 预览 | M1 无关，可并行 | 是（runtime 测试 + smoke） |
+| **M3** | `video_compose` 节点（ffmpeg 探测、contain/cover、音频） | 无 | 是（filter 断言；真实 ffmpeg 需本机安装） |
+| **M4** | 真站验收（webview 驱动提交 / 轮询 / 下载 + 站点选择器校对） | 会话 1 恢复、muse.ai 可访问 | 真壳后 |
+
+---
+
+## 9. 待你定的两件事
+
+1. **「不变形」的所指**：本设计按「两者都保」写 —— (a) 画布连线/节点几何不变形（端口锚点、拖线不动卡片）；(b) 视频画幅 9:16 / 16:9 不拉伸（`object-fit: contain` + ffmpeg `force_original_aspect_ratio`）。若你指的是画面内容（如人物比例）或别的，请指出。
+2. **视频从哪来、先做哪期**：`video_generate` 走站点异步任务（muse2api 同款：提交 → 轮询 → 下载 mp4 落 artifacts），`video_compose` 走本地 ffmpeg 合成；还是两者都做。M1 拖拽连线无论如何都先做（它不依赖视频来源）。
+
+## 8. v0.1 → 实现偏差（P8.36 落地后回填）
+
+- 校验范围以代码为准：`timeoutSec` 1..=1800、`pollMs` 1..=60000、`busyRetries` 0..=5、`maxRefImages` ≤ 4（默认 3）；UI 的 `clampCfgNum` 同范围，空串删键让 executor 默认值生效。
+- `video_compose` 没有 `transitionSec`：`filter_complex` 里逐段 fit 后直接 `concat=n=N:v=1:a=0`，单段用 `[v0]null[vout]`；音频只做 `-map {i}:a? -c:a aac -shortest`。
+- 站点选择器落在 `apps/desktop/src/video_site.rs`（不是 `upstream/`），脚本一律同步 IIFE 返回普通对象（`eval_value` 走 `JSON.stringify`，Promise 会变 `{}`），`SITE_SCRIPT_VERSION = 1`；`task_from` 只在快照**没有 `status` 字段**时把 `{error:kind}` 当驱动错误。
+- 产物名 `artifacts/<safe(nodeId)>-<safe(taskId)>-<attempt>.mp4`（`Store::write_artifact_bytes`）。
+- 预览走 `project_artifact_media`（base64，`MAX_MEDIA_BYTES = 8 MB`）+ Blob URL；超过 8 MB 只 `alert`，设计里提到的 asset protocol 兜底尚未实现。
+- `compose_clips` 额外接受**裸字符串**（`InputText` / `file` 端口直接接进来的单个 clip 名）；以 `[` / `{` 开头且能 `serde_json::from_str` 的仍按 JSON 递归。

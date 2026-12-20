@@ -23,6 +23,7 @@ use tauri::{
 
 mod bot_cmds;
 mod theater_cmds;
+mod video_site;
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -726,6 +727,7 @@ fn main() {
             bot_cmds::project_graph_state,
             bot_cmds::project_artifacts,
             bot_cmds::project_artifact_text,
+            bot_cmds::project_artifact_media,
             bot_cmds::project_start,
             bot_cmds::project_resume,
             bot_cmds::project_pause,

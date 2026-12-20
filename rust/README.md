@@ -1589,6 +1589,65 @@ multi-provider second opinion, cloud computer / Composio / Inbox / Departments /
 delegate thread carries no transcript; a failed reviewer turn also fails open to `verdict: "pass"`
 (with `failed: 1`), so consumers that only look at `verdict` should check `failed` too.
 
+Thirty-eighth pass (P8.36 — drag-to-connect canvas + the two video nodes, muse2api architecture).
+Two new node kinds (`NodeKind::ALL` 15 → 17): `video_generate` (`视频生成（站点任务）`, inputs
+`prompt` / `firstFrame` Text, `refImages` Json, `context` Text → outputs `video` Json + `file`
+Text) runs a site task the muse2api way — submit → poll → download — through a new
+`VideoDriver` trait (`submit` / `poll` / `cancel` / `download`; `VideoError { Busy, Timeout,
+SiteChanged, Auth, Cancelled, Io, Config }` with only Busy / Timeout / Io retryable), and
+`video_compose` (`视频合成（ffmpeg）`, inputs `clips` Json + `audio` Text → the same outputs) runs
+local ffmpeg. Task rows live in `projects/<id>/video/tasks.json` (`version: 1`, `VideoTaskStore`),
+the state machine is `Queued → Submitting → Processing → Downloading → Completed | Failed |
+Cancelled | Interrupted`, and every entry into `run_video` first calls `recover_interrupted(now)`
+so rows left unfinished by a previous process become `Interrupted` with `error = "app restarted
+mid-task"` (progress kept as evidence, terminal rows untouched). Submit backs off `poll_ms * 2^k`
+(capped 8 s) on `Busy` up to `busyRetries`; the poll loop checks `Completed` / `Failed`, then
+`poll_cancel()`, then the deadline (timeout cancels the remote and fails retryable); downloads
+retry `Io` twice; the mp4 is written with `Store::write_artifact_bytes` as
+`v-vt-xxxxxxxx-<attempt>.mp4` (dimensions read from the `tkhd` box when the driver did not supply
+them). `cacheable` caches a video node only when `value["status"] == "completed"`. Aspect ratio is
+never stretched: `contain` = `scale=W:H:force_original_aspect_ratio=decrease,pad=W:H:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`,
+`cover` = `scale=W:H:force_original_aspect_ratio=increase,crop=W:H,setsar=1`, clips joined with
+`concat=n=N:v=1:a=0` (single clip `null`), and there is no bare `scale=W:H` anywhere in the module
+(`video::tests::clip_filter_never_stretches`). The shell side is `apps/desktop/src/video_site.rs`
+(centralised site selectors, `SITE_SCRIPT_VERSION = 1`, `VIDEO_PATH = "/video"`; every script is a
+synchronous IIFE returning a plain object because `eval_value` JSON-serialises the return value,
+so a Promise would arrive as `{}`; `task_from` treats `{error: kind}` as a driver error only when
+the snapshot has no `status` field) wired through `WebviewRunner::video` (`video_eval` takes the
+per-account turn lock, activates the window, `ensure_video_page`, then evaluates; `video_download`
+polls `window.__musedeskVideoDl` up to 120 s) plus the `project_artifact_media` command (base64,
+`MAX_MEDIA_BYTES = 8 MB`). Canvas side (M1): drag any port onto another port — a dashed ghost
+bezier (`#wb-ghost`) follows the pointer, snaps to the hovered target, turns red on a bad target;
+`edgeVerdict` is the single "may these connect" decision shared by the click flow and the drag, so
+both reject unknown ports / type mismatches / duplicate edges with the same wording; a drag only
+adds an edge (card `left` / `top` never move), a sub-threshold (< 6 px) move stays a click, Esc or
+`pointercancel` cancels, and a drop on empty canvas is a silent cancel; every edge is now drawn as
+a 14 px transparent `edge-hit` path (click to delete) plus the visible `edge-line`. UI (M2): the
+inspector gets `#ins-video-row` (bot, duration 5/6/8/10, aspect 9:16/16:9, prompt fallback,
+timeout 1–1800, poll 1–60000, busy 0–5) and `#ins-compose-row` (aspect, height 16–4320, fps
+1–120, fit contain/cover, ffmpeg path) with `clampCfgNum` (blank removes the key so the executor
+default applies); cards show a progress bar driven by the newest `node.video_task` event
+(`videoProgressOf`), and clicking an `.mp4` / `.m4v` / `.webm` / `.mov` artifact calls
+`project_artifact_media`, builds a Blob URL and opens `<video controls>` in `#wb-preview-stage`
+(`object-fit: contain`, stage `aspect-ratio` set from `videoWidth / videoHeight`; `closePreview`
+pauses, clears `src`, calls `load()` and revokes the URL). Evidence: `tests/p8_video.rs` 13 tests;
+`video_site::tests` 6 tests; `cargo test --offline` all green (0 / 35 / 23 / 6 / 23 / 13 / 4 / 26
+/ 13 / 32 / 13 / 13, `verify-shell/p836_test.out`); `node rust/scripts/ui_smoke.mjs` 256 → 326
+passed (70 `P8.36:` assertions, `p836_smoke.out`; the fake backend gained
+`project_artifact_media` and the palette CATALOG the two kinds, and every `#wb-edges path` count
+assertion now counts `path.edge-line`); four counterfactual runs 6 / 4 / 3 / 1 red
+(`verify-shell/p836_cf_rev54.py` F1–F4, restored byte-identical from `app.js.p836.bak` /
+`video.rs.p836.bak` / `executor.rs.p836.bak`). Real-shell acceptance (M4) was NOT executed this
+pass: session 1 is still disconnected, `WebviewRunner::video` and the `video_site.rs` selectors
+have never run against the real muse.ai site, and this machine has no ffmpeg / ffprobe, so
+`video_compose` was only verified through its config-error paths and filter-string assertions.
+Still open: `project_artifact_media` caps at 8 MB and there is no asset-protocol fallback, so
+bigger clips just `alert`; `mp4_dimensions` reads `tkhd` only (the whole file is loaded into
+memory); `model` reaches `VideoSubmit` but `submit_script` ignores it, and `firstFrame` /
+`refImages` are not wired into the site selectors yet; `audio` only gets `-c:a aac -shortest`; the
+download base64 round-trip doubles memory for large files; the drag was exercised only with
+synthetic `PointerEvent`s in headless Chrome (no real pointer / touch / high-DPI pass).
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site
@@ -1746,6 +1805,10 @@ delegate thread carries no transcript; a failed reviewer turn also fails open to
   One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
   `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
   measure per-node wall time.
+- Video M4 (P8.36): run `video_generate` / `video_compose` against the real muse.ai site from an
+  interactive desktop session — the `video_site.rs` selectors, the `/video` navigation + prompt
+  poll, `video_download` and the `<video>` preview have never been exercised outside unit tests;
+  `video_compose` also needs a machine with ffmpeg on PATH.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.

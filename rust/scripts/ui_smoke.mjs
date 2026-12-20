@@ -55,7 +55,7 @@ const FAKE_TAURI = String.raw`
     }],
     hibernated: [],
     activeAccountId: null,
-    bots: [], projects: [], state: {}, events: {}, artifacts: {}, artifactText: {},
+    bots: [], projects: [], state: {}, events: {}, artifacts: {}, artifactText: {}, artifactMedia: {},
   };
   let seq = 0;
 
@@ -189,6 +189,8 @@ const FAKE_TAURI = String.raw`
     { kind: "bot_chat", label: "Bot 对话", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { botId: "" } },
     { kind: "bot_pool", label: "Bot 池（扇出）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { botIds: [] } },
     { kind: "group_chat", label: "Bot 群聊（圆桌）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }, { name: "transcript", ty: "json" }], executable: true, defaultConfig: { botIds: [], mode: "round_robin", leadBotId: "", deciderBotId: "", reviewerBotId: "", reworkFrom: "", maxReworks: 3, maxTurns: 12, delegateBotIds: [] } },
+    { kind: "video_generate", label: "视频生成（站点任务）", inputs: [{ name: "prompt", ty: "text" }, { name: "firstFrame", ty: "text" }, { name: "refImages", ty: "json" }, { name: "context", ty: "text" }], outputs: [{ name: "video", ty: "json" }, { name: "file", ty: "text" }], executable: true, defaultConfig: { botId: "", model: "", durationSec: 8, aspect: "9:16", prompt: "", timeoutSec: 600, pollMs: 3000, busyRetries: 3, maxRefImages: 3 } },
+    { kind: "video_compose", label: "视频合成（ffmpeg）", inputs: [{ name: "clips", ty: "json" }, { name: "audio", ty: "text" }], outputs: [{ name: "video", ty: "json" }, { name: "file", ty: "text" }], executable: true, defaultConfig: { aspect: "9:16", height: 1920, fps: 30, fit: "contain", ffmpegPath: "" } },
     { kind: "merge_concat", label: "合并·拼接", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: {} },
     { kind: "merge_vote", label: "合并·投票", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: {} },
     { kind: "merge_judge", label: "合并·评审", inputs: [{ name: "candidates", ty: "json" }, { name: "criteria", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { criteria: "" } },
@@ -300,6 +302,11 @@ const FAKE_TAURI = String.raw`
     project_events: (a) => db.events[a.projectId] || [],
     project_artifacts: (a) => db.artifacts[a.projectId] || [],
     project_artifact_text: (a) => (db.artifactText[a.projectId] || {})[a.name] || "",
+    project_artifact_media: (a) => {
+      const out = { name: a.name, mime: "video/mp4", bytes: 14, base64: btoa("fake-mp4-bytes") };
+      (db.artifactMedia[a.projectId] = db.artifactMedia[a.projectId] || {})[a.name] = out;
+      return out;
+    },
     project_start: (a) => startProject(a.projectId),
     project_resume: (a) => startProject(a.projectId),
     project_pause: (a) => {
@@ -513,7 +520,7 @@ const TEST_SRC = String.raw`
   ok("project auto-selected", $("wb-title").textContent === "M1 单兵任务", $("wb-title").textContent);
   ok("project list has 1 item", document.querySelectorAll("#project-list .item").length === 1);
   ok("canvas has 3 cards", document.querySelectorAll("#wb-canvas .node-card").length === 3, document.querySelectorAll("#wb-canvas .node-card").length);
-  ok("canvas has 2 edges", document.querySelectorAll("#wb-edges path").length === 2, document.querySelectorAll("#wb-edges path").length);
+  ok("canvas has 2 edges", document.querySelectorAll("#wb-edges path.edge-line").length === 2, document.querySelectorAll("#wb-edges path.edge-line").length);
   ok("all cards idle", document.querySelectorAll(".node-card.state-idle").length === 3);
   ok("card kind label", document.querySelector('.node-card[data-node-id="bot"] .node-kind').textContent === "bot_chat");
   ok("card bot name in meta", document.querySelector('.node-card[data-node-id="bot"] .node-meta').textContent.indexOf("主程") >= 0);
@@ -562,7 +569,7 @@ const TEST_SRC = String.raw`
   $("project-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await sleep(250);
   ok("gate project has 4 cards", document.querySelectorAll("#wb-canvas .node-card").length === 4, document.querySelectorAll("#wb-canvas .node-card").length);
-  ok("gate project has 3 edges", document.querySelectorAll("#wb-edges path").length === 3, document.querySelectorAll("#wb-edges path").length);
+  ok("gate project has 3 edges", document.querySelectorAll("#wb-edges path.edge-line").length === 3, document.querySelectorAll("#wb-edges path.edge-line").length);
   $("wb-start").click();
   await sleep(200);
   ok("gate card waiting_human", document.querySelectorAll(".node-card.state-waiting_human").length === 1, document.querySelectorAll(".node-card.state-waiting_human").length);
@@ -590,7 +597,7 @@ const TEST_SRC = String.raw`
   ok("P5: palette hidden initially", $("wb-palette").classList.contains("hidden"));
   $("wb-add-node").click();
   await sleep(30);
-  ok("P5: palette opens with 15 kinds", !$("wb-palette").classList.contains("hidden") && document.querySelectorAll("#wb-palette .palette-item").length === 15, document.querySelectorAll("#wb-palette .palette-item").length);
+  ok("P5: palette opens with 17 kinds", !$("wb-palette").classList.contains("hidden") && document.querySelectorAll("#wb-palette .palette-item").length === 17, document.querySelectorAll("#wb-palette .palette-item").length);
   ok("P7: every palette kind is executable (0 reducer-only)", document.querySelectorAll("#wb-palette .palette-item.reducer-only").length === 0, document.querySelectorAll("#wb-palette .palette-item.reducer-only").length);
   document.querySelector('#wb-palette .palette-item[data-kind="bot_pool"]').click();
   await sleep(150);
@@ -632,7 +639,7 @@ const TEST_SRC = String.raw`
   await sleep(150);
   const g2 = lastGraph();
   ok("P5: valid link persisted via update_project", g2 && g2.edges.some((e) => e.from.node === "pool" && e.from.port === "out" && e.to.node === "concat" && e.to.port === "candidates"), JSON.stringify(g2 && g2.edges));
-  ok("P5: 4 edges drawn", document.querySelectorAll("#wb-edges path").length === 4, document.querySelectorAll("#wb-edges path").length);
+  ok("P5: 4 edges drawn", document.querySelectorAll("#wb-edges path.edge-line").length === 4, document.querySelectorAll("#wb-edges path.edge-line").length);
   ok("P5: error bar cleared after a good save", $("wb-edit-error").classList.contains("hidden"));
   ok("P5: link hint gone after connecting", $("wb-link-hint").classList.contains("hidden"));
 
@@ -650,7 +657,7 @@ const TEST_SRC = String.raw`
   portBtn("pool", "task", "in").click();
   await sleep(150);
   ok("P5: backend cycle rejection surfaces in error bar", $("wb-edit-error").textContent.indexOf("cycle") >= 0, $("wb-edit-error").textContent);
-  ok("P5: rejected graph not applied (still 4 edges)", document.querySelectorAll("#wb-edges path").length === 4, document.querySelectorAll("#wb-edges path").length);
+  ok("P5: rejected graph not applied (still 4 edges)", document.querySelectorAll("#wb-edges path.edge-line").length === 4, document.querySelectorAll("#wb-edges path.edge-line").length);
 
   // ---- in-port click without a source
   portBtn("out", "content", "in").click();
@@ -697,7 +704,7 @@ const TEST_SRC = String.raw`
   ok("P5: card ✕ calls update_project once", updCalls().length === nUpdBeforeDel + 1, updCalls().length - nUpdBeforeDel);
   ok("P5: deleted node removed from graph", !g5.nodes.some((n) => n.id === "concat"));
   ok("P5: incident edges removed with the node", !g5.edges.some((e) => e.from.node === "concat" || e.to.node === "concat"), JSON.stringify(g5.edges));
-  ok("P5: canvas back to 5 cards / 3 edges", document.querySelectorAll("#wb-canvas .node-card").length === 5 && document.querySelectorAll("#wb-edges path").length === 3, document.querySelectorAll("#wb-canvas .node-card").length + "/" + document.querySelectorAll("#wb-edges path").length);
+  ok("P5: canvas back to 5 cards / 3 edges", document.querySelectorAll("#wb-canvas .node-card").length === 5 && document.querySelectorAll("#wb-edges path.edge-line").length === 3, document.querySelectorAll("#wb-canvas .node-card").length + "/" + document.querySelectorAll("#wb-edges path.edge-line").length);
 
   // ---- delete an edge by clicking the path
   const nUpdBeforeEdge = updCalls().length;
@@ -706,7 +713,7 @@ const TEST_SRC = String.raw`
   const g6 = lastGraph();
   ok("P5: edge click calls update_project", updCalls().length === nUpdBeforeEdge + 1, updCalls().length - nUpdBeforeEdge);
   ok("P5: clicked edge removed, others kept", g6.edges.length === 2 && !g6.edges.some((e) => e.from.node === "in" && e.to.node === "gate") && g6.edges.some((e) => e.from.node === "gate" && e.to.node === "bot"), JSON.stringify(g6.edges));
-  ok("P5: edges redrawn (2 paths)", document.querySelectorAll("#wb-edges path").length === 2, document.querySelectorAll("#wb-edges path").length);
+  ok("P5: edges redrawn (2 paths)", document.querySelectorAll("#wb-edges path.edge-line").length === 2, document.querySelectorAll("#wb-edges path.edge-line").length);
 
   // ---- inspector delete button
   document.querySelector('.node-card[data-node-id="pool"]').click();
@@ -918,6 +925,337 @@ const TEST_SRC = String.raw`
   $("ins-group-max-reworks").value = "";
   $("ins-group-max-reworks").dispatchEvent(new Event("input"));
   ok("P8.35: blank maxReworks removes the key", !("maxReworks" in JSON.parse($("ins-config").value)), $("ins-config").value);
+
+  // ================= P8.36: canvas drag-to-connect + video nodes =================
+  // a fresh project (graphOf: in -> bot -> out) so the geometry is easy to reason about
+  $("btn-add-project").click();
+  await sleep(30);
+  $("p-name").value = "视频画布";
+  $("p-brief").value = "拖拽连线 + 视频节点";
+  $("p-bot").value = "bot-1";
+  $("project-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await sleep(250);
+  const vpId = wb.projectId;
+  ok("P8.36: new project selected (视频画布)", !!vpId && $("wb-title").textContent === "视频画布", vpId + " / " + $("wb-title").textContent);
+  ok("P8.36: fresh canvas = 3 cards / 2 edge lines", document.querySelectorAll("#wb-canvas .node-card").length === 3 && document.querySelectorAll("#wb-edges path.edge-line").length === 2, document.querySelectorAll("#wb-canvas .node-card").length + "/" + document.querySelectorAll("#wb-edges path.edge-line").length);
+
+  // ---- palette: the two video kinds
+  $("wb-add-node").click();
+  await sleep(30);
+  const vItem = document.querySelector('#wb-palette .palette-item[data-kind="video_generate"]');
+  const cItem = document.querySelector('#wb-palette .palette-item[data-kind="video_compose"]');
+  ok("P8.36: palette lists video_generate (视频生成（站点任务）)", !!vItem && vItem.querySelector(".palette-name").textContent === "视频生成（站点任务）", vItem && vItem.textContent);
+  ok("P8.36: palette lists video_compose (视频合成（ffmpeg）)", !!cItem && cItem.querySelector(".palette-name").textContent === "视频合成（ffmpeg）", cItem && cItem.textContent);
+  ok("P8.36: video palette tooltip lists its ports", !!vItem && vItem.title.indexOf("refImages:json") >= 0 && vItem.title.indexOf("video:json") >= 0 && vItem.title.indexOf("prompt:text") >= 0, vItem && vItem.title);
+  ok("P8.36: compose palette tooltip lists its ports", !!cItem && cItem.title.indexOf("clips:json") >= 0 && cItem.title.indexOf("audio:text") >= 0, cItem && cItem.title);
+  vItem.click();
+  await sleep(150);
+  const vGraph = lastGraph();
+  const vNode = vGraph && vGraph.nodes.find((n) => n.id === "video");
+  ok("P8.36: add video_generate → node id video / type / title", !!vNode && vNode.type === "video_generate" && vNode.title === "视频生成（站点任务）", JSON.stringify(vNode));
+  ok("P8.36: video_generate defaults to the first enabled bot", !!vNode && vNode.config.botId === "bot-1", JSON.stringify(vNode && vNode.config));
+  ok("P8.36: video_generate keeps the catalog defaults", !!vNode && vNode.config.durationSec === 8 && vNode.config.aspect === "9:16" && vNode.config.prompt === "" && vNode.config.timeoutSec === 600 && vNode.config.pollMs === 3000 && vNode.config.busyRetries === 3, JSON.stringify(vNode && vNode.config));
+  ok("P8.36: video card rendered + auto-selected", !!document.querySelector('.node-card[data-node-id="video"]') && $("ins-id").textContent === "video", $("ins-id").textContent);
+  ok("P8.36: video inspector row shown, other kind rows hidden", !$("ins-video-row").classList.contains("hidden") && $("ins-compose-row").classList.contains("hidden") && $("ins-group-row").classList.contains("hidden") && $("ins-bot-row").classList.contains("hidden") && $("ins-path-row").classList.contains("hidden"));
+  ok("P8.36: video bot select = none + 2 bots, preselects bot-1", $("ins-video-bot").options.length === 3 && $("ins-video-bot").value === "bot-1", $("ins-video-bot").options.length + "/" + $("ins-video-bot").value);
+  ok("P8.36: video fields filled from config", $("ins-video-duration").value === "8" && $("ins-video-aspect").value === "9:16" && $("ins-video-prompt").value === "" && $("ins-video-timeout").value === "600" && $("ins-video-poll").value === "3000" && $("ins-video-busy").value === "3", [$("ins-video-duration").value, $("ins-video-aspect").value, $("ins-video-timeout").value, $("ins-video-poll").value, $("ins-video-busy").value].join("/"));
+  ok("P8.36: video card meta shows bot + duration + aspect", (() => { const t = document.querySelector('.node-card[data-node-id="video"] .node-meta').textContent; return t.indexOf("主程") >= 0 && t.indexOf("8s") >= 0 && t.indexOf("9:16") >= 0; })(), document.querySelector('.node-card[data-node-id="video"] .node-meta').textContent);
+
+  // ---- video_generate typed fields → config JSON
+  $("ins-video-bot").value = "bot-2";
+  $("ins-video-bot").dispatchEvent(new Event("change"));
+  ok("P8.36: video bot select syncs config.botId", JSON.parse($("ins-config").value).botId === "bot-2", $("ins-config").value);
+  $("ins-video-duration").value = "10";
+  $("ins-video-duration").dispatchEvent(new Event("change"));
+  ok("P8.36: duration select syncs config.durationSec", JSON.parse($("ins-config").value).durationSec === 10, $("ins-config").value);
+  $("ins-video-aspect").value = "16:9";
+  $("ins-video-aspect").dispatchEvent(new Event("change"));
+  ok("P8.36: aspect select syncs config.aspect", JSON.parse($("ins-config").value).aspect === "16:9", $("ins-config").value);
+  $("ins-video-prompt").value = "一只猫在窗台上看雨";
+  $("ins-video-prompt").dispatchEvent(new Event("input"));
+  ok("P8.36: prompt textarea syncs config.prompt", JSON.parse($("ins-config").value).prompt === "一只猫在窗台上看雨", $("ins-config").value);
+  $("ins-video-timeout").value = "99999";
+  $("ins-video-timeout").dispatchEvent(new Event("input"));
+  ok("P8.36: timeoutSec clamps down to 1800", JSON.parse($("ins-config").value).timeoutSec === 1800, $("ins-config").value);
+  $("ins-video-timeout").value = "0";
+  $("ins-video-timeout").dispatchEvent(new Event("input"));
+  ok("P8.36: timeoutSec clamps up to 1", JSON.parse($("ins-config").value).timeoutSec === 1, $("ins-config").value);
+  $("ins-video-timeout").value = "";
+  $("ins-video-timeout").dispatchEvent(new Event("input"));
+  ok("P8.36: blank timeoutSec removes the key (executor default 600)", !("timeoutSec" in JSON.parse($("ins-config").value)), $("ins-config").value);
+  $("ins-video-poll").value = "999999";
+  $("ins-video-poll").dispatchEvent(new Event("input"));
+  ok("P8.36: pollMs clamps down to 60000", JSON.parse($("ins-config").value).pollMs === 60000, $("ins-config").value);
+  $("ins-video-poll").value = "2500";
+  $("ins-video-poll").dispatchEvent(new Event("input"));
+  ok("P8.36: pollMs syncs config", JSON.parse($("ins-config").value).pollMs === 2500, $("ins-config").value);
+  $("ins-video-busy").value = "9";
+  $("ins-video-busy").dispatchEvent(new Event("input"));
+  ok("P8.36: busyRetries clamps down to 5", JSON.parse($("ins-config").value).busyRetries === 5, $("ins-config").value);
+  $("ins-video-busy").value = "0";
+  $("ins-video-busy").dispatchEvent(new Event("input"));
+  ok("P8.36: busyRetries 0 is kept (not treated as blank)", JSON.parse($("ins-config").value).busyRetries === 0, $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const vsaved = lastGraph().nodes.find((n) => n.id === "video");
+  ok("P8.36: save persists every typed video field", !!vsaved && vsaved.config.botId === "bot-2" && vsaved.config.durationSec === 10 && vsaved.config.aspect === "16:9" && vsaved.config.prompt === "一只猫在窗台上看雨" && vsaved.config.pollMs === 2500 && vsaved.config.busyRetries === 0 && !("timeoutSec" in vsaved.config), JSON.stringify(vsaved && vsaved.config));
+
+  // ---- video_compose node
+  $("wb-add-node").click();
+  await sleep(30);
+  document.querySelector('#wb-palette .palette-item[data-kind="video_compose"]').click();
+  await sleep(150);
+  const cGraph = lastGraph();
+  const cNode = cGraph && cGraph.nodes.find((n) => n.id === "compose");
+  ok("P8.36: add video_compose → node id compose / type / title", !!cNode && cNode.type === "video_compose" && cNode.title === "视频合成（ffmpeg）", JSON.stringify(cNode));
+  ok("P8.36: video_compose keeps the catalog defaults", !!cNode && cNode.config.aspect === "9:16" && cNode.config.height === 1920 && cNode.config.fps === 30 && cNode.config.fit === "contain" && cNode.config.ffmpegPath === "", JSON.stringify(cNode && cNode.config));
+  ok("P8.36: compose inspector row shown, video row hidden", !$("ins-compose-row").classList.contains("hidden") && $("ins-video-row").classList.contains("hidden"), $("ins-compose-row").className + " / " + $("ins-video-row").className);
+  ok("P8.36: compose fields filled from config", $("ins-compose-aspect").value === "9:16" && $("ins-compose-height").value === "1920" && $("ins-compose-fps").value === "30" && $("ins-compose-fit").value === "contain" && $("ins-compose-ffmpeg").value === "", [$("ins-compose-aspect").value, $("ins-compose-height").value, $("ins-compose-fps").value, $("ins-compose-fit").value].join("/"));
+  ok("P8.36: compose card meta shows fit + height + fps", (() => { const t = document.querySelector('.node-card[data-node-id="compose"] .node-meta').textContent; return t.indexOf("contain") >= 0 && t.indexOf("1920p") >= 0 && t.indexOf("30fps") >= 0; })(), document.querySelector('.node-card[data-node-id="compose"] .node-meta').textContent);
+  $("ins-compose-aspect").value = "16:9";
+  $("ins-compose-aspect").dispatchEvent(new Event("change"));
+  ok("P8.36: compose aspect syncs config.aspect", JSON.parse($("ins-config").value).aspect === "16:9", $("ins-config").value);
+  $("ins-compose-height").value = "1";
+  $("ins-compose-height").dispatchEvent(new Event("input"));
+  ok("P8.36: compose height clamps up to 16", JSON.parse($("ins-config").value).height === 16, $("ins-config").value);
+  $("ins-compose-height").value = "99999";
+  $("ins-compose-height").dispatchEvent(new Event("input"));
+  ok("P8.36: compose height clamps down to 4320", JSON.parse($("ins-config").value).height === 4320, $("ins-config").value);
+  $("ins-compose-height").value = "1080";
+  $("ins-compose-height").dispatchEvent(new Event("input"));
+  $("ins-compose-fps").value = "0";
+  $("ins-compose-fps").dispatchEvent(new Event("input"));
+  ok("P8.36: compose fps clamps up to 1", JSON.parse($("ins-config").value).fps === 1, $("ins-config").value);
+  $("ins-compose-fps").value = "24";
+  $("ins-compose-fps").dispatchEvent(new Event("input"));
+  ok("P8.36: compose height + fps sync config", JSON.parse($("ins-config").value).height === 1080 && JSON.parse($("ins-config").value).fps === 24, $("ins-config").value);
+  $("ins-compose-fit").value = "cover";
+  $("ins-compose-fit").dispatchEvent(new Event("change"));
+  ok("P8.36: fit select syncs config.fit", JSON.parse($("ins-config").value).fit === "cover", $("ins-config").value);
+  $("ins-compose-ffmpeg").value = "  /opt/ffmpeg  ";
+  $("ins-compose-ffmpeg").dispatchEvent(new Event("input"));
+  ok("P8.36: ffmpegPath is trimmed into config", JSON.parse($("ins-config").value).ffmpegPath === "/opt/ffmpeg", $("ins-config").value);
+  $("ins-save").click();
+  await sleep(150);
+  const csaved = lastGraph().nodes.find((n) => n.id === "compose");
+  ok("P8.36: save persists every typed compose field", !!csaved && csaved.config.aspect === "16:9" && csaved.config.height === 1080 && csaved.config.fps === 24 && csaved.config.fit === "cover" && csaved.config.ffmpegPath === "/opt/ffmpeg", JSON.stringify(csaved && csaved.config));
+
+  // ---- lay the cards out inside the visible canvas so elementFromPoint can hit the ports
+  const placeCards = (map) => {
+    localStorage.setItem("musedesk.layout." + vpId, JSON.stringify(map));
+    renderProject();
+  };
+  placeCards({ in: { x: 12, y: 8 }, bot: { x: 12, y: 200 }, video: { x: 250, y: 8 }, out: { x: 480, y: 8 }, compose: { x: 250, y: 420 } });
+  await sleep(30);
+  const cardH = (id) => { const c = document.querySelector('.node-card[data-node-id="' + id + '"]'); return c ? c.offsetHeight : 140; };
+  const lay = {
+    in: { x: 12, y: 8 },
+    bot: { x: 12, y: 8 + cardH("in") + 18 },
+    video: { x: 250, y: 8 },
+    out: { x: 480, y: 8 },
+    compose: { x: 250, y: 8 + cardH("video") + 18 },
+  };
+  placeCards(lay);
+  $("wb-canvas").scrollLeft = 0;
+  $("wb-canvas").scrollTop = 0;
+  await sleep(30);
+  const portInView = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cr = $("wb-canvas").getBoundingClientRect();
+    return r.left >= cr.left && r.right <= cr.right + 1 && r.top >= cr.top && r.bottom <= cr.bottom + 1;
+  };
+  ok(
+    "P8.36: (setup) the six drag endpoints sit inside the canvas viewport",
+    portInView(portBtn("bot", "out", "out")) && portInView(portBtn("video", "prompt", "in")) && portInView(portBtn("video", "refImages", "in")) && portInView(portBtn("in", "out", "out")) && portInView(portBtn("video", "video", "out")) && portInView(portBtn("compose", "clips", "in")),
+    [["bot", "out", "out"], ["video", "prompt", "in"], ["video", "refImages", "in"], ["in", "out", "out"], ["video", "video", "out"], ["compose", "clips", "in"]].map((p) => p[0] + "." + p[1] + "=" + portInView(portBtn(p[0], p[1], p[2]))).join(" ")
+  );
+
+  // ---- drag a port onto another port
+  const dragPort = async (fromEl, toEl) => {
+    const a = fromEl.getBoundingClientRect();
+    const b = toEl.getBoundingClientRect();
+    const sx = a.left + a.width / 2;
+    const sy = a.top + a.height / 2;
+    const tx = b.left + b.width / 2;
+    const ty = b.top + b.height / 2;
+    fromEl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: sx, clientY: sy, pointerId: 7 }));
+    await sleep(10);
+    window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: sx + 24, clientY: sy + 12, pointerId: 7 }));
+    await sleep(10);
+    const ghostShown = !$("wb-ghost").classList.contains("hidden");
+    window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: tx, clientY: ty, pointerId: 7 }));
+    await sleep(20);
+    const gline = document.querySelector("#wb-ghost .ghost-line");
+    const mid = {
+      ghostShown: ghostShown,
+      ghostHidden: $("wb-ghost").classList.contains("hidden"),
+      d: gline.getAttribute("d") || "",
+      badLine: gline.classList.contains("bad"),
+      hint: $("wb-link-hint").textContent,
+      ok: toEl.classList.contains("drop-ok"),
+      bad: toEl.classList.contains("drop-bad"),
+      draggingBody: document.body.classList.contains("port-dragging"),
+    };
+    window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: tx, clientY: ty, pointerId: 7 }));
+    await sleep(140);
+    return mid;
+  };
+
+  // 1) in -> out drag normalises to out -> in
+  let nUpd = updCalls().length;
+  const rev = await dragPort(portBtn("video", "prompt", "in"), portBtn("bot", "out", "out"));
+  ok("P8.36: drag shows the dashed ghost + snaps the target ok", rev.ghostShown && !rev.ghostHidden && rev.d.indexOf("M ") === 0 && rev.ok && !rev.bad && rev.hint.indexOf("松手连线") >= 0 && rev.draggingBody, JSON.stringify(rev));
+  const gRev = lastGraph();
+  ok("P8.36: in→out drag connects out→in and persists it", updCalls().length === nUpd + 1 && !!gRev && gRev.edges.some((e) => e.from.node === "bot" && e.from.port === "out" && e.to.node === "video" && e.to.port === "prompt"), JSON.stringify(gRev && gRev.edges));
+  ok("P8.36: ghost hidden + drag cleared + hint cleared after the drop", $("wb-ghost").classList.contains("hidden") && wb.drag === null && $("wb-link-hint").classList.contains("hidden") && !document.body.classList.contains("port-dragging"));
+  ok("P8.36: canvas now draws 3 edge lines", document.querySelectorAll("#wb-edges path.edge-line").length === 3, document.querySelectorAll("#wb-edges path.edge-line").length);
+
+  // 2) type mismatch (text -> json)
+  nUpd = updCalls().length;
+  const mm = await dragPort(portBtn("in", "out", "out"), portBtn("video", "refImages", "in"));
+  ok("P8.36: a mismatched drop marks the target bad and the ghost red", mm.bad && !mm.ok && mm.badLine && mm.hint.indexOf("端口类型不匹配") >= 0, JSON.stringify(mm));
+  ok("P8.36: mismatch writes nothing and surfaces in the error bar", updCalls().length === nUpd && $("wb-edit-error").textContent.indexOf("端口类型不匹配") >= 0 && $("wb-edit-error").textContent.indexOf("json") >= 0, $("wb-edit-error").textContent);
+  ok("P8.36: ghost hidden after a bad drop", $("wb-ghost").classList.contains("hidden") && wb.drag === null);
+
+  // 3) duplicate edge
+  nUpd = updCalls().length;
+  const dp = await dragPort(portBtn("bot", "out", "out"), portBtn("video", "prompt", "in"));
+  ok("P8.36: dropping on an existing edge is rejected as duplicate", dp.bad && updCalls().length === nUpd && $("wb-edit-error").textContent.indexOf("已经存在") >= 0, $("wb-edit-error").textContent);
+
+  // 4) self connection
+  nUpd = updCalls().length;
+  const sf = await dragPort(portBtn("video", "video", "out"), portBtn("video", "refImages", "in"));
+  ok("P8.36: dropping on the same node is rejected (不能连自己)", sf.bad && updCalls().length === nUpd && $("wb-edit-error").textContent.indexOf("不能连自己") >= 0, $("wb-edit-error").textContent);
+
+  // 5) valid out -> in (video.video json -> compose.clips json)
+  nUpd = updCalls().length;
+  const gd = await dragPort(portBtn("video", "video", "out"), portBtn("compose", "clips", "in"));
+  ok("P8.36: out→in drag to a compatible port highlights ok", gd.ok && !gd.bad && gd.hint.indexOf("松手连线") >= 0, JSON.stringify(gd));
+  const gGood = lastGraph();
+  ok("P8.36: video.video → compose.clips persisted", updCalls().length === nUpd + 1 && !!gGood && gGood.edges.some((e) => e.from.node === "video" && e.from.port === "video" && e.to.node === "compose" && e.to.port === "clips"), JSON.stringify(gGood && gGood.edges));
+  ok("P8.36: error bar cleared after a good drop", $("wb-edit-error").classList.contains("hidden"));
+
+  // 6) drop on empty canvas → silent cancel
+  nUpd = updCalls().length;
+  const findEmptyPoint = () => {
+    const cr = $("wb-canvas").getBoundingClientRect();
+    for (let dx = 14; dx < cr.width; dx += 22) {
+      for (let dy = 14; dy < cr.height; dy += 22) {
+        const x = cr.left + cr.width - dx;
+        const y = cr.top + cr.height - dy;
+        const el = document.elementFromPoint(x, y);
+        if (el && !(el.closest && el.closest(".port"))) return { x: x, y: y };
+      }
+    }
+    return null;
+  };
+  const emptyPt = findEmptyPoint();
+  ok("P8.36: (setup) an empty canvas point exists", !!emptyPt, JSON.stringify(emptyPt));
+  const a0 = portBtn("in", "out", "out").getBoundingClientRect();
+  portBtn("in", "out", "out").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: a0.left + a0.width / 2, clientY: a0.top + a0.height / 2, pointerId: 8 }));
+  await sleep(10);
+  window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: a0.left + a0.width / 2 + 30, clientY: a0.top + a0.height / 2 + 30, pointerId: 8 }));
+  await sleep(10);
+  window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: emptyPt.x, clientY: emptyPt.y, pointerId: 8 }));
+  await sleep(20);
+  const ghostEmpty = !$("wb-ghost").classList.contains("hidden");
+  window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: emptyPt.x, clientY: emptyPt.y, pointerId: 8 }));
+  await sleep(100);
+  ok("P8.36: dropping on empty canvas cancels silently", ghostEmpty && updCalls().length === nUpd && $("wb-edit-error").classList.contains("hidden") && $("wb-ghost").classList.contains("hidden") && wb.drag === null, updCalls().length - nUpd);
+
+  // 7) a sub-threshold move is a plain click, never a drag
+  nUpd = updCalls().length;
+  const p0 = portBtn("in", "out", "out").getBoundingClientRect();
+  portBtn("in", "out", "out").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: p0.left + p0.width / 2, clientY: p0.top + p0.height / 2, pointerId: 9 }));
+  await sleep(10);
+  window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: p0.left + p0.width / 2 + 3, clientY: p0.top + p0.height / 2 + 2, pointerId: 9 }));
+  await sleep(10);
+  const ghostSmall = !$("wb-ghost").classList.contains("hidden");
+  window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: p0.left + p0.width / 2 + 3, clientY: p0.top + p0.height / 2 + 2, pointerId: 9 }));
+  await sleep(60);
+  ok("P8.36: a sub-threshold move never shows the ghost and links nothing", !ghostSmall && updCalls().length === nUpd && wb.drag === null, ghostSmall + " / " + (updCalls().length - nUpd));
+
+  // 8) Escape cancels an in-flight drag
+  const p1 = portBtn("in", "out", "out").getBoundingClientRect();
+  portBtn("in", "out", "out").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: p1.left + p1.width / 2, clientY: p1.top + p1.height / 2, pointerId: 10 }));
+  await sleep(10);
+  window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: p1.left + p1.width / 2 + 40, clientY: p1.top + p1.height / 2 + 40, pointerId: 10 }));
+  await sleep(20);
+  const ghostEsc = !$("wb-ghost").classList.contains("hidden");
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await sleep(40);
+  ok("P8.36: Escape cancels an in-flight port drag", ghostEsc && wb.drag === null && $("wb-ghost").classList.contains("hidden") && updCalls().length === nUpd && !document.body.classList.contains("port-dragging"), ghostEsc + " / " + wb.drag);
+
+  // 9) dragging a port never moves the card itself (the canvas geometry stays put)
+  ok("P8.36: port drags left every card exactly where it was", (() => {
+    const c = document.querySelector('.node-card[data-node-id="video"]');
+    return c.style.left === lay.video.x + "px" && c.style.top === lay.video.y + "px";
+  })(), (() => { const c = document.querySelector('.node-card[data-node-id="video"]'); return c.style.left + "," + c.style.top + " vs " + lay.video.x + "," + lay.video.y; })());
+
+  // ---- progress bar driven by node.video_task events
+  wb.events.push({ id: "ev-vid-1", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "video", botId: "bot-1", text: "vt-1a2b3c4d processing 40%" });
+  renderProject();
+  await sleep(20);
+  const bar1 = document.querySelector('.node-card[data-node-id="video"] .node-progress-bar');
+  const txt1 = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
+  ok("P8.36: progress bar renders from node.video_task (40%)", !!bar1 && bar1.style.width === "40%" && !!txt1 && txt1.textContent === "processing 40%", (bar1 && bar1.style.width) + " / " + (txt1 && txt1.textContent));
+  wb.events.push({ id: "ev-vid-2", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "video", botId: "bot-1", text: "vt-1a2b3c4d completed: v-vt-1a2b3c4d-1.mp4" });
+  renderProject();
+  await sleep(20);
+  const bar2 = document.querySelector('.node-card[data-node-id="video"] .node-progress-bar');
+  const txt2 = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
+  ok("P8.36: the newest event wins — completed → 100%", !!bar2 && bar2.style.width === "100%" && !!txt2 && txt2.textContent === "completed 100%", (bar2 && bar2.style.width) + " / " + (txt2 && txt2.textContent));
+  wb.events.push({ id: "ev-vid-3", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "video", botId: "bot-1", text: "vt-1a2b3c4d interrupted (app restarted mid-task)" });
+  renderProject();
+  await sleep(20);
+  const bar3 = document.querySelector('.node-card[data-node-id="video"] .node-progress-bar');
+  const txt3 = document.querySelector('.node-card[data-node-id="video"] .node-progress-text');
+  ok("P8.36: an interrupted task shows the status without a percentage", !!bar3 && bar3.style.width === "0%" && !!txt3 && txt3.textContent === "interrupted", (bar3 && bar3.style.width) + " / " + (txt3 && txt3.textContent));
+  ok("P8.36: compose cards carry no progress bar", !document.querySelector('.node-card[data-node-id="compose"] .node-progress'));
+  wb.events.push({ id: "ev-vid-4", projectId: vpId, ts: Date.now(), type: "node.video_task", taskId: "compose", botId: null, text: "composed c-compose-1.mp4 (1080x1920, cover)" });
+  renderProject();
+  await sleep(20);
+  ok("P8.36: a composed task renders no bar either (only video_generate shows one)", !document.querySelector('.node-card[data-node-id="compose"] .node-progress'));
+
+  // ---- video output text on the card (file name instead of a raw JSON blob)
+  wb.graphState = { projectId: vpId, runs: {} };
+  wb.graphState.runs.video = {
+    nodeId: "video", state: "done", attempt: 1, maxAttempts: 2,
+    output: { status: "completed", file: "v-vt-1a2b3c4d-1.mp4", video: { status: "completed", progress: 100, file: "v-vt-1a2b3c4d-1.mp4" } },
+    error: null,
+  };
+  renderProject();
+  await sleep(20);
+  const vOut = document.querySelector('.node-card[data-node-id="video"] .node-out');
+  ok("P8.36: a completed video card shows its mp4 file name", !!vOut && vOut.textContent === "v-vt-1a2b3c4d-1.mp4", vOut && vOut.textContent);
+
+  // ---- <video> preview for mp4 artifacts (and the text preview still works)
+  wb.artifacts.push({ name: "v-vt-1a2b3c4d-1.mp4", bytes: 14, modifiedMs: 3 });
+  wb.artifacts.push({ name: "notes.md", bytes: 5, modifiedMs: 2 });
+  renderProject();
+  await sleep(20);
+  const artLi = (name) => [...document.querySelectorAll("#wb-artifacts li")].find((li) => li.textContent.indexOf(name) >= 0);
+  const mp4Li = artLi("v-vt-1a2b3c4d-1.mp4");
+  ok("P8.36: the mp4 artifact is listed", !!mp4Li, document.querySelector("#wb-artifacts").textContent);
+  const mediaBefore = window.__calls.filter((c) => c.cmd === "project_artifact_media").length;
+  mp4Li.click();
+  await sleep(180);
+  const mediaCall = window.__calls.filter((c) => c.cmd === "project_artifact_media").pop();
+  ok("P8.36: clicking an mp4 calls project_artifact_media(projectId, name)", window.__calls.filter((c) => c.cmd === "project_artifact_media").length === mediaBefore + 1 && !!mediaCall && mediaCall.args.projectId === vpId && mediaCall.args.name === "v-vt-1a2b3c4d-1.mp4", JSON.stringify(mediaCall && mediaCall.args));
+  const vEl = $("wb-preview-video");
+  ok("P8.36: the preview opens the video stage (text pane hidden)", !$("wb-preview").classList.contains("hidden") && !$("wb-preview-stage").classList.contains("hidden") && $("wb-preview-text").classList.contains("hidden"), $("wb-preview-stage").className + " / " + $("wb-preview-text").className);
+  ok("P8.36: the video element plays a blob URL and shows the artifact name", String(vEl.src).indexOf("blob:") === 0 && $("wb-preview-name").textContent === "v-vt-1a2b3c4d-1.mp4", vEl.src + " / " + $("wb-preview-name").textContent);
+  ok("P8.36: the video element is object-fit: contain (never stretched)", getComputedStyle(vEl).objectFit === "contain", getComputedStyle(vEl).objectFit);
+  $("wb-preview-close").click();
+  await sleep(40);
+  ok("P8.36: closing the preview unloads the video and revokes the blob URL", $("wb-preview").classList.contains("hidden") && $("wb-preview-stage").classList.contains("hidden") && !vEl.getAttribute("src") && wb.previewUrl === null, String(vEl.getAttribute("src")) + " / " + wb.previewUrl);
+  const mdLi = artLi("notes.md");
+  mdLi.click();
+  await sleep(150);
+  ok("P8.36: a .md artifact still previews as text (stage hidden)", !$("wb-preview").classList.contains("hidden") && $("wb-preview-stage").classList.contains("hidden") && !$("wb-preview-text").classList.contains("hidden") && $("wb-preview-name").textContent === "notes.md", $("wb-preview-stage").className + " / " + $("wb-preview-name").textContent);
+  $("wb-preview-close").click();
+  await sleep(30);
 
   // ---- back to accounts tab
   document.querySelector('.tab[data-tab="accounts"]').click();

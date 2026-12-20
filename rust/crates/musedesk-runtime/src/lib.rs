@@ -25,5 +25,6 @@ pub mod hibernate;
 pub mod projects;
 pub mod site;
 pub mod theater;
+pub mod video;
 pub mod view_spec;
 pub mod webdav;
