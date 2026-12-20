@@ -1,8 +1,8 @@
 use musedesk_runtime::account::*;
 use musedesk_runtime::accounts_store::*;
-use musedesk_runtime::hibernate::choose_victims;
+use musedesk_runtime::hibernate::{choose_victims, hibernate_group_targets};
 use musedesk_runtime::view_spec::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn draft(name: &str, url: &str) -> AccountDraft {
     AccountDraft {
@@ -297,4 +297,60 @@ fn hibernation_picks_lru_skipping_pinned_and_active() {
     let victims = choose_victims(&accounts, &last_active, &live, Some("a"), 3);
     assert_eq!(victims.len(), 1);
     assert!(!victims.contains(&"a".to_string()));
+}
+
+
+// ---------------------------------------------------------------------------
+// Sidebar order + group hibernate (P8.32)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reorder_accounts_follows_order_and_appends_unlisted() {
+    let (mut book, _) = book_with(&[("a", false), ("b", false), ("c", false)]);
+    let ids = |book: &AccountBook| -> Vec<String> {
+        book.accounts.iter().map(|a| a.id.clone()).collect()
+    };
+
+    reorder_accounts(&mut book, &["c".to_string(), "a".to_string()]);
+    assert_eq!(ids(&book), vec!["c", "a", "b"]);
+
+    // unknown + repeated ids are ignored, unlisted accounts keep their relative order
+    reorder_accounts(&mut book, &["ghost".into(), "c".into(), "c".into()]);
+    assert_eq!(ids(&book), vec!["c", "a", "b"]);
+
+    // an empty order leaves the book unchanged
+    reorder_accounts(&mut book, &[]);
+    assert_eq!(ids(&book), vec!["c", "a", "b"]);
+}
+
+#[test]
+fn hibernate_group_targets_only_same_group_unpinned_non_active() {
+    let (mut book, _) = book_with(&[
+        ("a", false),
+        ("b", false),
+        ("c", false),
+        ("d", false),
+        ("e", false),
+        ("f", false),
+    ]);
+    book.accounts[0].group = Some("work".to_string()); // active
+    book.accounts[1].group = Some(" work ".to_string()); // already hibernated
+    book.accounts[2].group = Some("work".to_string());
+    book.accounts[2].pinned = true;
+    book.accounts[3].group = Some("personal".to_string());
+    book.accounts[4].group = None; // ungrouped
+    book.accounts[5].group = Some("work".to_string());
+    let mut hibernated = BTreeSet::new();
+    hibernated.insert("b".to_string());
+
+    let victims = hibernate_group_targets(&book.accounts, &hibernated, Some("a"), " work ");
+    assert_eq!(victims, vec!["f".to_string()]);
+
+    let ungrouped = hibernate_group_targets(&book.accounts, &hibernated, Some("a"), "");
+    assert_eq!(ungrouped, vec!["e".to_string()]);
+
+    let personal = hibernate_group_targets(&book.accounts, &hibernated, Some("a"), "personal");
+    assert_eq!(personal, vec!["d".to_string()]);
+
+    assert!(hibernate_group_targets(&book.accounts, &hibernated, Some("a"), "ghost").is_empty());
 }

@@ -1,4 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
+<!-- rev: p8.32-sidebar-filter-reorder -->
 <!-- rev: p8.31-account-settings-rev2 -->
 <!-- rev: p8.31-account-settings -->
 <!-- rev43: p8.26-chrome-error-reload -->
@@ -2897,3 +2898,50 @@ rev45 判 REVISIONS_REQUIRED（高 0 / 中 1 / 低 2）。三条都改在文档�
 ### 独立意见
 
 rev47 的 7 项逐条复核通过：色板 hex 与中文标签已与原仓库 `EDITORIAL_SWATCHES` 完全对齐；`update_account` 的关窗失败不再吞错，existing 窗口复用与 UA 重建只在账本验证的边界已在缺口列表和 README 写清；create 的 `color.trim()` 与 `" rose "` 单测落地；`style.css` 尾空格删除后 `git diff --check` 干净；四项未验缺口与 build 33 留档补齐；README 轮次序号对齐。实跑 169 smoke / 91 runtime（runtime_flow 11）/ 真机与留档数据全部对得上，未发现新阻塞。两条 NOTE（空 color 口径措辞、exe mtime 与日志 5 s 差）不影响结论，可 PASS。
+
+## § rev49 — P8.32 第三十四轮（账号侧栏分组筛选条 + 休眠本组 + 拖拽排序）独立审议
+
+### 独立审议（P8.32 全轮）
+
+- 结论：**PASS**（高 0 / 中 0 / 低 0；NOTE 6）——逐项独立复核未发现逻辑偏差、悬空 listener、渲染状态泄漏、CSS 冲突、文档夸大或不实；实跑 183 smoke / runtime 13（全套件全绿）/ `git diff --check` 干净，真壳留档与真机状态全部对得上；无必须修改项。
+- 审查范围：`git diff`（工作区 10 个文件 `+482 −6`：`VERIFICATION.md`、`rust/README.md`、`main.rs`、`ui/{app.js,index.html,style.css}`、`musedesk-runtime/src/{accounts_store.rs,hibernate.rs}`、`tests/runtime_flow.rs`、`rust/scripts/ui_smoke.mjs`）；原仓库 `src/components/Sidebar.tsx`、`src/App.tsx:631-639`、`electron/{store.ts:312-327,viewManager.ts:1823-1838,2163-2166}`、`electron/main.ts:466-487`；仓外 `verify-shell/{run_p832.mjs,p832_real.out,p832_accounts.backup.json,shots-release/07-group-filter.png,builds.log,p832_build.log,app.js.p832.cf.bak}`、`dist/MuseDesk/{MuseDesk.exe,README.txt}`、`dist/MuseDesk-0.1.0-win-x64.zip`、`%APPDATA%/com.musedesk.rust/{accounts.json,accounts/}`、`%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort`。全程只读仓库，测试/对照实验只在系统临时目录副本里跑；唯一写入为本 `REVIEW.md`（追加本节 + 第 1 行后插入 `<!-- rev: p8.32-sidebar-filter-reorder -->`，原第 1 行及其余标记行原文保留，纯 LF）。
+
+### 发现表
+
+| 严重度 | 位置 | 事实 | 依据 |
+| --- | --- | --- | --- |
+| 无 | — | 未发现高 / 中 / 低级缺陷、语义偏差或文档不实 | 逐项核查与实跑见下 |
+
+### 非阻塞观察（NOTE）
+
+| 级别 | 位置 | 事实 |
+| --- | --- | --- |
+| NOTE 1 | `rust/apps/desktop/ui/app.js:80-95` vs `src/components/Sidebar.tsx:105-116` | `effectiveGroupFilter()` 对 `__UNGROUPED__` 与具体组名不对称：选中「未分组」后把最后一个未分组账号改组（或删掉）时，`未分组` chip 消失但 `groupFilter` 仍为 `__UNGROUPED__`，`effectiveFilter` 也保持 `__UNGROUPED__`（不走具体组名的回退分支），列表变空、moon 仍显示、无 chip 高亮，只能点「全部」退出——与原仓库 `effectiveFilter` 的三元表达式完全同构，属忠实移植的既有 quirk，非偏差。 |
+| NOTE 2 | `rust/apps/desktop/ui/app.js:258-260` vs `src/components/Sidebar.tsx:265-268` | `dragover` 在 `dragAccountId === acc.id`（拖到自己）时 early-return，不给自己加 `.drag-over`；Electron 的 `onDragOver` 无条件 `setDragOverId(acct.id)`，拖到自己也会描环。仅高亮差异，落点逻辑一致。 |
+| NOTE 3 | `rust/apps/desktop/src/main.rs:299-308` vs `electron/viewManager.ts:2163-2166` | `reorder_accounts` 只返回新 snapshot，不 `emit_snapshot`；Electron `viewManager.reorderAccounts` 会 `emitSnapshot()`。当前唯一调用方用返回值直接 `state = …; render()`，无第二窗口/监听方依赖，行为等价；若日后加 `state-changed` 订阅者需注意。 |
+| NOTE 4 | `rust/crates/musedesk-runtime/src/hibernate.rs:41-56`、`rust/apps/desktop/src/main.rs:437-463` | 从未唤醒过（不在 `hibernated`、也无窗口）的同组账号会被 `hibernate_group` 记为已休眠并计入页脚；Electron 因 `accountTabs.has(id)` 会跳过它们。该差异（连同 `isGenerating`）已在 `VERIFICATION.md:2085` 与 `rust/README.md:1488-1491` 缺口明确披露，且与既有 `hibernate_inactive` 的模型一致。 |
+| NOTE 5 | `rust/crates/musedesk-runtime/tests/runtime_flow.rs:302-303` | 新增测试段落前有连续两个空行（样式小瑕，`git diff --check` 不报）；`hibernate_group_targets` 单测未单独覆盖 `group: Some("  ")` 纯空白账号归入未分组，但实现走 `.trim()` 与 `""` 目标比较，逻辑显然。 |
+| NOTE 6 | `VERIFICATION.md:2036`、`verify-shell/builds.log:14`、`dist/MuseDesk/MuseDesk.exe` | 文档记 cargo release 08:11:24 → 08:18:54（`p832_build.log` 的 `Finished in 7m 29s`，两端读数差 7m30s 为秒舍入）；dist exe mtime 08:20:42 晚于编译结束 1m48s（拷贝/打包间隔），zip 内 exe 与 dist exe 哈希一致（`7fcdcd5d4c4c…`），源码修改时间均更早，产物与源码顺序成立。 |
+
+### 核查事实（逐项）
+
+- **`accounts_store.rs::reorder_accounts`（通过）**：`rust/crates/musedesk-runtime/src/accounts_store.rs:186-199` 用 `std::mem::take` 取出 `book.accounts`，按 `ordered_ids` 顺序 `position` + `remove` 排前，未列出的保持相对顺序 `append` 在后，未知/重复 id 因 `position` 返回 `None` 自然忽略，空 slice 不改顺序；与 `electron/store.ts:312-327`（Map 去重、剩余按原序）语义逐条一致。`main.rs:300-308` 在锁内调用后 `store.save` 并返回 `snapshot_of`，`generate_handler!` 第 618 行注册。单测 `reorder_accounts_follows_order_and_appends_unlisted` 覆盖列前/追加/未知/重复/空数组。
+- **`hibernate.rs::hibernate_group_targets`（通过，边界见 NOTE 4）**：`rust/crates/musedesk-runtime/src/hibernate.rs:41-56` 对账号 `group.unwrap_or("").trim()` 与 `group.trim()` 比较（`""` 命中未分组），过滤 `!hibernated.contains`、`!pinned`、`Some(id) != active_id`；对应 `electron/viewManager.ts:1823-1838` 的 `acctGroup !== targetGroup` + `!visible.has` + `!pinned` + `!isGenerating` + `accountTabs.has`（后两项差异已披露）。`main.rs:437-463` 锁内取 active、算 victims、写 `hibernated`、存盘、出 snapshot，锁外逐个 `close()`（错误 `let _ =` 与 `hibernate_inactive:397-429` 同款，文档已写明），最后 `emit_snapshot`；不改 `active_account_id`（活跃号被跳过）。`generate_handler!` 第 622 行注册。单测 `hibernate_group_targets_only_same_group_unpinned_non_active` 覆盖 trim 目标、活跃 skipped、已休眠 skipped、置顶 skipped、跨组/未分组/不存在组。
+- **UI 筛选条（通过）**：`index.html:80` 在 `#account-list` 上方插入 `#group-filter.group-filter.hidden`；`app.js:66-160` 实现 `groupNamesOf`（按账号顺序去重 trim 非空）、`effectiveGroupFilter`、`visibleAccounts`、`renderGroupFilter`。chips 顺序为 `全部` → 各组 →（有未分组时）`未分组`，`全部`/`未分组` 用 `.plain` 高亮样式，选中具体组或 `未分组` 时追加 `⏾` 按钮（`title="休眠本组后台账号"`，未分组传 `""`，其余传组名），与原仓库 `Sidebar.tsx:99-241` 的 `groupNames` / `hasUngrouped` / `effectiveFilter` / `visibleAccounts` / moon 分支逐条一致；筛选值仅模块变量不落盘，刷新回 `全部`。每次 `render()` 重建 chips 与卡片节点（先 `textContent = ""`），旧监听器随节点回收，无悬空 listener。
+- **UI 拖拽排序（通过，样式差异见 NOTE 2）**：`app.js:166-283` 给每张卡 `li.draggable = true`，`dragstart` 记 `dragAccountId` + `.dragging` + `setData`，`dragover` 高亮 `.drag-over` 并清上一张，`dragleave`/`dragend` 清类，`drop` 调 `dropAccountOn(acc.id)`：从 `state.accounts` 完整序列取 `fromIdx/toIdx`，`splice(fromIdx,1)` 再 `splice(toIdx,0,fromId)`，`invoke("reorder_accounts", { orderedIds: ids })` 后 `state = snap` 并 `render()`；筛选视图下顺序仍按完整序列计算，与原仓库 `Sidebar.tsx:122-138` 的 `handleDrop` 完全一致。失败只 `console.error` 并重渲染，状态回退干净。CSS `style.css:255-362` 的 `.group-*` / `.account-item.dragging/.drag-over` 与既有 `.account-item.active/.pinned/.hibernated`、`.node-card.dragging` 无冲突，变量 `--page/--well/--hairline/--secondary/--tertiary/--accent-soft/--ink/--accent` 均有定义。
+- **测试（通过）**：`runtime_flow.rs` 新增 2 个测试（11 → 13）；实跑 `cd rust && cargo test --offline -p musedesk-runtime --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → exit 0，lib 1 / p2_parity 23 / p3_flow 13 / p5_graph_edit 4 / p6_pool 26 / p7_kinds 13 / **runtime_flow 13 passed** / doc 0，全部 0 failed，与 `VERIFICATION.md:2038` 的「26 / 23 / 13 / 13 / 4 / 1」逐项对上。
+- **smoke（通过）**：`ui_smoke.mjs` 新增 14 条 `accounts:` 断言（+77 行）与假后端 `reorder_accounts` / `hibernate_group`（`db.hibernated` 持久化）；实跑 `cd rust && node scripts/ui_smoke.mjs` → **183 passed, 0 failed, 183 total**（exit 0），14 条新断言全 PASS。三组对照实验我在系统临时目录副本上重做（未动仓库文件）：`visibleAccounts` 改 `return state.accounts;` → 4 红（`group chip filters to that group` / `ungrouped chip filters ungrouped accounts` / `personal chip filters to muse-E` / `vanished group filter falls back to all`，179 passed）；moon invoke 注释掉 → 2 红（`group hibernate of ungrouped passes empty group` / `group hibernate passes the selected group`，181 passed）；`dropAccountOn(acc.id);` 注释掉 → 3 红（`drop invokes reorder_accounts with moved id first` / `cards re-render in the new order` / `drag state cleared after drop`，180 passed），红名与 `VERIFICATION.md:2048-2050` 逐条一致。当前 `app.js` sha256 = `dfdb426591ebec88204e98fe7187e5be52885730ae96445f52ec37bfa1e8c497`，前缀与 `VERIFICATION.md:2048` 一致，且与 `verify-shell/app.js.p832.cf.bak` 相同。
+- **真壳留档（通过）**：`verify-shell/p832_real.out` 7 段（baseline / create / filter-work / hibernate-work / filter-ungrouped / drag-reorder / cleanup）与 `VERIFICATION.md:2040`、`rust/README.md:1472-1483` 逐项一致（`acct-1a28888b5ad-0` active、4 个临时号 id、chips `全部|工作|个人|未分组`、hibernate 仅 `acct-1a290d3c703-0` 且 `work2Pinned:false`、未分组筛选 3 张卡、drag order `["P832-无组","muse-A","muse-B","P832-工作1","P832-工作2","P832-个人"]` 且 `dragging/over/cleared` 均 true、cleanup `n=2` active 不变 hibernated []）。`run_p832.mjs:127-137` cleanup 已改为只删 `created.tempIds`（不再含真号），与文档「首跑脚本 bug 已修」相符；历史首跑本身无法从留档重建，但备份恢复结果可验证（见下）。`verify-shell/builds.log:14` build 34 条目含 08:11:24→08:18:54 7m29s、PID 19244/CDP 56519 → PID 26172/CDP 62960；`p832_build.log` 首行 08:11:24、末行 08:18:54、`Finished in 7m 29s`、exit=0；`DevToolsActivePort` 首行 `62960`。
+- **真机与产物（通过）**：`$APPDATA/com.musedesk.rust/accounts.json` 与 `verify-shell/p832_accounts.backup.json` `cmp` byte-equal（863 B，sha256 `ffc1f1f1f641…`），2 个真号 `muse-A` / `muse-B`，active `acct-1a28888b5ad-0`；`accounts/` 仅 `acct-1a28888b5ad-0`、`acct-1a28888b60a-1` 两目录；`tasklist //FI "IMAGENAME eq MuseDesk.exe"` → 无运行任务；`dist/MuseDesk/MuseDesk.exe` mtime `2026-12-20 08:20:42`、size `7,939,072`；`dist/MuseDesk/README.txt` 947 B、UTF-8 BOM true、12 行全 CRLF，正文含「分组筛选条（全部 / 各组 / 未分组，选中组可『休眠本组后台账号』）」与「账号卡片可拖拽排序（顺序写回 accounts.json）」；`dist/MuseDesk-0.1.0-win-x64.zip` 含 `MuseDesk/MuseDesk.exe`（与 dist exe sha256 相同 `7fcdcd5d4c4c…`）与 `MuseDesk/README.txt`（与 dist README sha256 相同 `e0f6b5dce796…`）。查看 `shots-release/07-group-filter.png`：筛选条 全部 / 工作(on) / 个人 / 未分组 + 右侧 moon，列表仅 `P832-工作1`（工作徽标）与 `P832-工作2`（置顶+工作徽标），页脚「活跃上限 3 · 已休眠 0 / 6」，与文档描述一致。
+- **文档（通过）**：`VERIFICATION.md:2027-2049` 新段与 `rust/README.md:1464-1493` 的改动清单、验证数字（runtime_flow 11→13、smoke 169→183、14 条新断言、对照 4/2/3、7m29s、exe mtime/size、PID/CDP、drag order、cleanup）与代码/日志/留档逐项一致；`VERIFICATION.md:2085` 缺口 bullet 与 README 末段如实列出未验项（筛选仅视图状态、拖拽按完整序列、仅指针拖拽、合成 DragEvent 未做真人录屏、缺 `isGenerating`/未开 tab 判断、未分组 moon 真壳未点、无并发版本号、窄宽度未测），未把未验说成已验。
+- **行尾与工作区（通过）**：`git diff --check` 无输出（exit 0）；`node` 统计工作区 `VERIFICATION.md` 2085 行全 CRLF（LF-only=0）、`rust/README.md` 1659 行全 CRLF、`rust/scripts/ui_smoke.mjs` 1048 行全 CRLF；`REVIEW.md` 追加前 2899 行纯 LF（CRLF=0），追加后复核仍纯 LF；`git status --short` 仍只有原 10 个 M 文件 + 本 `REVIEW.md`，无未跟踪新文件，未 commit/push。
+- **实跑命令与结果**：
+  - `cd rust && node scripts/ui_smoke.mjs` → `183 passed, 0 failed, 183 total`（exit 0）。
+  - `cd rust && cargo test --offline -p musedesk-runtime --config 'source.tuna.registry="sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"'` → exit 0，全套件 1 / 23 / 13 / 4 / 26 / 13 / 13 + doc 0，0 failed。
+  - `git diff --check` → 无输出，exit 0。
+  - 对照实验 1/2/3 在 `/tmp` 副本上重跑 → 179/4、181/2、180/3，红名逐条吻合。
+  - `cmp`/`sha256sum` 核对 accounts.json 与备份；`ls` 核对 accounts/、dist 产物、verify-shell 留档；`tasklist` 核对无 MuseDesk.exe；node 核对各文件 CRLF/LF 计数与 zip 内文件哈希；查看 `07-group-filter.png`。
+
+### 必须修改项（若有）
+
+无（结论 PASS）。

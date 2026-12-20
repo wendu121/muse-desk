@@ -3,9 +3,10 @@
 use musedesk_runtime::account::{Account, AccountDraft, AccountPatch};
 use musedesk_runtime::accounts_store::{
     create_account as book_create_account, delete_account as book_delete_account,
-    update_account as book_update_account, AccountBook, AccountStore,
+    reorder_accounts as book_reorder_accounts, update_account as book_update_account, AccountBook,
+    AccountStore,
 };
-use musedesk_runtime::hibernate::choose_victims;
+use musedesk_runtime::hibernate::{choose_victims, hibernate_group_targets};
 use musedesk_runtime::view_spec::{account_label, stage_screen_rect, view_spec, LogicalRect};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -294,6 +295,18 @@ async fn delete_account(
     Ok(snap)
 }
 
+/// Reorders the sidebar cards (drag & drop): persisted and returned as a fresh snapshot.
+#[tauri::command]
+fn reorder_accounts(
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> Result<StateSnapshot, String> {
+    let mut inner = state.inner.lock().map_err(|_| lock_err())?;
+    book_reorder_accounts(&mut inner.book, &ordered_ids);
+    state.store.save(&inner.book).map_err(|e| e.to_string())?;
+    Ok(snapshot_of(&inner))
+}
+
 #[tauri::command]
 async fn activate_account(
     app: AppHandle,
@@ -403,6 +416,38 @@ async fn hibernate_inactive(
             .filter(|a| Some(a.id.as_str()) != active.as_deref())
             .map(|a| a.id.clone())
             .collect();
+        for v in &victims {
+            inner.hibernated.insert(v.clone());
+        }
+        state.store.save(&inner.book).map_err(|e| e.to_string())?;
+        (snapshot_of(&inner), victims)
+    };
+    for v in &victims {
+        if let Some(w) = app.get_webview_window(&account_label(v)) {
+            let _ = w.close();
+        }
+    }
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+/// Hibernates inactive, unpinned accounts of one group (the group filter strip's moon button;
+/// an empty group targets ungrouped accounts — same rules as Electron `hibernateGroup`).
+#[tauri::command]
+async fn hibernate_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group: String,
+) -> Result<StateSnapshot, String> {
+    let (snap, victims) = {
+        let mut inner = state.inner.lock().map_err(|_| lock_err())?;
+        let active = inner.book.settings.active_account_id.clone();
+        let victims = hibernate_group_targets(
+            &inner.book.accounts,
+            &inner.hibernated,
+            active.as_deref(),
+            &group,
+        );
         for v in &victims {
             inner.hibernated.insert(v.clone());
         }
@@ -570,9 +615,11 @@ fn main() {
             create_account,
             update_account,
             delete_account,
+            reorder_accounts,
             activate_account,
             hibernate_account,
             hibernate_inactive,
+            hibernate_group,
             accounts_set_visible,
             stage_set_bounds,
             window_minimize,

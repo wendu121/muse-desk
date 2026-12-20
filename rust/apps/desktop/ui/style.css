@@ -252,6 +252,69 @@ body {
   word-break: break-word;
 }
 
+/* ---- group filter strip (ported from Sidebar.tsx) --------------------- */
+
+.group-filter {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.group-filter.hidden {
+  display: none;
+}
+
+.group-chip {
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.group-chip:hover {
+  color: var(--ink);
+  background: var(--well);
+}
+
+.group-chip.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.group-chip.on.plain {
+  background: var(--page);
+  color: var(--ink);
+  border-color: var(--hairline);
+  box-shadow: 0 1px 1px rgba(35, 37, 29, 0.06);
+}
+
+.group-hibernate {
+  margin-left: auto;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tertiary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.group-hibernate:hover {
+  color: var(--accent);
+  background: var(--well);
+}
+
 /* ---- account list ------------------------------------------------------ */
 
 .account-list {
@@ -279,6 +342,15 @@ body {
 .account-item.active {
   background: var(--page);
   border-color: var(--accent);
+}
+
+.account-item.dragging {
+  opacity: 0.45;
+}
+
+.account-item.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .account-item.hibernated .acct-avatar {

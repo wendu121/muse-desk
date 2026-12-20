@@ -183,6 +183,21 @@ pub fn update_account(
     Ok(account)
 }
 
+/// Reorders the book to follow `ordered_ids` (mirrors Electron `store.reorderAccounts`): listed
+/// accounts come first in that order, unlisted accounts keep their relative order at the end,
+/// and unknown or repeated ids are ignored.
+pub fn reorder_accounts(book: &mut AccountBook, ordered_ids: &[String]) {
+    let mut pool = std::mem::take(&mut book.accounts);
+    let mut out = Vec::with_capacity(pool.len());
+    for id in ordered_ids {
+        if let Some(pos) = pool.iter().position(|a| &a.id == id) {
+            out.push(pool.remove(pos));
+        }
+    }
+    out.append(&mut pool);
+    book.accounts = out;
+}
+
 /// Removes the account and clears the active pointer if it pointed at it.
 pub fn delete_account(book: &mut AccountBook, id: &str) -> bool {
     let before = book.accounts.len();

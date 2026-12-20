@@ -61,11 +61,109 @@ function hostOf(url) {
   try { return new URL(url).hostname.replace(/^www\./, ""); } catch (_) { return url; }
 }
 
+/* Group filter strip + drag reorder (ported from src/components/Sidebar.tsx). The filter is
+   view state only (not persisted); a drop always rewrites the full account order. */
+let groupFilter = "__ALL__";
+let dragAccountId = null;
+let dragOverAccountId = null;
+
+function groupNamesOf(accounts) {
+  const names = [];
+  for (const a of accounts) {
+    const g = (a.group || "").trim();
+    if (g && !names.includes(g)) names.push(g);
+  }
+  return names;
+}
+
+function effectiveGroupFilter() {
+  const names = groupNamesOf(state.accounts);
+  if (groupFilter !== "__ALL__" && groupFilter !== "__UNGROUPED__" && !names.includes(groupFilter)) {
+    return "__ALL__";
+  }
+  return groupFilter;
+}
+
+function visibleAccounts() {
+  const names = groupNamesOf(state.accounts);
+  const filter = effectiveGroupFilter();
+  return state.accounts.filter((acc) => {
+    if (filter === "__ALL__" || names.length === 0) return true;
+    const g = (acc.group || "").trim();
+    if (filter === "__UNGROUPED__") return !g;
+    return g === filter;
+  });
+}
+
+function renderGroupFilter() {
+  const box = $("group-filter");
+  box.textContent = "";
+  const names = groupNamesOf(state.accounts);
+  const filter = effectiveGroupFilter();
+  box.classList.toggle("hidden", names.length === 0);
+  if (names.length === 0) return;
+  const hasUngrouped = state.accounts.some((a) => !(a.group || "").trim());
+  const addChip = (value, text, plain) => {
+    const b = el("button", "group-chip" + (filter === value ? " on" : "") + (plain ? " plain" : ""), text);
+    b.type = "button";
+    b.dataset.filter = value;
+    b.addEventListener("click", () => {
+      groupFilter = value;
+      render();
+    });
+    box.appendChild(b);
+  };
+  addChip("__ALL__", "全部", true);
+  for (const g of names) addChip(g, g, false);
+  if (hasUngrouped) addChip("__UNGROUPED__", "未分组", true);
+  if (filter !== "__ALL__") {
+    const moon = el("button", "group-hibernate", "⏾");
+    moon.type = "button";
+    moon.title = "休眠本组后台账号";
+    moon.dataset.action = "hibernate-group";
+    moon.addEventListener("click", async () => {
+      try {
+        state = await invoke("hibernate_group", { group: filter === "__UNGROUPED__" ? "" : filter });
+        render();
+      } catch (e) {
+        console.error(e);
+      }
+    });
+    box.appendChild(moon);
+  }
+}
+
+function clearDragState() {
+  dragAccountId = null;
+  dragOverAccountId = null;
+}
+
+async function dropAccountOn(targetId) {
+  const fromId = dragAccountId;
+  clearDragState();
+  if (fromId && fromId !== targetId) {
+    const ids = state.accounts.map((a) => a.id);
+    const fromIdx = ids.indexOf(fromId);
+    const toIdx = ids.indexOf(targetId);
+    if (fromIdx !== -1 && toIdx !== -1) {
+      ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, fromId);
+      try {
+        state = await invoke("reorder_accounts", { orderedIds: ids });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+  }
+  render();
+}
+
 function render() {
+  renderGroupFilter();
   const list = $("account-list");
   list.textContent = "";
 
-  for (const acc of state.accounts) {
+  for (const acc of visibleAccounts()) {
     const li = document.createElement("li");
     li.className =
       "account-item" +
@@ -74,6 +172,7 @@ function render() {
       (acc.pinned ? " pinned" : "");
     li.dataset.accountId = acc.id;
     li.title = `${acc.name} · 右键编辑账号设置`;
+    li.draggable = true;
 
     const avatar = el("span", "acct-avatar", (acc.name || "?").trim().slice(0, 1).toUpperCase());
     avatar.style.background = accentHex(acc.color);
@@ -146,6 +245,40 @@ function render() {
     li.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
       openAccountForm(acc);
+    });
+    li.addEventListener("dragstart", (ev) => {
+      dragAccountId = acc.id;
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", acc.id);
+      }
+      li.classList.add("dragging");
+    });
+    li.addEventListener("dragover", (ev) => {
+      if (!dragAccountId || dragAccountId === acc.id) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      if (dragOverAccountId !== acc.id) {
+        if (dragOverAccountId) {
+          const prev = list.querySelector('[data-account-id="' + dragOverAccountId + '"]');
+          if (prev) prev.classList.remove("drag-over");
+        }
+        dragOverAccountId = acc.id;
+        li.classList.add("drag-over");
+      }
+    });
+    li.addEventListener("dragleave", () => {
+      if (dragOverAccountId === acc.id) dragOverAccountId = null;
+      li.classList.remove("drag-over");
+    });
+    li.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      dropAccountOn(acc.id);
+    });
+    li.addEventListener("dragend", () => {
+      clearDragState();
+      li.classList.remove("dragging");
+      for (const n of list.querySelectorAll(".drag-over")) n.classList.remove("drag-over");
     });
     list.appendChild(li);
   }

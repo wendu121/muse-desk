@@ -1,5 +1,5 @@
 use crate::account::Account;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Chooses which currently-live accounts to hibernate so that
 /// `live <= max_active`.
@@ -32,5 +32,25 @@ pub fn choose_victims(
         .into_iter()
         .take(overflow)
         .map(|(a, _)| a.id.clone())
+        .collect()
+}
+
+/// Ids that `hibernateGroup` should put to sleep (mirrors Electron `viewManager.hibernateGroup`):
+/// accounts whose trimmed group equals the trimmed `group` (`""` = ungrouped), skipping accounts
+/// already hibernated, pinned accounts and the active account.
+pub fn hibernate_group_targets(
+    accounts: &[Account],
+    hibernated: &BTreeSet<String>,
+    active_id: Option<&str>,
+    group: &str,
+) -> Vec<String> {
+    let target = group.trim();
+    accounts
+        .iter()
+        .filter(|a| a.group.as_deref().unwrap_or("").trim() == target)
+        .filter(|a| !hibernated.contains(&a.id))
+        .filter(|a| !a.pinned)
+        .filter(|a| Some(a.id.as_str()) != active_id)
+        .map(|a| a.id.clone())
         .collect()
 }

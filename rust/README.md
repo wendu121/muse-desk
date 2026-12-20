@@ -1461,6 +1461,36 @@ auto-hibernation is covered by the runtime unit test only, not re-run in the rea
 ported in this pass: drag reorder, group filter strip, per-account cooldown timer, split view,
 context-menu items beyond settings, avatar upload / profile sync.
 
+Thirty-fourth pass (P8.32 — sidebar group filter strip + drag reorder). The accounts tab now
+ports the other two pieces of the Electron `Sidebar.tsx`: a group filter strip above the list
+(`全部` + each group in account order + `未分组` when some account has no group, with the
+selected chip marked `on`) and HTML5 drag & drop on the account cards. When a concrete group is
+selected a ⏾ button calls the new `hibernate_group` command (empty group string = ungrouped),
+which marks same-group accounts that are neither hibernated, pinned nor active and closes their
+live windows — same rules as Electron `viewManager.hibernateGroup` minus the `isGenerating` /
+open-tab checks the Rust shell does not model. Drops compute the new order from the full account
+array (precisely Electron's `handleDrop`) and call the new `reorder_accounts` command, backed by
+`musedesk_runtime::accounts_store::reorder_accounts` (listed ids first, unlisted keep relative
+order, unknown/duplicates ignored). The filter is view state only (not persisted) and falls back
+to `全部` when the selected group disappears. Evidence: `cargo test --offline -p
+musedesk-runtime` runtime_flow 11 → 13 passed (`reorder_accounts_follows_order_and_appends_unlisted`,
+`hibernate_group_targets_only_same_group_unpinned_non_active`); `node rust/scripts/ui_smoke.mjs`
+169 → 183 passed (14 new `accounts:` assertions, three counterfactual runs 4 / 2 / 3 red);
+real shell `verify-shell/run_p832.mjs` (`p832_real.out`, release built 7m29s, shell PID 26172 /
+CDP 62960): 4 temp accounts over the two real ones → chips `全部|工作|个人|未分组`, filter `工作`
+shows only the two work cards, moon hibernates only the unpinned work account, `未分组` shows the
+two real + ungrouped temp card, dragging the last card onto the first reorders to
+`P832-无组, muse-A, muse-B, P832-工作1, P832-工作2, P832-个人` (state + DOM, drag state cleared),
+cleanup returns to `muse-A / muse-B` with `active` unchanged and `accounts.json` byte-equal to
+the backup, screenshot `verify-shell/shots-release/07-group-filter.png`. Note: the first
+real-shell run exposed a bug in the acceptance script's cleanup (it deleted every id including
+the two real accounts); it was killed, `accounts.json` restored byte-equal from the backup, the
+script fixed to delete only the temp ids and re-run. Not observed / open: the ungrouped moon
+button was exercised in smoke + unit tests only (not clicked in the real shell to keep the real
+accounts untouched); drag was driven by synthetic `DragEvent` data (no human drag recording);
+no generating / tab skip in `hibernate_group`; reorder has no concurrency versioning. Still not
+ported: avatar upload / profile sync, cooldown timers, split view, other context-menu items.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the

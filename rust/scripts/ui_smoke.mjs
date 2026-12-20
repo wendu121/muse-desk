@@ -53,6 +53,7 @@ const FAKE_TAURI = String.raw`
       pinned: false, proxyUrl: "", userAgentMode: "auto", customUserAgent: "", zoomFactor: 1,
       muted: false, createdAt: 1,
     }],
+    hibernated: [],
     bots: [], projects: [], state: {}, events: {}, artifacts: {}, artifactText: {},
   };
   let seq = 0;
@@ -344,6 +345,23 @@ const FAKE_TAURI = String.raw`
       for (const k of Object.keys(p)) acc[k] = p[k];
       if (acc.group === "") acc.group = null;
       return { accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 };
+    },
+    reorder_accounts: (a) => {
+      const pool = db.accounts.slice();
+      const out = [];
+      for (const id of a.orderedIds || []) {
+        const i = pool.findIndex((x) => x.id === id);
+        if (i >= 0) out.push(pool.splice(i, 1)[0]);
+      }
+      db.accounts = out.concat(pool);
+      return { accounts: db.accounts, activeAccountId: null, hibernated: db.hibernated, maxActiveAccounts: 3 };
+    },
+    hibernate_group: (a) => {
+      for (const acc of db.accounts) {
+        const g = (acc.group || "").trim();
+        if (g === String(a.group || "").trim() && !acc.pinned && !db.hibernated.includes(acc.id)) db.hibernated.push(acc.id);
+      }
+      return { accounts: db.accounts, activeAccountId: null, hibernated: db.hibernated, maxActiveAccounts: 3 };
     },
   };
 
@@ -857,6 +875,65 @@ const TEST_SRC = String.raw`
   const newAcct = window.__calls.filter((c) => c.cmd === "create_account").pop();
   ok("accounts: create_account draft carries color + zoom", !!newAcct && newAcct.args.draft.color === "sky" && newAcct.args.draft.zoomFactor === 1.5 && newAcct.args.draft.userAgentMode === "auto", JSON.stringify(newAcct && newAcct.args.draft));
   ok("accounts: new account card appended", acctCards().length === 2 && acctCards()[1].querySelector(".name").textContent === "muse-C", acctCards().length);
+
+  // ---- accounts: 分组筛选条 + 休眠本组 + 拖拽排序（原仓库 Sidebar.tsx）
+  const addAcct = async (name, group) => {
+    $("btn-add").click();
+    $("f-name").value = name;
+    $("f-url").value = "muse.ai";
+    $("f-group").value = group || "";
+    $("account-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await sleep(40);
+  };
+  await addAcct("muse-D", "工作");
+  await addAcct("muse-E", "个人");
+  const chipTexts = () => Array.from(document.querySelectorAll("#group-filter .group-chip")).map((b) => b.textContent).join("|");
+  const cardNames = () => acctCards().map((li) => li.querySelector(".name").textContent).join("|");
+  ok("accounts: group filter strip shows all / groups / ungrouped", !$("group-filter").classList.contains("hidden") && chipTexts() === "全部|工作|个人|未分组", chipTexts());
+  ok("accounts: drag enabled on account cards", acctCards().every((li) => li.draggable === true));
+
+  $("group-filter").querySelector('[data-filter="工作"]').click();
+  await sleep(20);
+  ok("accounts: group chip filters to that group", cardNames() === "阿墨改|muse-D", cardNames());
+  ok("accounts: selected chip marked on and moon button shown", $("group-filter").querySelector('[data-filter="工作"]').classList.contains("on") && !!$("group-filter").querySelector('[data-action="hibernate-group"]'));
+
+  $("group-filter").querySelector('[data-filter="__UNGROUPED__"]').click();
+  await sleep(20);
+  ok("accounts: ungrouped chip filters ungrouped accounts", cardNames() === "muse-C", cardNames());
+  $("group-filter").querySelector('[data-action="hibernate-group"]').click();
+  await sleep(40);
+  const hbGroup = window.__calls.filter((c) => c.cmd === "hibernate_group").pop();
+  ok("accounts: group hibernate of ungrouped passes empty group", !!hbGroup && hbGroup.args.group === "", JSON.stringify(hbGroup && hbGroup.args));
+
+  $("group-filter").querySelector('[data-filter="个人"]').click();
+  await sleep(20);
+  ok("accounts: personal chip filters to muse-E", cardNames() === "muse-E", cardNames());
+  $("group-filter").querySelector('[data-action="hibernate-group"]').click();
+  await sleep(40);
+  const hbGroup2 = window.__calls.filter((c) => c.cmd === "hibernate_group").pop();
+  ok("accounts: group hibernate passes the selected group", !!hbGroup2 && hbGroup2.args.group === "个人", JSON.stringify(hbGroup2 && hbGroup2.args));
+
+  $("group-filter").querySelector('[data-filter="个人"]').click();
+  await sleep(20);
+  acctCards()[0].querySelector(".row-actions button").click();
+  $("f-group").value = "工作";
+  $("account-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await sleep(40);
+  ok("accounts: vanished group filter falls back to all", cardNames() === "阿墨改|muse-C|muse-D|muse-E" && chipTexts() === "全部|工作|未分组" && $("group-filter").querySelector('[data-filter="__ALL__"]').classList.contains("on"), cardNames() + " / " + chipTexts());
+
+  const dt = new DataTransfer();
+  const srcCard = document.querySelector('#account-list [data-account-id="acc-4"]');
+  const dstCard = document.querySelector('#account-list [data-account-id="acc-1"]');
+  srcCard.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  ok("accounts: dragstart marks the dragged card", srcCard.classList.contains("dragging"), srcCard.className);
+  dstCard.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  ok("accounts: dragover marks the drop target", dstCard.classList.contains("drag-over"), dstCard.className);
+  dstCard.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  await sleep(60);
+  const reorder = window.__calls.filter((c) => c.cmd === "reorder_accounts").pop();
+  ok("accounts: drop invokes reorder_accounts with moved id first", !!reorder && JSON.stringify(reorder.args.orderedIds) === JSON.stringify(["acc-4", "acc-1", "acc-2", "acc-3"]), JSON.stringify(reorder && reorder.args.orderedIds));
+  ok("accounts: cards re-render in the new order", cardNames() === "muse-E|阿墨改|muse-C|muse-D", cardNames());
+  ok("accounts: drag state cleared after drop", acctCards().every((li) => !li.classList.contains("dragging") && !li.classList.contains("drag-over")));
 
   ok("no console-level failure banner", document.body.textContent.indexOf("failed to boot") < 0);
 
