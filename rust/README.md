@@ -1521,6 +1521,31 @@ devtools; `reload_account` needs a live window (Electron wakes the account inste
 ignore-cache; the 2 s delete retry may still fail on a locked profile after the account is marked
 hibernated.
 
+Thirty-sixth pass (P8.34 — context menu toggle items). The account context menu (ported from
+`electron/menu.ts`) gains three toggle entries between `刷新当前账号` and `复制备注`: `静音此账号` /
+`取消静音` (`update_account` with `{muted: !acc.muted}`), `置顶防休眠` / `取消防休眠置顶`
+(`{pinned: !acc.pinned}`) and `休眠释放内存` / `唤醒账号` (`hibernate_account` vs `activate_account`
+by `isHibernated(acc.id)`), all through a shared `toggleFlag` → `render()`; the menu is now 8 items
+and 3 separators. No Rust source changed this pass. Evidence: `node rust/scripts/ui_smoke.mjs`
+205 → 222 passed (the fake backend's `activate_account` / `hibernate_account` / `get_state` /
+`update_account` now drive a live `activeAccountId` + `hibernated` instead of constants; 17 new
+`accounts:` assertions plus one renamed and one expectation widened (19 added / 2 changed, net
++17); four counterfactual runs 7 / 1 / 3 / 1
+red, restored sha256 prefix `10c740928593`); `cargo test --offline -p musedesk-runtime` all green;
+release rebuild 10:11:46 → 10:15:20 (3m31s, dist exe 7,956,480 B sha256 `34c136f2d81db527…`,
+README.txt 1200 B, zip 2,513,971 B). Real-shell acceptance was NOT executed this pass: Windows
+session 1 has been disconnected since 10:05:01, so WebView2 starts without a renderer and CDP lists
+only a blank `page` target (`Runtime.evaluate` times out, `cdp_client.connect` reports no
+`tauri.localhost` target); the 12-19 debug exe behaves the same and `tscon 1 /dest:console` is
+denied (error 5). `verify-shell/run_p834.mjs` is written but has never run to completion
+(`p834_real.out` absent, no screenshot). Still open: mute only writes the `muted` flag + card badge
+(no WebView2 `ICoreWebView2::put_IsMuted`; Tauri's `WebviewWindow` has no `setAudioMuted`); the three
+toggles sit between reload and copy-note (reload → mute → pin → sleep), whereas Electron's order is
+reload → force reload → mute → pin → cooldown submenu → sleep, i.e. only sleep comes after the
+cooldown; split view,
+separate window, handoff, new tab, force reload, cooldown timers, profile sync and devtools are
+still not ported.
+
 Launch note (this sandbox): the shell must be started from a background shell with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
 per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the

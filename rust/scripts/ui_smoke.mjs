@@ -54,6 +54,7 @@ const FAKE_TAURI = String.raw`
       muted: false, createdAt: 1,
     }],
     hibernated: [],
+    activeAccountId: null,
     bots: [], projects: [], state: {}, events: {}, artifacts: {}, artifactText: {},
   };
   let seq = 0;
@@ -241,7 +242,7 @@ const FAKE_TAURI = String.raw`
   }
 
   const handlers = {
-    get_state: () => ({ accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 }),
+    get_state: () => ({ accounts: db.accounts, activeAccountId: db.activeAccountId, hibernated: db.hibernated, maxActiveAccounts: 3 }),
     list_bots: () => db.bots,
     create_bot: (a) => {
       const b = Object.assign({ id: "bot-" + (db.bots.length + 1), enabled: true, createdAt: 1, updatedAt: 1 }, a.draft);
@@ -324,8 +325,18 @@ const FAKE_TAURI = String.raw`
     window_minimize: () => null,
     window_toggle_maximize: () => null,
     window_close: () => null,
-    activate_account: () => ({ accounts: db.accounts, activeAccountId: "acc-1", hibernated: [], maxActiveAccounts: 3 }),
-    hibernate_account: () => ({ accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 }),
+    activate_account: (a) => {
+      if (!db.accounts.some((x) => x.id === a.id)) throw new Error("unknown account: " + a.id);
+      db.activeAccountId = a.id;
+      db.hibernated = db.hibernated.filter((x) => x !== a.id);
+      return { accounts: db.accounts, activeAccountId: db.activeAccountId, hibernated: db.hibernated, maxActiveAccounts: 3 };
+    },
+    hibernate_account: (a) => {
+      if (!db.accounts.some((x) => x.id === a.id)) throw new Error("unknown account: " + a.id);
+      if (!db.hibernated.includes(a.id)) db.hibernated.push(a.id);
+      if (db.activeAccountId === a.id) db.activeAccountId = null;
+      return { accounts: db.accounts, activeAccountId: db.activeAccountId, hibernated: db.hibernated, maxActiveAccounts: 3 };
+    },
     create_account: (a) => {
       const d = a.draft || {};
       const acc = {
@@ -344,7 +355,7 @@ const FAKE_TAURI = String.raw`
       const p = a.patch || {};
       for (const k of Object.keys(p)) acc[k] = p[k];
       if (acc.group === "") acc.group = null;
-      return { accounts: db.accounts, activeAccountId: null, hibernated: [], maxActiveAccounts: 3 };
+      return { accounts: db.accounts, activeAccountId: db.activeAccountId, hibernated: db.hibernated, maxActiveAccounts: 3 };
     },
     reorder_accounts: (a) => {
       const pool = db.accounts.slice();
@@ -842,9 +853,9 @@ const TEST_SRC = String.raw`
   // 右键弹出账号菜单（原仓库 electron/menu.ts），选「编辑账号设置…」后字段回填原值
   firstCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 110, clientY: 70 }));
   const firstMenu = $("account-menu");
-  ok("accounts: contextmenu opens the account menu", !firstMenu.classList.contains("hidden") && firstMenu.querySelectorAll(".ctx-item").length === 5 && firstMenu.querySelectorAll(".ctx-sep").length === 2, firstMenu.className + " / " + firstMenu.querySelectorAll(".ctx-item").length);
+  ok("accounts: contextmenu opens the account menu", !firstMenu.classList.contains("hidden") && firstMenu.querySelectorAll(".ctx-item").length === 8 && firstMenu.querySelectorAll(".ctx-sep").length === 3, firstMenu.className + " / " + firstMenu.querySelectorAll(".ctx-item").length);
   const firstMenuLabels = Array.from(firstMenu.querySelectorAll(".ctx-item")).map((b) => b.textContent).join("|");
-  ok("accounts: menu lists the five ported items in order", firstMenuLabels === "刷新当前账号|复制备注|编辑账号设置…|清除此账号登录缓存…|删除账号…", firstMenuLabels);
+  ok("accounts: menu lists the eight ported items in order", firstMenuLabels === "刷新当前账号|静音此账号|置顶防休眠|休眠释放内存|复制备注|编辑账号设置…|清除此账号登录缓存…|删除账号…", firstMenuLabels);
   ok("accounts: menu copy-note disabled while the note is empty", firstMenu.querySelector('[data-action="copy-note"]').disabled === true, firstMenu.querySelector('[data-action="copy-note"]').className);
   firstMenu.querySelector('[data-action="edit"]').click();
   ok("accounts: menu edit opens the edit form", !$("account-form").classList.contains("hidden"), $("account-form").className);
@@ -1023,6 +1034,64 @@ const TEST_SRC = String.raw`
   const delCall = window.__calls.filter((c) => c.cmd === "delete_account").pop();
   ok("accounts: menu delete invokes delete_account for that account", window.__calls.filter((c) => c.cmd === "delete_account").length === delBefore + 1 && !!delCall && delCall.args.id === "acc-2", JSON.stringify(delCall && delCall.args));
   ok("accounts: deleted card is removed from the list", !cardOf("acc-2") && acctCards().length === 3, acctCards().length);
+
+  // ---- accounts: 右键菜单开关项（静音 / 置顶 / 休眠·唤醒；原仓库 electron/menu.ts）
+  const badgeTexts = (id) => Array.from(cardOf(id).querySelectorAll(".acct-badge")).map((b) => b.textContent).join("|");
+  const lastUpdate = () => window.__calls.filter((c) => c.cmd === "update_account").pop();
+  const openMenuOn = (id) => cardOf(id).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 130, clientY: 110 }));
+
+  // acc-1 当前 pinned + muted 且在运行中：三项标签反映状态
+  openMenuOn("acc-1");
+  ok("accounts: menu mute label reflects the muted account", menuItem("mute").textContent === "取消静音", menuItem("mute").textContent);
+  ok("accounts: menu pin label reflects the pinned account", menuItem("pin").textContent === "取消防休眠置顶", menuItem("pin").textContent);
+  ok("accounts: menu sleep label for a live account", menuItem("sleep").textContent === "休眠释放内存", menuItem("sleep").textContent);
+  ok("accounts: menu toggle items are enabled", !menuItem("mute").disabled && !menuItem("pin").disabled && !menuItem("sleep").disabled);
+
+  // 静音开关：update_account 只带 muted:false → 徽标消失；再开回来
+  const unmuteBefore = window.__calls.filter((c) => c.cmd === "update_account").length;
+  menuItem("mute").click();
+  await sleep(30);
+  const unmuteCall = lastUpdate();
+  ok("accounts: menu mute toggles muted off via update_account", window.__calls.filter((c) => c.cmd === "update_account").length === unmuteBefore + 1 && !!unmuteCall && unmuteCall.args.id === "acc-1" && JSON.stringify(unmuteCall.args.patch) === '{"muted":false}', JSON.stringify(unmuteCall && unmuteCall.args));
+  ok("accounts: card drops the mute badge after unmute", badgeTexts("acc-1").indexOf("静音") < 0, badgeTexts("acc-1"));
+  openMenuOn("acc-1");
+  ok("accounts: menu mute label flips to 静音此账号", menuItem("mute").textContent === "静音此账号", menuItem("mute").textContent);
+  menuItem("mute").click();
+  await sleep(30);
+  const remuteCall = lastUpdate();
+  ok("accounts: menu mute turns muted back on", !!remuteCall && JSON.stringify(remuteCall.args.patch) === '{"muted":true}' && badgeTexts("acc-1").indexOf("静音") >= 0, JSON.stringify(remuteCall && remuteCall.args) + " / " + badgeTexts("acc-1"));
+
+  // 置顶开关：取消防休眠置顶 → pinned:false、徽标「置顶」消失；再置顶
+  openMenuOn("acc-1");
+  menuItem("pin").click();
+  await sleep(30);
+  const unpinCall = lastUpdate();
+  ok("accounts: menu pin toggles pinned off via update_account", !!unpinCall && unpinCall.args.id === "acc-1" && JSON.stringify(unpinCall.args.patch) === '{"pinned":false}' && badgeTexts("acc-1").indexOf("置顶") < 0 && !cardOf("acc-1").classList.contains("pinned"), JSON.stringify(unpinCall && unpinCall.args) + " / " + badgeTexts("acc-1"));
+  openMenuOn("acc-1");
+  ok("accounts: menu pin label flips to 置顶防休眠", menuItem("pin").textContent === "置顶防休眠", menuItem("pin").textContent);
+  menuItem("pin").click();
+  await sleep(30);
+  const repinCall = lastUpdate();
+  ok("accounts: menu pin turns pinned back on", !!repinCall && JSON.stringify(repinCall.args.patch) === '{"pinned":true}' && badgeTexts("acc-1").indexOf("置顶") >= 0 && cardOf("acc-1").classList.contains("pinned"), JSON.stringify(repinCall && repinCall.args) + " / " + badgeTexts("acc-1"));
+
+  // 休眠：hibernate_account 后卡片休眠、菜单关闭；再开菜单出「唤醒账号」、刷新禁用；唤醒调 activate_account
+  openMenuOn("acc-1");
+  const hibBefore = window.__calls.filter((c) => c.cmd === "hibernate_account").length;
+  menuItem("sleep").click();
+  await sleep(30);
+  const hibCall = window.__calls.filter((c) => c.cmd === "hibernate_account").pop();
+  ok("accounts: menu sleep invokes hibernate_account for that account", window.__calls.filter((c) => c.cmd === "hibernate_account").length === hibBefore + 1 && !!hibCall && hibCall.args.id === "acc-1" && menuEl.classList.contains("hidden"), JSON.stringify(hibCall && hibCall.args));
+  ok("accounts: hibernated card after menu sleep", cardOf("acc-1").classList.contains("hibernated"), cardOf("acc-1").className);
+  openMenuOn("acc-1");
+  ok("accounts: hibernated account menu offers 唤醒账号", menuItem("sleep").textContent === "唤醒账号" && menuItem("reload").disabled === true, menuItem("sleep").textContent + " / reloadDisabled=" + menuItem("reload").disabled);
+  const actBefore = window.__calls.filter((c) => c.cmd === "activate_account").length;
+  menuItem("sleep").click();
+  await sleep(30);
+  const actCall = window.__calls.filter((c) => c.cmd === "activate_account").pop();
+  ok("accounts: menu wake invokes activate_account for that account", window.__calls.filter((c) => c.cmd === "activate_account").length === actBefore + 1 && !!actCall && actCall.args.id === "acc-1", JSON.stringify(actCall && actCall.args));
+  ok("accounts: woken card is no longer hibernated", !cardOf("acc-1").classList.contains("hibernated"), cardOf("acc-1").className);
+  openMenuOn("acc-1");
+  ok("accounts: woken account menu returns to 休眠释放内存", menuItem("sleep").textContent === "休眠释放内存" && menuItem("reload").disabled === false, menuItem("sleep").textContent + " / reloadDisabled=" + menuItem("reload").disabled);
 
   ok("no console-level failure banner", document.body.textContent.indexOf("failed to boot") < 0);
 

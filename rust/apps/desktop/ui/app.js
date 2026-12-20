@@ -159,8 +159,8 @@ async function dropAccountOn(targetId) {
 }
 
 /* Account context menu (ported from electron/menu.ts::showAccountContextMenu). This pass
-   covers reload current account / copy note / edit settings / clear login cache / delete;
-   the remaining Electron entries are listed in VERIFICATION.md as known gaps. */
+   covers reload / mute / pin / hibernate-wake / copy note / edit settings / clear login cache /
+   delete; the remaining Electron entries are listed in VERIFICATION.md as known gaps. */
 let ctxMenuDismiss = null;
 
 function closeAccountMenu() {
@@ -227,6 +227,10 @@ function openAccountMenu(acc, x, y) {
     menu.appendChild(b);
   };
   const note = (acc.note || "").trim();
+  const toggleFlag = async (patch) => {
+    state = await invoke("update_account", { id: acc.id, patch });
+    render();
+  };
   addItem("刷新当前账号", {
     action: "reload",
     disabled: isHibernated(acc.id),
@@ -234,6 +238,24 @@ function openAccountMenu(acc, x, y) {
       await invoke("reload_account", { id: acc.id });
     },
   });
+  addItem(acc.muted ? "取消静音" : "静音此账号", {
+    action: "mute",
+    run: () => toggleFlag({ muted: !acc.muted }),
+  });
+  addItem(acc.pinned ? "取消防休眠置顶" : "置顶防休眠", {
+    action: "pin",
+    run: () => toggleFlag({ pinned: !acc.pinned }),
+  });
+  addItem(isHibernated(acc.id) ? "唤醒账号" : "休眠释放内存", {
+    action: "sleep",
+    run: async () => {
+      state = isHibernated(acc.id)
+        ? await invoke("activate_account", { id: acc.id })
+        : await invoke("hibernate_account", { id: acc.id });
+      render();
+    },
+  });
+  menu.appendChild(el("div", "ctx-sep"));
   addItem("复制备注", {
     action: "copy-note",
     disabled: !note,
