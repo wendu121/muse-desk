@@ -1793,6 +1793,41 @@ zero-padded fake mp4 and this machine has no real > 8 MB clip / ffmpeg). The lau
 deleted. dist: exe 8,342,016 → 8,502,272 B, README.txt 2,193 B, zip 2,721,139 B
 sha256 `41d03985b801b137…`. Docs: `DESIGN-video.md` §4.7 / §10 / §14, `VERIFICATION.md` round 44.
 
+Forty-fifth pass (P8.39 rev59 — M4 real-site > 8 MB playback re-verification, docs only, no
+code change). The P8.39 release (`dist/MuseDesk/MuseDesk.exe`, 8,502,272 B sha256
+`95117b2b630ff576…`) was launched with the P8.37 recipe (`verify-shell/run_p839_real_launch.sh`,
+`activeAccountId` temporarily `acct-1a28888b5ad-0` muse-A; main CDP port 61685, muse-A webview
+port 54753 `聊天 — wendy https://muse.ai/` — both ports match the two `DevToolsActivePort` files
+but are not in the `p839_real_*` archive, nor is the mjs command line) and ran `video_generate` on the live chat flow with
+real-bot-A (`bot-1a288fa020f-0`, 5 s, 9:16, `timeoutSec 300`, `pollMs 1500`;
+`verify-shell/p839_real_video.mjs` → `p839_real_video.out` 65 lines, `p839_real_state.json`,
+`p839_real_tasks.json`, `p839_real_events.jsonl`, `p839_real_project.json`). Project
+`proj-1a2978d777c-0`: `vt-a0a00c87 submitted (5s, 9:16)` / `processing 20%` at t+4.0 s → 40% at
+t+12.1 s → `lb=true` with 60% and 65% already logged at t+100.4 s (the false→true flip is inferred
+from the `video_download` polling path; no eval return was captured) → `completed 100%` at
+t+112.8 s (`lb` still true) → `state=done attempt=1`, `lb=false` at t+116.8 s; `tasks.json` completed, progress 100,
+`remoteId 895ad5fa-395d-4062-8619-9f00f8e472ae`, `width 1280 height 720`, no warnings. Artifact
+`video-vt-a0a00c87-1.mp4` 17,007,472 B (2.03× the 8 MiB cap; the sha256 `b2b9b633d0b03ac734b6c9c3…`
+was taken ad hoc before the throwaway project was deleted and is not in the archive), so `project_artifact_media` took the `assetPath` branch. Workbench preview (`selectProject` +
+`openArtifact`): `<video src>` = `http://asset.localhost/C%3A%5C...%5Cvideo-vt-a0a00c87-1.mp4`,
+`readyState: 4`, `networkState: 1`, `videoWidth: 1280`, `videoHeight: 720`, `duration: 10`,
+`err: null`, `previewUrl: null`, `stageAspect: "1280 / 720"`; muted `play()` advanced
+`currentTime` to 2.460048 s after 2.5 s (`paused: false`); `fetch(src)` → 200 `video/mp4`
+17,007,472 bytes; closing the preview cleared `src` and kept `previewUrl` null. So the asset
+protocol path decodes and plays on the live clip (the round-44 synthetic file could only reach
+`readyState 0` / `videoError 4`). Site-side notes: 9:16 was requested but the site returned
+1280×720, and `durationSec 5` came back as `duration: 10` (`durationMs 0`); the stage takes the
+clip's real ratio and `object-fit: contain` keeps it unstretched. Attribution left open: `lb`
+false → true at t+100.4 s and true → false between t+112.8 s and t+116.8 s are consistent with the
+`video_download` poll opening the site player lightbox and the tail sending `CloseLightbox` via
+`video_eval_raw` (no `ensure_page`), but no eval return value was captured this run; `activate_window` focus-stealing still unsampled. Cleanup: only
+the launched `E:\...\dist\MuseDesk\MuseDesk.exe` (pid 3500, from the live
+`Get-CimInstance Win32_Process` output, not archived) was stopped — the seven
+`D:\Program Files\MuseDesk\MuseDesk.exe` processes are the original Electron app started by the
+user at 15:34 and were not touched; `accounts.json` restored byte-for-byte (902 B sha256
+`6d7fcd6c4528783c…`), throwaway project deleted (`workspace/projects` empty). No cargo / smoke
+re-run (no code change). `VERIFICATION.md` round 45.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site

@@ -2484,7 +2484,41 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 
 ### 未验证 / 已知缺口（P8.39 后）
 
-- 真壳只验到协议层（200 / 206 / 403、字节数、`<video src>` 形态、`wb.previewUrl === null`、关预览清零）；**画面解码没验**（测试文件是补零假 mp4，`videoError: 4`）—— 真站 `video_generate` 出一次 > 8 MB 的片再点预览才算闭环（本机也没有 ffmpeg 可造真视频）。
+- 真壳只验到协议层（200 / 206 / 403、字节数、`<video src>` 形态、`wb.previewUrl === null`、关预览清零）；**画面解码没验**（测试文件是补零假 mp4，`videoError: 4`）—— 真站 `video_generate` 出一次 > 8 MB 的片再点预览才算闭环（本机也没有 ffmpeg 可造真视频）。（**第四十五轮已补验**：真站成片 17,007,472 B，`videoWidth 1280×720` / `readyState 4` / 静音 `play()` 2.46 s，见第四十五轮。）
 - 非 Windows 平台没跑：`convertFileSrc` 在 macOS / Linux 是 `asset://localhost/...`，`$APPDATA` 解析到各自 app data 目录；代码没做平台分支（都交给 tauri），scope 文案在单测里只钉了字符串本身。
 - scope 只覆盖 `projects/*/artifacts/*`（`video_generate` / `video_compose` 产物都落这里）；以后产物换目录要同步改 scope，届时 `asset_protocol_config_covers_media_previews` 会红。
 - 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制、`video_eval_raw` 仍 `activate_window` 抢焦点、真站灯箱开着时的 `CloseLightbox` 未观测、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造。
+
+### 第四十五轮（P8.39 rev59）：M4 真壳 / 真站复验 —— 真站 17 MB 成片走 asset 协议播放（无代码改动）
+
+补第四十四轮留下的「真壳只验到协议层、画面解码没验、真站 > 8 MB 成片没点过」：用 P8.39 重建的 release 在真站 muse.ai 跑通 `video_generate`（提交 → 轮询 → 下载），产物 17,007,472 B（约 8 MiB 的 2.03 倍），在工作台预览里走 `http://asset.localhost/...` 真的解码出画面并播放。
+
+**环境**：`dist/MuseDesk/MuseDesk.exe`（8,502,272 B sha256 `95117b2b630ff576…`，第四十四轮 release，本轮未重编）；P8.37 配方起壳（`verify-shell/run_p839_real_launch.sh`，`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox"`）；起壳前把 `accounts.json` 的 `settings.activeAccountId` 临时改为 `acct-1a28888b5ad-0`（muse-A，bot `bot-1a288fa020f-0` real-bot-A），备份 `verify-shell/p839_real_accounts.backup.json`（902 B sha256 `6d7fcd6c4528783c…`）；main 端口 `%LOCALAPPDATA%/com.musedesk.rust/EBWebView/DevToolsActivePort` = **61685**（target `page MuseDesk http://tauri.localhost/`），muse-A 端口 `%APPDATA%/com.musedesk.rust/accounts/acct-1a28888b5ad-0/EBWebView/DevToolsActivePort` = **54753**（target `page 聊天 — wendy https://muse.ai/`）—— 这两个端口号不在 `p839_real_*.out/json` 留档里，事后从这两个 `DevToolsActivePort` 文件首行核到一致，mjs 的调用命令行也没落盘。脚本 `verify-shell/p839_real_video.mjs`；留档 `p839_real_video.out`（65 行）、`p839_real_state.json`、`p839_real_tasks.json`、`p839_real_events.jsonl`、`p839_real_project.json`。
+
+**真站生成**（项目 `proj-1a2978d777c-0`：`input_text`「a paper boat drifting down a rain puddle at golden hour, cinematic」→ `video_generate`，bot real-bot-A、5 s、9:16、`timeoutSec 300`、`pollMs 1500`、`busyRetries 3`）：
+
+- 07:42:40 建项目；t+4.0 s `node.dispatched`、`vt-a0a00c87 submitted (5s, 9:16)`、`processing 20%`（`stop=1` `base=4` `bubbles=3` `ev=6`）；t+12.1 s `processing 40%`（`stop=0`）；t+96.4 s 又见 `stop=1`；t+100.4 s `lb=true` 且 `processing 60%` / `processing 65%` 均已出现（`ev=10`；`lb` 由 false 变 true 的成因本轮没采 eval 回显，与 `video_download` 轮询读站点 player 的代码路径一致，属推断）；t+108.5 s `lb=true`（`evTail` 仍列 65%）；t+112.8 s `completed 100%`（`lb` 仍为 **true**，`ev=11`）；t+116.8 s `state=done attempt=1 mdone=true`（`lb=false`，`ev=15`），事件尾 `node.video_task: vt-a0a00c87 completed: video-vt-a0a00c87-1.mp4`、`node.completed`、`project.completed`；
+- `tasks.json`（`p839_real_tasks.json`）：`status:"completed" progress:100 remoteId:"895ad5fa-395d-4062-8619-9f00f8e472ae" file:"video-vt-a0a00c87-1.mp4" width:1280 height:720 durationMs:0 error:null warnings:[]`；
+- `project_artifacts`：`[{name:"video-vt-a0a00c87-1.mp4", bytes:17007472}]`；磁盘上 17,007,472 B（≈ 8 MiB = 8,388,608 的 2.03 倍）；sha256 `b2b9b633d0b03ac734b6c9c3…` 是删项目前现场算的，脚本不落 sha、目录已删，故此值无留档可复核（字节数有留档）—— `project_artifact_media` 必然走 `assetPath` 分支；
+- 站点侧小观察（不是应用缺陷）：任务请求 9:16，站点回来的片是 1280×720（16:9），`tasks.json` 的 `width/height` 也是 1280/720；应用按片子的真实宽高设 `stageAspect`，`object-fit: contain` 不拉伸。另：请求 `durationSec 5`，站点回来的片 `duration: 10`（`tasks.json` `durationMs: 0`），同属站点侧偏差，应用不解释时长。
+
+**工作台预览**（main webview：`selectProject("proj-1a2978d777c-0")` + `await openArtifact("video-vt-a0a00c87-1.mp4")`，等 `loadedmetadata` 最多 20 s）：
+
+- `meta`：`src` = `http://asset.localhost/C%3A%5CUsers%5Csfkj%5CAppData%5CRoaming%5Ccom.musedesk.rust%5Cworkspace%5Cprojects%5Cproj-1a2978d777c-0%5Cartifacts%5Cvideo-vt-a0a00c87-1.mp4`，`readyState: 4`、`networkState: 1`、`videoWidth: 1280`、`videoHeight: 720`、`duration: 10`、`err: null`、`previewUrl: null`、`name: "video-vt-a0a00c87-1.mp4"`、`stageAspect: "1280 / 720"`、`hidden: false`；
+- 播放（静音 `play()` 后等 2.5 s）：`ok: true`、`currentTime: 2.460048`、`paused: false`、`readyState: 4` —— asset 协议这条路真的解码出画面并在走时间轴（第四十四轮补零假文件只到 `readyState 0` / `videoError 4`）；
+- 页面 `fetch(src)`：**200**、`content-type: video/mp4`、`content-length: 17007472`、实读 17,007,472 字节；
+- 关预览：`wb-preview` hidden、`<video>` 的 `src` 属性 `null`、`wb.previewUrl` 仍 `null`。
+
+**归因留白**：`lb` 在 t+100.4 s 由 false 变 true、在 t+112.8 s→t+116.8 s 之间由 true 变 false（t+112.8 s 仍 `lb=true`，t+116.8 s 才 `lb=false`）；前者与 `video_download` 轮询打开站点播放器灯箱读 player 的代码路径一致、后者与收尾发 `CloseLightbox`（`video_eval_raw`，不 `ensure_page`）的代码路径一致，但本轮没抓任何一次 eval 的返回值，两处都是代码路径 + 两次 DOM 采样的合并推断；`video_eval_raw` 的 `activate_window` 抢焦点仍无采样。
+
+**收尾**：只杀本次起壳的 `E:\第二电脑\Muse desk\dist\MuseDesk\MuseDesk.exe`（按 `ExecutablePath` 筛 `E:\*`，pid 3500 取自现场 `Get-CimInstance Win32_Process` 输出、未落盘留档）；`D:\Program Files\MuseDesk\MuseDesk.exe` 那 7 个进程是**原 Electron 版** MuseDesk（用户 15:34 从 explorer 起的），未动；保活任务停；`accounts.json` 按 `p839_real_accounts.backup.json` 字节还原（sha `6d7fcd6c4528783c…` 一致，`activeAccountId` 回 `acct-1a28888b60a-1` muse-B）；测试项目目录已删（`workspace/projects` 为空）。
+
+**无代码改动 → 无对照实验**（`## 对照实验` 的 G1–G7 属第四十四轮）。本轮未重跑 cargo / smoke（源码、`Cargo.toml`、`Cargo.lock` 未动）；文档改动 `VERIFICATION.md` / `rust/README.md`；本轮独立审议先落 `verify-shell/rev59_m4_review.md`，随后回填 `REVIEW.md`（见本轮「审议后修复（rev59 M4）」）。
+
+### 未验证 / 已知缺口（P8.39 M4 复验后）
+
+- 第四十四轮「画面解码没验」已补（本轮 17 MB 真成片 `videoWidth 1280×720`、`readyState 4`、静音播放 2.46 s）；> 8 MB 预览闭环。
+- 站点侧观察（记录备查，不是应用缺陷）：请求 `aspect 9:16`，站点回来 1280×720（16:9），任务行 `width/height` 也是 1280/720；请求 `durationSec 5`，片子 `duration: 10`（`durationMs 0`）；应用按真实宽高设 `stageAspect`。
+- 归因留白：`lb` 两次翻转（t+100.4 s false→true / t+112.8→116.8 s true→false）与 `video_download` 轮询开灯箱读 player、收尾发 `CloseLightbox` 的代码路径一致，但无 eval 返回值留档；`video_eval_raw` 的 `activate_window` 抢焦点未采样。
+- 非 Windows 平台没跑（`convertFileSrc` 的 `asset://localhost/...` 形态 / `$APPDATA` 各自目录解析）。
+- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造。
