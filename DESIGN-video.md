@@ -361,7 +361,7 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 
 - 校验范围以代码为准：`timeoutSec` 1..=1800、`pollMs` 1..=60000、`busyRetries` 0..=5、`maxRefImages` ≤ 4（默认 3）；UI 的 `clampCfgNum` 同范围，空串删键让 executor 默认值生效。
 - `video_compose` 没有 `transitionSec`：`filter_complex` 里逐段 fit 后直接 `concat=n=N:v=1:a=0`，单段用 `[v0]null[vout]`；音频只做 `-map {i}:a? -c:a aac -shortest`。
-- 站点选择器落在 `apps/desktop/src/video_site.rs`（不是 `upstream/`），脚本一律同步 IIFE 返回普通对象（`eval_value` 走 `JSON.stringify`，Promise 会变 `{}`），`SITE_SCRIPT_VERSION = 1`；`task_from` 只在快照**没有 `status` 字段**时把 `{error:kind}` 当驱动错误。
+- 站点选择器落在 `apps/desktop/src/video_site.rs`（不是 `upstream/`），脚本一律同步 IIFE 返回普通对象（`eval_value` 走 `JSON.stringify`，Promise 会变 `{}`），`SITE_SCRIPT_VERSION = 1`（M4 之后是 2，见 §12）；`task_from` 只在快照**没有 `status` 字段**时把 `{error:kind}` 当驱动错误。
 - 产物名 `artifacts/<safe(nodeId)>-<safe(taskId)>-<attempt>.mp4`（`Store::write_artifact_bytes`）。
 - 预览走 `project_artifact_media`（base64，`MAX_MEDIA_BYTES = 8 MB`）+ Blob URL；超过 8 MB 只 `alert`，设计里提到的 asset protocol 兜底尚未实现。
 - `compose_clips` 额外接受**裸字符串**（`InputText` / `file` 端口直接接进来的单个 clip 名）；以 `[` / `{` 开头且能 `serde_json::from_str` 的仍按 JSON 递归。
@@ -374,3 +374,26 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 - **`videoProgressOf`**：关键字分支先于百分比正则（`failed: … 30%` 不再被当成进度），正则收紧为 `^\S+ ([a-z_]+) (\d+)%$`（只认 `TASKID STATUS N%`），新增 `submit busy` → `busy` 与 `cancelled` → `cancelled` 分支（`cancelled` 在 `failed` 之后判，`failed: … task cancelled …` 仍读作 `failed`），删掉不可达的 `composed` 分支。
 - **文档**：本节标题由重复的 `## 8.` 改为 `## 10.`；§1 表 `bot_cmds.rs` 行号 `1000` → `1034`；§2 的「9 键 + 3 扩展」改为「9 键」；`VERIFICATION.md` 末尾过期的 DESIGN 括注已改写。
 - **smoke**：新增点选自连（`不能连自己`）、`mutePortClick`（拖拽后紧跟的 click 被吞、下一次 click 正常连线）、`busy`、`cancelled 40%`、`failed … 30%` 五条断言；恒真的「compose 无进度条」标题标注为 invariant，`composed` 事件那条改为「compose 卡片无进度条且不串到 video_generate 卡片」。
+
+## 12. rev56 修订（M4 真站验收 → 站点脚本 v2：聊天流）
+
+真站没有 `/video` 页面：`https://muse.ai/video` 是聊天壳，资源库视频页的「创建视频」只是跳到 `https://muse.ai/` 并把 composer 预填成 `I want to create a video of`。所以 §1 里「视频页 + 生成按钮 + 时长/画幅 chip + 进度条」的 v1 假设整段作废，脚本改成驱动一次聊天回合：
+
+| 环节 | 选择器 / 行为（v2） |
+| --- | --- |
+| 页面 | `chat_url_of(base)` = `scheme://host/`；`ensure_video_page` 先 eval `HAS_PROMPT_SCRIPT`（`textarea[data-hatch-composer-prehydration-input]` 或任意 `textarea`），在就**不导航**（保住 `window.__musedeskVideoBase` 与在跑的任务），不在才跳聊天根并等 composer（`VIDEO_PAGE_TIMEOUT_MS = 20 s`） |
+| submit | 文本 = `VIDEO_PROMPT_PREFIX`（`"I want to create a video of "`）+ prompt；只认 `textarea[data-hatch-composer-prehydration-input]`（不回退任意 `textarea`）；原生 `HTMLTextAreaElement` setter + `input` 事件；基线写 `window.__musedeskVideoBase`（已有气泡的 `aria-label` 数组）与 `window.__musedeskVideoLastBody`（最后一条 `[data-hatch-assistant-message-body]` 文本）；点 `[data-hatch-composer-action="send"] button`；`[data-hatch-composer-action="stop"]` 在 → `{error:"busy"}`；没有 send 按钮 → `{error:"siteChanged", "send button not found (script v2)"}` |
+| poll | 气泡 = `[data-hatch-thread-media][data-hatch-video-wrapper="true"]`，`aria-label` 形如 `打开动画视频<file>.mp4`，文件名里有站点 uuid（正则取出来当 `remoteId`）。有 `remoteId` 按 id 找；没有则按基线找第一个不在基线里的气泡。基线丢了（页面刷新）→ 重置基线、返回 `processing 10`。找到气泡后点它开 `[data-hatch-media-lightbox]`（`role=dialog`，`h2` = 文件名），报 `processing 60`；下一轮按灯箱标题是否含本任务 id 判归属（`mine`）：不属于本任务（上次遗留 / 用户点了别的视频）→ 点关闭（否则 `Escape`）再报 `processing 55`；自己的灯箱无 `<video>` → `65`；有 `<video>` 但 `videoWidth/videoHeight` 有 0 → `80`；两轴都 >0 才 `completed`（带 `blob:` src + `width/height`）。无气泡时：`stop` 在 → `processing 20`；否则看最后一条助手消息是否变了（且 submit 记过基线 `seen` 非空）并匹配 `can't/cannot/unable to/failed to … create\|generate\|make` 或 `无法生成/不能生成/生成失败` → `failed`，否则 `processing 40` |
+| cancel | 先关残留灯箱（`button[aria-label="关闭"]`，否则 `Escape`），再点 `[data-hatch-composer-action="stop"] button` 或 `[data-testid="hatch-composer-stop-button"]`；`remoteId` 可为 `null` |
+| download | 不变（页面内 `fetch`，`blob:` 也走这条）；读完字节后调 `CLOSE_LIGHTBOX_SCRIPT` 关灯箱（`button[aria-label="关闭"]`，否则 `Escape`） |
+| `task_from` | 追加 `width` / `height`（灯箱播放器报的像素尺寸） |
+
+真站实测（muse-A，2026-12-21）：一次任务 116 s 走完 submit → processing → completed，`remoteId 0287bfa1-…`、1280×720、产物 12,793,914 B（`ftyp isom`/`moov`/`mdat` 完整）。
+
+偏差 / 限制：
+- 聊天流**不能**选时长与画幅：真站自己决定（观测 10 s、1280×720），任务行里的 `durationSec` / `aspect` 只是请求值。
+- 气泡只有 poster `<img>`，真 `<video>` 要开灯箱才挂载 —— 所以 poll 会点开灯箱，下载完再关掉。
+- 认新气泡靠 `window.__musedeskVideoBase`；整页刷新会丢基线，脚本宁可等 `timeoutSec` 也不把旧视频当这次的结果。
+- `data-hatch-*` / `aria-label` 是 muse.ai 内部命名，改版即失效，`SITE_SCRIPT_VERSION` 现为 2。
+- rev56 审议后加的守卫：`mine`（灯箱归属，非本任务先关再等）、`videoWidth > 0 && videoHeight > 0` 才 `completed`（真站探针曾拿到 0×0）、失败文案要 `seen &&`（页面刷新丢基线后不误判旧文案）、submit 不回退任意 `textarea`、cancel 先关残留灯箱；单测 `rev56_guards_stale_lightbox_zero_size_and_old_failure_line` 钉住这五条（desktop 25 passed，`video_site::tests` 8 条）。
+- 未修 NOTE：`video_timeout` / 失败路径不关灯箱（靠下一次 poll 的 `mine=false` 或 cancel 关）；`video_download` 的 `CLOSE_LIGHTBOX_SCRIPT` 走 `video_eval`（会先过 `ensure_video_page`，灯箱开时 `textarea` 仍在 DOM，不导航）；`HAS_PROMPT_SCRIPT` 仍回退任意 `textarea`。

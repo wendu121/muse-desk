@@ -1,5 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
-<!-- rev: p8.36-video rev2 -->
+<!-- rev: p8.36-video rev3 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
 <!-- rev: p8.32-sidebar-filter-reorder -->
@@ -3277,3 +3277,72 @@ if let Some(rv) = &reviewer_id {
 ### 结论
 
 **PASS WITH NOTES** — 高 0 项、中 0 项、低 7 项（其中 6 项已在本轮顺手修掉，剩 4/5 两条记入 NOTE 作为后续）；rev54 的 7 条 NOTE 全部真实落地，全量 Rust 测试与 smoke 独立复跑全绿，三组对照独立复现 2/1/1 红且工作区前后一致。
+
+## rev56：P8.36（M4 真站验收 → 站点脚本 v2）审议
+
+独立审议者：general-purpose sub-agent（只读，未改仓库文件；评审期留档 `verify-shell/rev56_cargo_test.out` / `rev56_smoke.out` / `p836_cf_G1..G3.out`）。审议对象：工作区未提交 diff（5 文件，+303/−133，branch main），文件：`rust/apps/desktop/src/video_site.rs`、`rust/apps/desktop/src/bot_cmds.rs`、`DESIGN-video.md`、`VERIFICATION.md`、`rust/README.md`。本轮按指示**没有**启动 `MuseDesk.exe`、没有访问 muse.ai，真站部分只做留档核对。
+
+### 核查事实
+
+- **改动面**：`git --no-pager diff --stat` = `DESIGN-video.md 23` / `VERIFICATION.md 50` / `rust/README.md 36` / `bot_cmds.rs 7` / `video_site.rs 320`（+303/−133），工作区仅这 5 个文件被改（`git status --short` 5 条 M）。跑前 `git diff | sha256sum` = `60d8dcb6…bc46f`。
+- **脚本同步性**：`video_site.rs` 全文 447 行读完，`submit` / `poll` / `cancel` / `download_start` / `HAS_PROMPT` / `DOWNLOAD_READ` / `CLOSE_LIGHTBOX` 全部是同步 IIFE 返回普通对象，无 `async`/`await`/Promise（单测也有断言）；`download` 仍是「stash 到 `window.__musedeskVideoDl` + Rust 轮询 `DOWNLOAD_READ_SCRIPT`」。我把 9 段脚本从 Rust 模板原样展开（模拟 `format!` 的 `{{`/`}}`）后逐个 `node --check`：全部语法 OK；展开出的 `poll_script(Some(...))` 与真站探针留档 `verify-shell/m4_script_poll_rid.js` **逐字相同**。
+- **Rust `format!` 转义**：`submit_script` / `poll_script` / `cancel_script` / `download_start_script` 里所有字面花括号都写成 `{{`/`}}`（`{{ error: … }}`、`{{ status: … }}`、`new Event("input", {{ bubbles: true }})`、`(function(){{ … }})()`），占位符 `{ver}` / `{rid}` / `{text}` / `{u}` 全部有传参（`ver = SITE_SCRIPT_VERSION`、`rid` = `js(id)` 或 `"null"`、`text = js(&format!("{VIDEO_PROMPT_PREFIX}{}", prompt.trim()))`、`u = js(url)`）；`CLOSE_LIGHTBOX_SCRIPT` / `HAS_PROMPT_SCRIPT` / `DOWNLOAD_READ_SCRIPT` 是普通 `&str`（不走 `format!`），单花括号合法。
+- **JS 正则转义**：模板是 `r#"…"#` 原始串，`\s` 原样进入 JS（展开结果 `/(can't|cannot|unable to|failed to|not able to)\s+(create|generate|make)/i`、`last.replace(/\s+/g, " ")` 正确）；uuid 正则刻意用 `[0-9a-f]{{8}}-…` 而不是 `\d`，展开后是 `/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/`，无转义歧义。
+- **`task_from` width/height**：`video_site.rs:256-258` 用 `Value::as_u64` 读 `width`/`height`（JS 侧 `lv.videoWidth || 0` 是整数，JSON 输出 `1280` 走 `as_u64` 成立）；单测断言 `(1280, 720)`；`executor.rs:2937-2947` 的 `absorb_video` 只在 `snap.width > 0` / `snap.height > 0` 时覆盖，不会用 0 抹掉已有值；`VideoTask.width/height` 在 runtime 里没有逻辑消费方（只有 `video.rs` 的 config `height` 校验），属纯元数据。
+- **`chat_url_of`**：`video_site.rs:271-281` 取 `scheme://host` 后拼 `CHAT_PATH = "/"`（`host` 含端口，`after.find('/')` 缺省为整串）；单测覆盖 `https://muse.ai/chat/abc?x=1` → `https://muse.ai/`、`http://127.0.0.1:7777` → `http://127.0.0.1:7777/`、`not a url` → `None`。
+- **`ensure_video_page` / `has_composer`**：`video_site.rs:283-317`，`has_composer` 用 `matches!(eval_value(win, HAS_PROMPT_SCRIPT, 2_000).await, Ok(Value::Bool(true)))`（合法模式，只有 `Ok(true)` 算命中，`Err`/非 bool 一律 false）；composer 在就立刻返回（保住 `window.__musedeskVideoBase` 与在跑的任务），不在才 `navigate(chat_url_of(base_url))` → 睡 800 ms → 400 ms 轮询到 `VIDEO_PAGE_TIMEOUT_MS = 20 s`，超时文案带 `(script v2)`。
+- **`bot_cmds.rs` 两处调用**：`:1081` / `:1090` 由 `remote_id.as_deref().unwrap_or("")` 改为 `remote_id.as_deref()`（`poll_script`/`cancel_script` 签名同步改成 `Option<&str>`，空串/纯空白在 Rust 侧归一到 `null`）。
+- **锁与死锁**：`video_eval`（`bot_cmds.rs:1106-1136`）在 `:1123-1126` 取 `account_turn_lock(account_id)` 并在函数返回时释放；`video_download`（`:1140-1165`）**自身不持锁**，顺序调用 `video_eval`（start → 每 400 ms read → 成功后再一次 `CLOSE_LIGHTBOX_SCRIPT`），不存在重入；`WebviewRunner::video`（`:1069-1101`）不持锁；`WebviewRunner::run`（`:1059-1063`）持锁但 `run_prompt_in_webview`（`:764`）全文不调 `video_eval`/`account_turn_lock`（grep 命中只有 1034 / 1059 / 1123 + 两条测试）。**无死锁**。
+- **关灯箱时机**：`bot_cmds.rs:1158` 在 `v.done == true` 且 `b64_decode` 成功、字节非空之后才 `let _ = video_eval(…, CLOSE_LIGHTBOX_SCRIPT, 10_000)` —— 字节已在 Rust 内存里，`blob:` 即使随灯箱卸载被回收也不影响产物；错误路径（fetch 报错 / 120 s 超时）不关灯箱（见发现 1）。
+- **`cargo test --offline`（在 `rust/` 下跑，仓库根没有 `Cargo.toml`）**：`EXIT=0`，计数 `0 / 35 / 24 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 15 / 13`（desktop **24**，`video_site::tests` **7/7**：`submit_script_uses_the_chat_composer_and_the_site_prefix`、`poll_script_reads_the_bubble_then_the_lightbox_player`、`cancel_script_clicks_the_composer_stop_button`、`download_script_stashes_the_bytes_on_window`、`task_from_maps_each_error_class`、`task_from_reads_the_live_snapshot`、`chat_url_of_keeps_scheme_and_host_only`），与文档期望逐项一致；留档 `verify-shell/rev56_cargo_test.out`。
+- **`node rust/scripts/ui_smoke.mjs`**：`331 passed, 0 failed, 331 total`，`EXIT=0`；留档 `verify-shell/rev56_smoke.out`。
+- **对照实验独立复跑**：先记跑前 `git diff | sha256sum` = `60d8dcb6…bc46f` 与 5 个文件 sha（`video_site.rs b551053a…`、`bot_cmds.rs f00ead7f…`、`DESIGN-video.md 99e165b4…`、`VERIFICATION.md c652109d…`、`README.md 71fa2184…`）。`python p836_cf_rev56.py backup` → `backup 21587 bytes b551053a8694a072`；G1 = `6 passed; 1 failed`（`submit_script_uses_the_chat_composer_and_the_site_prefix`）、G2 = `6 passed; 1 failed`（`task_from_reads_the_live_snapshot`，`left: (0, 0) right: (1280, 720)`）、G3 = `6 passed; 1 failed`（`cancel_script_clicks_the_composer_stop_button`），每组 `restored identical: True`，均 `rc 101`。跑后 `git diff | sha256sum` 仍为 `60d8dcb6…bc46f`，5 个文件 sha 与跑前逐个相同（`git diff --stat` 仍 +303/−133）。跑完已把 `.bak` 还原成评审前的 21,586 B（见发现 5）。
+- **留档存在与大小**（`ls -la verify-shell/`）：`p836m4_start4.out` 8,628 B、`m4_tasks_done.json` 830 B、`m4_events_done.jsonl` 2,545 B、`m4_video_vt-d749bc43.mp4` **12,793,914 B**、`p836_cf_G1/G2/G3.out` 3,139 / 1,691 / 1,787 B、`p836_cf_rev56.py` 3,234 B、`video_site.rs.p836r56.bak` 21,586 B、`m4_tasks_v1_sitechanged.json` 750 B、`m4_events_v1_sitechanged.jsonl` 1,189 B、`m4_chat_send.mjs` / `m4_chat_send.log`、`m4_createvideo.json`、`m4_composer2.json`、`m4_open_media.json`、`m4_probe_scripts.out`、`m4_act.mjs` / `m4_tmp.mjs`、`p836m4_accounts.backup.json` 全部存在。
+- **产物校验**：`m4_video_vt-d749bc43.mp4` 逐 box 走过 = `ftyp 32 (major isom, compat isom/iso2/avc1/mp41)` + `uuid 18,976` + `moov 8,356` + `free 8` + `mdat 12,765,933` + `uuid 609`，合计 **12,793,914 B** 与文档一致（`moov 8356` / `mdat 12,765,933` 准确）。
+- **真站留档自洽**：`m4_events_done.jsonl` 14 条事件顺序 = `node.dispatched → submitted (5s, 9:16) → processing 20% → 40% → 20% → 60% → node.artifact …video-vt-d749bc43-1.mp4 → completed: video-vt-d749bc43-1.mp4 → node.completed → project.completed`，与 VERIFICATION 第四十轮逐字一致；`m4_tasks_done.json` `remoteId 0287bfa1-6e87-4b85-8fd8-aa9dd35b9d34`、`url blob:https://muse.ai/11d37539-51ff-4f24-8a13-c1d56f19aafa`、`width 1280 / height 720`、`status completed`、`file video-vt-d749bc43-1.mp4`；`p836m4_start4.out` 01:35:26 起 → 01:37:22 `state=done m4done=true … final state=done waited=116s`（**116 s** ✓）、`project proj-1a2963d42a2-0` ✓；v1 失败留档 `m4_tasks_v1_sitechanged.json` 项目 `proj-1a2962b15a3-0`、`error: site_changed: generate button not found (script v1)` 与 `m4_events_v1_sitechanged.jsonl` 的 `video_generate video: site_changed: generate button not found (script v1)` 一致 ✓。
+- **真站 DOM 依据**：`m4_createvideo.json` 点了「创建视频」后 `href = https://muse.ai/`、`textareas[0] = {ph:"消息", aria:"消息"}`；`m4_composer2.json` 该 textarea 的 `dh = data-hatch-composer-prehydration-input=true`、`txt = "I want to create a video of"`（无尾空格，正好与 `VIDEO_PROMPT_PREFIX` 的尾空格拼上）；`m4_open_media.json` 气泡 `aria-label="打开动画视频media-generation-…-833ada67-4013-4ea2-b038-7e2dd1b2d274.mp4"`、`data-hatch-video-wrapper="true"`、内部只有 poster `<img>`，灯箱 `dialogs` 文本带同一文件名、里面 `<video>` 是 `blob:`、1280×720、dur 10。
+- **`m4_probe_scripts.out` 实测**（生成的 v2 脚本在真站页面上直接 eval）：`poll_none => {status:"processing", progress:60, remoteId:"0287bfa1-…"}`、`poll_rid#1 => {… completed … width:0, height:0}`、`poll_rid#2 => {… completed … width:1280, height:720}`、`poll_miss => {status:"processing", progress:40}`、`close_lightbox => {closed:true, via:"button"}`、`after => {lb:false, base:1}`。
+- **假 DOM 边界实测**（node + 假 `document`/`window` 跑展开后的脚本，10 例）：无基线无 rid → `processing 10`；新气泡 → `processing 60 + remoteId(uuid)`；灯箱标题匹配 → `completed 1280×720`；**灯箱标题不匹配 → 永远 `processing 60`**；`videoWidth=0` → **`completed 0×0`**；rid 已存、气泡消失、`__musedeskVideoLastBody` 未设且最后一条助手消息是旧失败文案 → **直接 `failed`（带旧文本）**；`__musedeskVideoBase` 被写成字符串 → `processing 40`（不抛异常）；`stop` 在且无气泡 → `processing 20`；灯箱在但 `<video>` 还没挂 → `processing 60`；无灯箱 → `pick.click()` 恰好点一次（`pick` 为 null 时提前 return，不会空引用抛异常）。
+- **换行**：`VERIFICATION.md` 2330/2330 CRLF、`rust/README.md` 1859/1859 CRLF（无孤立 LF/CR）；`DESIGN-video.md` 397 行全 LF、`video_site.rs` 447 行全 LF、`bot_cmds.rs` 1917 行全 LF，与要求一致。
+- **文档数字**：`VERIFICATION.md` 第四十轮计数（0/35/24/6/23/13/4/26/13/32/15/13、desktop 23→24、`video_site::tests` 6→7、新增 `cancel_script_…` + 四条按 v2 改写）与实测一致（实际改写的是 submit / poll / task_from_reads_the_live_snapshot / chat_url_of 四条，download 那条只加了 `CLOSE_LIGHTBOX_SCRIPT` 断言）；`rust/README.md` Fortieth pass 段（v2 流程、116 s、remoteId、1280×720、12,793,914 B、23→24、smoke 331、G1–G3 1/1/1）与事实一致；`DESIGN-video.md` §12 表格（页面 / submit / poll / cancel / download / `task_from` 六行）与代码逐条对得上（`[data-hatch-media-lightbox]` 的 `h2`/标题不匹配不采信、基线丢失重置、`progress 10/20/40/60` 全对）。
+
+### 发现表
+
+| 编号 | 级别 | 文件:行 | 问题 | 处置 |
+| --- | --- | --- | --- | --- |
+| 1 | 中 | `video_site.rs:143-154` | 灯箱已开但标题不含本任务 id 时（上一次任务超时/取消/下载失败遗留的模态，或轮询期间用户点了别的视频），`if (!lb) pick.click()` 不执行、也不关灯箱 → 永远 `processing 60`，卡到 `timeoutSec`（默认 600 s）；且 `video_timeout` / `fail_video` / 下载失败路径都不关灯箱，一次超时会把该账号后续视频任务都带进这个状态（假 DOM 用例 4 复现） | 不阻断本轮；建议下一轮：poll 在 `lb && (!lv || 标题不匹配)` 时先关灯箱再 `pick.click()`，并让 `video_timeout` / 失败路径也调 `CLOSE_LIGHTBOX_SCRIPT` |
+| 2 | 低 | `video_site.rs:150` | `completed` 不要求 `videoWidth > 0`：灯箱刚挂载时 `<video>` 元数据未加载会返回 `width:0,height:0`（真站探针 `poll_rid#1` 就是这个结果，2.5 s 后 `#2` 才是 1280×720）；`pollMs` 允许低到 1 ms，任务行会静默记 0×0（`absorb_video` 只保留非 0，先拿到 0 就一直是 0） | 记 NOTE；建议 `if (lv.videoWidth > 0)` 才判 completed |
+| 3 | 低 | `video_site.rs:133-138` | submit 之后整页刷新时 `__musedeskVideoLastBody` 丢失 → `seen = ""`，若线程最后一条助手消息恰好是旧失败文案（`can't create…` / `无法生成…`），poll 会直接判 `failed` 并带上那条旧文本（假 DOM 用例 6 复现） | 记 NOTE；建议改成 `if (seen && last !== seen && …)` |
+| 4 | 低 | `video_site.rs:51 / :65 / :293` | `HAS_PROMPT_SCRIPT` 与 submit 都退化到「任意 `textarea`」，`ensure_video_page` 也不再校验路由。真站现状安全（`m4_feed.json` / `m4_lib.json` 均 `textareas: 0`，只有聊天页有）；若别的路由将来出现 textarea，会把 prompt 打进错误的框并报不可重试的 `siteChanged` | 记 NOTE；建议 submit 只用 `textarea[data-hatch-composer-prehydration-input]` |
+| 5 | 低 | `video_site.rs:447` | 文件末尾多一个空行：工作区 21,587 B ≠ `.bak` 21,586 B（`.bak` 09:38 打的，文件 09:43:56 又改过）。文档的 21,586 B 对 `.bak` 成立，但按现状跑 `p836_cf_rev56.py G*`（不先 `backup`）恢复后工作区会少这一行、`git diff` sha 会变 | 建议删掉末尾空行（回到 21,586 B）或重跑 `backup` 并把文档数字改 21,587 |
+| 6 | 低 | `VERIFICATION.md` 第四十轮 | 时间线「t=78 s 气泡出现」无直接留档：`m4_chat_send.log` 只数 `<video>`（气泡只有 poster），78 s 时 `vids=1`、`stops=2`，81 s 才出现 `Here's your cat … 视频时长：0:10` | 建议改成「t=78 s 重新进入生成态，t=81 s 回复与视频落地」或标注为推断 |
+
+### NOTE（不阻塞）
+
+- `video_download` 关灯箱走的是 `video_eval`，会先跑 `ensure_video_page`（`HAS_PROMPT_SCRIPT`）；若灯箱开着时 composer 的 textarea 不在 DOM，会跳回 `https://muse.ai/` 整页重载（字节已在 Rust 手里，不影响产物，但会清掉线程与 `__musedeskVideoBase`）。真站探针 `after => {lb:false, base:1}` 说明本次没发生；更稳的写法是直接 `eval_value(&win, CLOSE_LIGHTBOX_SCRIPT, 10_000)`。
+- 下载失败（fetch 报错 / 120 s 超时）不关灯箱，与发现 1 同源。
+- `cancel_script` 找不到 stop 按钮时也回 `{status:"cancelled"}`（与 v1 行为一致，executor 丢弃该回复），无副作用；真站 `stops=2` 是外层 `[data-hatch-composer-action="stop"]` + 内层 `[data-testid="hatch-composer-stop-button"]`，submit 的 busy 判定用外层、cancel 的 `[data-hatch-composer-action="stop"] button` 命中内层，两者都成立。
+- `poll_script` 的 `pick.click()` 在 `pick == null` 时提前 return，不会空引用抛异常；`base.indexOf` 在 `__musedeskVideoBase` 不是数组时也不抛（假 DOM 用例 7）。
+- `submit_script` 在 dispatch `input` 后同步读 `btn.disabled`：真站 React 离散事件同步 flush，M4 实跑通过；若某次读到 disabled 会返回可重试的 `busy`，不影响正确性。
+- 评审复跑把 `p836_cf_G1..G3.out` 覆盖为本次输出（同为 6/1 红，内容等价，仅编译耗时数字不同），并按指示先跑了 `backup`；跑完已把 `.bak` 还原成 21,586 B，工作区 5 文件 sha 与跑前逐个一致。
+- `cargo test` 必须在 `rust/` 下跑（仓库根无 `Cargo.toml`），文档里写的是 `cargo test --offline`，属既有约定。
+
+### 必须修改项（若有）
+
+无阻断项。发现表 5（末尾空行，1 行删掉即可）建议本轮顺手处理；发现表 1（中，灯箱残留会把后续任务卡到 `timeoutSec`）建议下一轮修。
+
+### 结论
+
+**PASS WITH NOTES** — 高 0 项、中 1 项、低 5 项。v2 脚本与真站留档完全对得上（生成脚本与 `m4_script_poll_rid.js` 逐字相同、产物 12,793,914 B 逐 box 走过、事件/任务行/探针输出自洽），全量 Rust 测试（0/35/24/6/23/13/4/26/13/32/15/13）与 smoke（331/0）独立复跑全绿，三组对照独立复现 6/1 红且工作区前后 sha 一致，换行与文档数字均核对无误；剩下的是一条灯箱状态清理的健壮性缺口和四条低级别边界/文档细节。
+
+### 审议后修复（rev56）
+
+- 发现 1（中，灯箱归属）：`poll_script` 加 `var mine = !!lb && (!id || title.indexOf(id) >= 0)`；非 mine 灯箱先点 `button[aria-label="关闭"]`（否则 `Escape`）再返回 `processing 55`；mine 但无 `<video>` → `processing 65`；`cancel_script` 也先关残留灯箱。
+- 发现 2（低，0×0 播放器）：`completed` 要求 `lv.videoWidth > 0 && lv.videoHeight > 0`，否则 `processing 80`。
+- 发现 3（低，旧失败文案）：条件改为 `if (seen && last && last !== seen && …)`。
+- 发现 4（低，任意 textarea 回退）：`submit_script` 只认 `textarea[data-hatch-composer-prehydration-input]`；`HAS_PROMPT_SCRIPT` 的回退保留（未改，NOTE）。
+- 发现 5（低，末尾空行）：删掉；`video_site.rs` 现 24,991 B / 506 行，`.bak` 重新 `backup`（24,991 B，sha256 `d5c2819a9ee2ace5…`）。
+- 发现 6（低，时间线措辞）：`VERIFICATION.md` 改为「t=78 s `stop` 又出现（仍在生成）→ t=81 s 文本回复 + `视频时长：0:10`（气泡 `sr-only` 时长，`data-hatch-video-ready="false"`，只有 poster）→ t=151 s 点开灯箱才读到 1280×720 的 `<video>`」，按 `m4_chat_send.log` 逐行核对。
+- 测试：新增 `rev56_guards_stale_lightbox_zero_size_and_old_failure_line`，submit / poll / cancel 三条补守卫断言；`cargo test --offline` 全绿 `0 / 35 / 25 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 15 / 13`（desktop 25，`video_site::tests` 8）；`ui_smoke.mjs` 331 passed / 0 failed。
+- 对照实验重跑（`p836_cf_rev56.py`，新增 G4 = poll 的 `videoWidth > 0` 守卫换 `if (true)`）：G1 7/1、G2 7/1、G3 6/2、G4 6/2，每组 `restored identical: True`，跑前/跑后 `git diff -- video_site.rs | sha256sum` 均为 `c28bd4f7265263b3…f358b8`；留档 `p836_cf_G1..G4.out`。
+- 未修（NOTE，留档）：`video_timeout` / 失败路径不关灯箱；`video_download` 的 `CLOSE_LIGHTBOX_SCRIPT` 走 `video_eval`（先过 `ensure_video_page`）；`HAS_PROMPT_SCRIPT` 仍回退任意 `textarea`；`cancel_script` 找不到 stop 也回 `cancelled`。

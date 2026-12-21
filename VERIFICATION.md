@@ -2278,3 +2278,63 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 
 - 上一节 P8.36 的挂起项不变（M4 真站验收、本机无 ffmpeg、>8 MB 预览无 asset protocol、`firstFrame`/`refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI）。
 - rev54 的 7 条 NOTE 已全部落地；rev55 之后**没有**新的已知缺口。`edgeVerdict` 的自连判定放在类型检查之前，所以「同节点 + 类型不匹配」的自连报的是 `不能连自己` 而不是类型不匹配（与拖拽路径一致）。
+
+### 第四十轮（P8.36 rev56）：M4 真站验收 —— 站点脚本 v2（聊天流）
+
+需求：用户「下一步是会话 1 恢复后做 M4 真站验收」。会话 1 已恢复（`qwinsta` → `rdp-tcp#0 sfkj 运行中`），在真壳 `dist/MuseDesk/MuseDesk.exe`（CDP `--remote-debugging-port=0 --no-sandbox`，端口读 `DevToolsActivePort`）里用 `muse-A`（wendy）跑 `video_generate`。
+
+**第一步撞上真站结构**：v1 脚本（`SITE_SCRIPT_VERSION = 1`）按「`/video` 页面 + 生成按钮 + 时长/画幅 chip + 进度条」写，真壳第一跑返回 `video_generate video: site_changed: generate button not found (script v1)`（留档 `verify-shell/m4_tasks_v1_sitechanged.json` / `m4_events_v1_sitechanged.jsonl`，项目 `proj-1a2962b15a3-0`）。用 CDP 打开 muse-A 的账号窗口（端口 64324）看 DOM 才确认：
+
+- `https://muse.ai/video` 是聊天壳（`title: wendy`），页面上只有 `textarea[aria-label="消息"]`、`附加文件`、`语音输入一条消息`，**没有生成按钮**；
+- 资源库视频页（`/library/media?view=video`）上的「创建视频」按钮点了只做一件事：跳到 `https://muse.ai/`，并把 composer 预填成 `I want to create a video of`；
+- 所以视频生成在 muse.ai 上是**一次聊天回合**：发 `I want to create a video of <prompt>` → 助手先回 `On it — generating …` → 视频落地时线程里多一个 `[data-hatch-thread-media][data-hatch-video-wrapper="true"]` 气泡（`aria-label="打开动画视频<file>.mp4"`，内部只有 poster `<img>`）→ 点它开 `[data-hatch-media-lightbox]`（`role=dialog`，`h2` = 文件名），里面才是真 `<video>`，`src` 是 `blob:` URL。
+
+真站一次实跑（`verify-shell/m4_chat_send.mjs`，muse-A，2026-12-21 01:20:34，日志 `verify-shell/m4_chat_send.log`）的时间线：t=3 s `stop` 按钮在（回复在流式输出）→ t=12 s `On it — generating your cat …` → t=78 s `stop` 又出现（仍在生成）→ t=81 s 文本回复 `Here's your cat …` + `视频时长：0:10`（气泡的 `sr-only` 时长已在线程里，`data-hatch-video-ready="false"`，只有 poster `<img>`）→ t=151 s 点开灯箱才读到 1280×720、10 s 的 `<video>`（日志 `NEW VIDEO`）。
+
+**改法（`video_site.rs` → script v2）**：
+
+| 动作 | v1 | v2（真站） |
+| --- | --- | --- |
+| 页面 | `https://host/video`（`video_url_of`） | 聊天根 `https://host/`（`chat_url_of`）；`ensure_video_page` 先看 composer 在不在，在就**不导航**（保住 poll 基线和在跑的任务），不在才跳 |
+| submit | 找 `textarea`/contenteditable → 写 prompt → 按文本点时长 chip / 画幅 chip → 找 `/(生成\|Generate\|Create)/` 按钮 | 只认 `textarea[data-hatch-composer-prehydration-input]`（不再回退任意 `textarea`）→ 写 `I want to create a video of <prompt>` → 把线程里已有的视频气泡 `aria-label` 记到 `window.__musedeskVideoBase`、最后一条 `[data-hatch-assistant-message-body]` 文本记到 `__musedeskVideoLastBody` → 点 `[data-hatch-composer-action="send"] button`；有 `[data-hatch-composer-action="stop"]` 时直接返回 `busy` |
+| poll | 找含 remote id 的 `<video src>`、`[role=progressbar]` / `NN%`、`[role=alert]` | 先按基线找**新**气泡（基线丢了就重置基线并报 `processing 10`，不把旧视频当这次的）→ 从 `aria-label` 里正则取 uuid 当 `remoteId` → 点气泡开灯箱（`processing 60`）→ 下一轮：灯箱标题不含本任务 id（`mine=false`，上次遗留或用户点了别的视频）先点关闭/Escape 再报 `processing 55`；自己的灯箱没有 `<video>` 报 `processing 65`；有 `<video>` 但 `videoWidth/videoHeight` 有 0 报 `processing 80`；两轴都 >0 才 `{status:"completed", url, remoteId, width, height}`；无气泡且 stop 不在时，最后一条助手消息若变了（且 submit 记过基线 `seen` 非空）并带 `can't/cannot/unable to/failed to … create\|generate\|make`（或 `无法生成/不能生成/生成失败`）则 `failed` |
+| cancel | 按文本点 `/(停止\|取消\|Cancel\|Stop)/` | 先关残留灯箱（`button[aria-label="关闭"]`，否则 `Escape`），再点 `[data-hatch-composer-action="stop"] button` / `[data-testid="hatch-composer-stop-button"]` |
+| download | 页面内 `fetch(url)` | 不变（`blob:` URL 走同一条 `fetch`），读完字节后加调 `CLOSE_LIGHTBOX_SCRIPT` 把灯箱关掉，账号窗口回到聊天 |
+| `task_from` | 只读 `remoteId/url` | 追加 `width/height`（灯箱播放器报的像素尺寸） |
+
+**M4 真站结果**（`verify-shell/p836m4_start4.out`，项目 `proj-1a2963d42a2-0`，留档 `m4_tasks_done.json` / `m4_events_done.jsonl` / `m4_video_vt-d749bc43.mp4`）：
+
+- 事件：`node.dispatched` → `submitted (5s, 9:16)` → `processing 20%` → `processing 40%` → `processing 20%` → `processing 60%` → `node.artifact …\artifacts\video-vt-d749bc43-1.mp4` → `completed: video-vt-d749bc43-1.mp4` → `node.completed` → `project.completed`；`project_graph_state.runs.video.state = done`，`window.__m4.done = true`，全程 **116 s**。
+- 任务行：`remoteId = 0287bfa1-6e87-4b85-8fd8-aa9dd35b9d34`、`url = blob:https://muse.ai/11d37539-51ff-4f24-8a13-c1d56f19aafa`、`width 1280 / height 720`、`status completed`。
+- 产物 `video-vt-d749bc43-1.mp4` **12,793,914 B**：`ftyp isom` + `moov 8356` + `mdat 12,765,933`（逐 box 走过），落在 `artifacts/`。
+- 收尾：灯箱已关（`[data-hatch-media-lightbox]` 不在、`textarea` 在、页面 `https://muse.ai/`、线程 2 个视频气泡、基线 1 个）。
+
+**rev56 审议后修复**（独立审议 PASS WITH NOTES：高 0 / 中 1 / 低 5，见 `REVIEW.md` rev56 段）：
+
+- poll 灯箱归属（中）：`var mine = !!lb && (!id || title.indexOf(id) >= 0)`；灯箱不属于本任务（上次超时/取消/下载失败遗留，或轮询中用户点了别的视频）→ 点关闭（否则 `Escape`）再报 `processing 55`，不再卡在 60 直到 `timeoutSec`；自己的灯箱无 `<video>` → `65`；`<video>` 在但 `videoWidth/videoHeight` 为 0 → `80`（真站探针 `poll_rid#1` 曾拿到 0×0），两轴都 >0 才 `completed`。
+- 失败文案要 `seen &&`（低）：页面刷新丢 `__musedeskVideoLastBody` 时（`seen` 空）不会把屏幕上旧的失败文案判成这次任务的失败。
+- submit 只认 composer 选择器（低）：去掉任意 `textarea` 回退（`HAS_PROMPT_SCRIPT` 仍保留回退，未改）。
+- `cancel_script` 先关残留灯箱再点 stop（低）。
+- 末尾多余空行已删（低，`video_site.rs` 现 24,991 B / 506 行）；测试新增 `rev56_guards_stale_lightbox_zero_size_and_old_failure_line`，submit / poll / cancel 三条补断言。
+
+验证数字（rev56 后）：
+- `cargo test --offline`：全绿 `0 / 35 / 25 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 15 / 13`（desktop 23 → 24 → **25**，`video_site::tests` 6 → 7 → **8**：rev56 新增 `cancel_script_clicks_the_composer_stop_button`、`rev56_guards_stale_lightbox_zero_size_and_old_failure_line`；`submit` / `poll` / `task_from` / `chat_url_of` 四条按 v2 改写，rev56 又在 submit / poll / cancel 三条补了守卫断言）。
+- `node rust/scripts/ui_smoke.mjs`：**331 passed, 0 failed**（未改 UI 代码）。
+
+## 对照实验
+
+- 四组对照（G1–G4，`verify-shell/p836_cf_rev56.py`，备份 `verify-shell/video_site.rs.p836r56.bak` 24,991 B / sha256 `d5c2819a9ee2ace5…`，每组 `finally` 恢复并打印 `restored identical: True`，输出留档 `verify-shell/p836_cf_G1..G4.out`；跑前/跑后 `git diff -- rust/apps/desktop/src/video_site.rs | sha256sum` 均为 `c28bd4f7265263b3…f358b8`）：
+  - G1（删掉 submit 的 `if (!btn) return {error:"siteChanged", … "send button not found"…}`）→ **1 红**（7/1）：`video_site::tests::submit_script_uses_the_chat_composer_and_the_site_prefix`；
+  - G2（删掉 `task_from` 的 `t.width/t.height` 映射）→ **1 红**（7/1）：`task_from_reads_the_live_snapshot`（1280×720 读成 0×0）；
+  - G3（`cancel_script` 的 stop 选择器换成 `null`）→ **2 红**（6/2）：`cancel_script_clicks_the_composer_stop_button`、`rev56_guards_stale_lightbox_zero_size_and_old_failure_line`；
+  - G4（poll 的 `if (lv.videoWidth > 0 && lv.videoHeight > 0)` 换成 `if (true)`）→ **2 红**（6/2）：`rev56_guards_stale_lightbox_zero_size_and_old_failure_line`、`poll_script_reads_the_bubble_then_the_lightbox_player`。
+
+### 未验证 / 已知缺口（P8.36 rev56 后）
+
+- 聊天流**控制不了时长 / 画幅**：真站自己决定（观测到 10 s、1280×720），`durationSec` / `aspect` 只留在任务行当请求值；要 9:16 / 5 s 只能写进 prompt 措辞，未验证有效。
+- `poll_script` 靠 `window.__musedeskVideoBase` 基线认新气泡；页面若在 submit 与 poll 之间整页刷新（或壳重启），基线丢失 → 脚本重置基线并继续等，**这次已生成的视频不会被认领**，只能等 `timeoutSec`。
+- `data-hatch-*` / `aria-label` 全是 muse.ai 的内部命名，站点改版会整体失效；`SITE_SCRIPT_VERSION` 现为 2。
+- 完成判定依赖「灯箱打开后 `<video src>` 是 `blob:` 或 `https:`」；`blob:` 生命周期只到页面卸载，下载必须在同页完成（现在就是这样）。
+- 上一轮挂起项里 M4 已做；仍挂起：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（本轮产物 12.8 MB，UI 里点预览会 `alert`）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、rev55 的两条 NOTE（poll 侧 sleep 未按 remaining 钳制；submit 阶段 `remote_id` 为空仍发 Cancel —— 现在 cancel 脚本对 `null` 安全，无实际副作用）。
+- rev56 NOTE（未修，不阻塞）：`video_timeout` / 失败路径不关灯箱（靠下一次 poll 的 `mine=false` 关，或 cancel 关）；`video_download` 的 `CLOSE_LIGHTBOX_SCRIPT` 走 `video_eval`，会先过 `ensure_video_page`（灯箱开时 `textarea` 仍在 DOM，不导航）；`HAS_PROMPT_SCRIPT` 仍回退任意 `textarea`；`cancel_script` 找不到 stop 也回 `cancelled`（无害）。
+- **环境发现（不是代码问题）**：运行中的壳里 `ensure_account_window` 新建账号 webview 一律 `HRESULT 0x80080005 服务器运行失败`（`activate_account` 切号、`create_account` 新号均复现，见 `verify-shell/m4_act.mjs` / `m4_tmp.mjs`）；启动时按 `settings.activeAccountId` 建的那个窗口正常。本轮把 `accounts.json` 的 `activeAccountId` 临时指向 muse-A 后重启才拿到 muse-A 的窗口（收尾已按 `p836m4_accounts.backup.json` 还原）。待单独立项排查（候选：`--no-sandbox`、RDP 会话、WebView2 154.0.4258.62 的 profile 复用）。

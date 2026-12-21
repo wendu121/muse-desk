@@ -1078,7 +1078,7 @@ impl NodeRunner for WebviewRunner {
                 account_id,
                 remote_id,
             } => {
-                let script = crate::video_site::poll_script(remote_id.as_deref().unwrap_or(""));
+                let script = crate::video_site::poll_script(remote_id.as_deref());
                 let raw = video_eval(&self.app, account_id, &script, 20_000)?;
                 Ok(VideoReply::Task(crate::video_site::task_from(&raw, task_id)?))
             }
@@ -1087,7 +1087,7 @@ impl NodeRunner for WebviewRunner {
                 account_id,
                 remote_id,
             } => {
-                let script = crate::video_site::cancel_script(remote_id.as_deref().unwrap_or(""));
+                let script = crate::video_site::cancel_script(remote_id.as_deref());
                 let raw = video_eval(&self.app, account_id, &script, 20_000)?;
                 Ok(VideoReply::Task(crate::video_site::task_from(&raw, task_id)?))
             }
@@ -1153,6 +1153,9 @@ fn video_download(app: &AppHandle, account_id: &str, url: &str) -> Result<Vec<u8
             if bytes.is_empty() {
                 return Err(VideoError::Io("the video page returned 0 bytes".into()));
             }
+            // script v2: the poll opened the lightbox to mount the player — close it again so
+            // the account window goes back to the chat once the bytes are safe on disk
+            let _ = video_eval(app, account_id, crate::video_site::CLOSE_LIGHTBOX_SCRIPT, 10_000);
             return Ok(bytes);
         }
         if std::time::Instant::now() >= deadline {

@@ -1664,6 +1664,37 @@ Counterfactuals G1–G3 (`verify-shell/p836_cf_rev55.py`): 2 / 1 / 1 red, restor
 synced: `DESIGN-video.md` §10 heading de-duplicated, `bot_cmds.rs:1034`, "9 keys", new §11;
 `VERIFICATION.md` stale DESIGN parenthetical rewritten.
 
+Fortieth pass (P8.36 rev56 — M4 real-site acceptance; the site script is now **v2, a chat turn**).
+muse.ai has no `/video` page: `https://muse.ai/video` is the chat shell and the library's 创建视频
+button only opens `https://muse.ai/` with the composer pre-filled with `I want to create a video
+of`. The v1 script failed on the first real run with `site_changed: generate button not found
+(script v1)`; driving the account webview over CDP showed the actual flow — type the prompt into
+`textarea[data-hatch-composer-prehydration-input]`, click `[data-hatch-composer-action="send"]`,
+wait for a new `[data-hatch-thread-media][data-hatch-video-wrapper="true"]` bubble whose
+`aria-label` carries the site uuid, click it to mount `[data-hatch-media-lightbox]` and read the
+`blob:` `<video src>` (1280x720, 10 s for the observed run). `video_site.rs` was rewritten to
+match (`SITE_SCRIPT_VERSION = 2`): `chat_url_of` → `https://host/`, `ensure_video_page` returns at
+once when the composer is already there, submit remembers `window.__musedeskVideoBase` /
+`__musedeskVideoLastBody` so poll can tell a new bubble (and a new failure line) from the old
+ones, poll parses the uuid into `remoteId` and reports the player's `width` / `height` (now mapped
+in `task_from`), cancel clicks the composer stop button, and `video_download` closes the lightbox
+after the bytes are in hand. Real run on muse-A (project `proj-1a2963d42a2-0`, 116 s): submit →
+`processing 20/40/60%` → `completed`, `remoteId 0287bfa1-6e87-4b85-8fd8-aa9dd35b9d34`, 1280x720,
+artifact `video-vt-d749bc43-1.mp4` 12,793,914 B (`ftyp isom` + `moov` + `mdat`). Desktop tests 23
+→ 24 (`video_site::tests` 6 → 7); smoke unchanged at 331. Counterfactuals G1–G3
+(`verify-shell/p836_cf_rev56.py`): 1 / 1 / 1 red, restored identical. Docs: `DESIGN-video.md` §12,
+`VERIFICATION.md` round 40. Known limits: the chat flow cannot pick duration / aspect (the site
+decides), a full page reload loses the poll baseline (the poll waits out `timeoutSec` instead of
+claiming an old video), and the `data-hatch-*` names are the site's own.
+After the rev56 review (PASS WITH NOTES, 1 medium + 5 low) the poll now checks that the
+lightbox belongs to this task (`mine`, dismisses a stale one and reports `processing 55`),
+waits for `videoWidth > 0 && videoHeight > 0` before `completed` (a 0x0 player is `80`), the
+failure line needs a known previous body (`seen &&`), submit only accepts the composer
+textarea (no arbitrary fallback), and cancel closes a stale lightbox first. Desktop tests
+25 (`video_site::tests` 8, new `rev56_guards_stale_lightbox_zero_size_and_old_failure_line`);
+counterfactuals G1–G4 (`verify-shell/p836_cf_rev56.py`, backup 24,991 B): 1 / 1 / 2 / 2 red,
+restored identical.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site
@@ -1821,10 +1852,15 @@ synced: `DESIGN-video.md` §10 heading de-duplicated, `bot_cmds.rs:1034`, "9 key
   One blocking step uses a single `now_ms()` for every timestamp it writes (`events.ts`,
   `startedAt` / `finishedAt` / `completedAt` all equal the step start), so the event log cannot
   measure per-node wall time.
-- Video M4 (P8.36): run `video_generate` / `video_compose` against the real muse.ai site from an
-  interactive desktop session — the `video_site.rs` selectors, the `/video` navigation + prompt
-  poll, `video_download` and the `<video>` preview have never been exercised outside unit tests;
-  `video_compose` also needs a machine with ffmpeg on PATH.
+- Video M4 follow-ups (P8.36): `video_generate` now runs end to end on the real site (rev56), but
+  `video_compose` still needs a machine with ffmpeg on PATH; the 12.8 MB real artifact is over
+  `MAX_MEDIA_BYTES = 8 MB`, so the `<video>` preview only `alert`s (no asset protocol yet); a full
+  page reload between submit and poll loses the bubble baseline.
+- Shell environment: in a running shell `ensure_account_window` fails every new account webview
+  with `HRESULT 0x80080005` (switching account with `activate_account` or creating one both
+  reproduce; only the window built at startup from `settings.activeAccountId` works) — needs its
+  own investigation (candidates: `--no-sandbox`, the RDP session, WebView2 154.0.4258.62 profile
+  reuse).
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.
