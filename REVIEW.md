@@ -1,6 +1,7 @@
 <!-- reviewed-by: independent-subagent -->
 <!-- rev: p8.41-ref-images rev1 -->
 <!-- rev: p8.41-ref-images rev2 -->
+<!-- rev: p8.42-video-compose-real-ffmpeg rev1 -->
 <!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
@@ -3839,3 +3840,95 @@ if let Some(rv) = &reviewer_id {
 - **低 #5（MB / MiB）→ 已修**：命中仅在 `dist/MuseDesk/README.txt`（`rust/README.md` 本来写 MiB），改为 `6 MiB（6,291,456 字节）/ 12 MiB（12,582,912 字节）` 并写明「输入框根内」。
 - **NOTE #6**：本轮 `rev61_cargo_ws.out` / `rev61_smoke.out` 末尾落盘 `rc=0`。**NOTE #7**：两个毫秒级窗口未改，如实保留。**NOTE #8**：新真站跑 `sawSend: true`。
 - **重测与对照**：`video_site` 16 passed；workspace `0/35/35/6/23/13/4/26/13/32/19/13` rc=0；`ui_smoke` 336 rc=0；G1–G5 全红（`89a59956018efaa7` / `328f1676577f494d` 逐字节恢复）；release 2m 08s exit=0；dist 重建（exe 8,560,640 B sha `e0a86264…`、README.txt 2,845 B sha `57996938…`、zip 2,741,621 B sha `943f11e2…`）；rev2 真站复验 `proj-1a297fddb56-0` / `vt-60383a74` 成片 17,893,514 B sha `ed1c3573…`（`sawSend: true`，根内 t+222 ms 起两张缩略图 + `rrm=2`，发送后根内空）。
+
+
+## rev62：P8.42 `video_compose` 真 ffmpeg 实跑验证（第四十九轮，测试轮）审议
+
+# P8.42 rev62（第四十九轮，`video_compose` 真 ffmpeg 实跑）独立审议
+
+结论：**PASS WITH NOTES**
+
+---
+
+## 核查通过（要点）
+
+以下各点均由本人阅读文件或执行命令核对，未依赖摘要。
+
+1. **改动范围**（`git status --porcelain -uall` / `git diff --name-only`）：仅 `VERIFICATION.md`、`rust/README.md`、`rust/crates/musedesk-runtime/tests/p8_video.rs` 三处；`crates/musedesk-runtime/src/*` 与 `apps/desktop/*` 零改动。`video.rs` sha256 = `48156f40bef1ccbba1b5695f7f5a6f891ba6f9e869002941e7199037dbfc449f`、`executor.rs` = `028d858c20f59e8d1b117a7ea462404547fa7e28d70133ecf66830a0cebdedb4`，与文档、`rev62_cf_run.out` 首行一致。dist 三件实测：`dist/MuseDesk/MuseDesk.exe` 8,560,640 B `e0a862645de4ce8c…`、`README.txt` 2,845 B `57996938e813b70a…`、`MuseDesk-0.1.0-win-x64.zip` 2,741,621 B `943f11e2381cc193…`，与文档一致；「生产代码零改动 → dist 不重建」成立。
+2. **diff 形态**：`p8_video.rs` 仅在文件末尾追加（hunk `@@ -1202,3 +1202,327 @@`，+324 行），HEAD 版本 `wc -l` = 1204，当前 1528，`#[test]` 计数从 19 增至 20；未改动其余测试。新增 4 个辅助函数 `real_cmd` / `real_content_box` / `real_compose_run` / `done_output` 与 1 条测试。
+3. **环境变量未设时零副作用**（`tests/p8_video.rs:1314-1317`）：`std::env::var("MUSEDESK_TEST_FFMPEG")` 失败即 `eprintln!` + `return`，在 `temp_dir`、`is_file()`、任何 `Command` 之前；全文件无 `set_var`/`remove_var`。`rev62_p8v_noenv.out:8` 有 `skipped: MUSEDESK_TEST_FFMPEG is not set`，20 passed；`rev62_cargo_ws.out:256/278` 因无 `--nocapture` 不打印该行但耗时 2.53 s，同样跳过。测试不读/写全局状态，无隐式顺序依赖。
+4. **环境变量设了之后的失败形态**：`ffmpeg` 不是文件直接断言（`:1319`），同目录无 `ffprobe(.exe)` 直接断言（`:1321-1326`），不会静默跳过；实际路径含中文与空格（`E:/第二电脑/Muse desk/...`）能正常工作（`rev62_p8v_real.out`）。
+5. **图形构造与 `executor.rs` 行为一致**：
+   - `InputText`（`executor.rs:568-581`）输出 `{"out": text}`，text 为 `serde_json::to_string(clips)` 即 `["clipA.mp4","clipB.mp4"]`；
+   - `Transform`（`executor.rs:742-760`）`{{in_json}}` 走 `serde_json::from_str(raw.trim())` → `v.to_string()` **原文嵌入 JSON**（不是转成字符串），随后 `from_str` 得 `Value::Array`；
+   - `compose_clips`（`executor.rs:3028-3071`）的 `Value::Array` 分支接受该内容形状；audio 走 `InputText("tone1.m4a")` → `value_to_text` → `resolve` 相对 `artifacts/`（`executor.rs:2510-2528`），与 `real_compose_run` 把夹具拷进 `artifacts/` 一致。
+6. **断言与生产行为一致**（`src/video.rs:775-862`、`src/executor.rs:2549-2614`）：`-map [vout]`、`-map 1:a?`、`-c:a aac`、`-shortest`、`-c:v libx264 -preset veryfast -pix_fmt yuv420p -r {fps} -movflags +faststart`，输出临时文件 `project/video/compose-{attempt}-{pid}.mp4` 读后删除，产物名由 `write_artifact_bytes(node_id="v", tag="compose", attempt=1)` 生成 `v-compose-1.mp4`（`store.rs:173-192`），事件文本 `composed {file} ({w}x{h}, {fit})`（`executor.rs:2600-2603`）——测试对 `v-compose-1` 前缀、`(1080x1920, contain/cover)` 的检查都对得上。9:16 + height 1920 → `size()` = (1080,1920)；contain=letterbox 1080×810、cover=裁切满幅，符合 `compose_clip_filter`。
+7. **留档与文档数字逐条比对**（`verify-shell/`）：
+   - `rev62_p8v_real.out`：20 passed / rc=0 / 3.98 s ✓；四行证据与文档引文逐字符一致（`box 1060x810 frames 105`、`box 1080x1920`、`tone1=1.021s`+`aac,audio,1.020998`、`tone4=2.020s`+`aac,audio,2.020000`）✓；
+   - `rev62_p8v_noenv.out`：20 passed / rc=0 + skipped 行 ✓；
+   - `rev62_cargo_ws.out`：`grep -c "test result: ok"` = 14，各段 0+35+35+6+23+13+4+26+13+32+20+13+0+0 = **220**，rc=0 ✓；
+   - `rev62_smoke.out`：`336 passed, 0 failed, 336 total` / rc=0 ✓；
+   - ffmpeg 二进制：64,458,752 B / 80,995,328 B ✓，`ffmpeg -version` 确为 `N-92722-gf22fcd4483` 且 `--enable-libx264` ✓，`ffprobe -version` 为 `2023-02-13-git-2296078397-essentials_build` ✓；PATH 中确无 ffmpeg/ffprobe（`command -v` 空）。
+8. **对照实验鉴别力**（`rev62_cf.py` + `rev62_cf_run.out`）：三条都 `rc=101`，失败点为断言不是编译错；CF3 的 `unused variable: audio` 只是 warning，二进制仍编出；行号与现文件精确吻合——CF1 `p8_video.rs:1424:5`（`contain letterboxes…got 1080x1920`，模式确实把 contain 滤镜削成 `scale=W:H,setsar=1`，文件 `video.rs:780`，脚本用 `assert old in orig` 保证命中）、CF2 `:1519:5`（`4.017007` vs `2.020000`，模式命中 `video.rs:846`）、CF3 `:1486:5`（无音轨，模式命中 `video.rs:832`）。`restored identical: True (48156f40…)`，与当前文件 hash 一致。
+9. **mtime 问题记录**：脚本第 87/91 行确实在 `copy2` 后 `os.utime(SRC, None)`，在 `finally` 里也再次刷新——与文档描述一致，修法是实的。
+10. **无夸大「UI 预览」**：VERIFICATION 明确写了拼接成片未在真壳预览里点开、短音轨无补静音、单构建/单平台等缺口，没有把未做说成做了；也未把未验证项写成已验证（例外见下 NOTE-3 一处措辞）。
+
+---
+
+## 发现
+
+### 高
+无
+
+### 中
+无
+
+### 低
+
+1. **cover 断言无法区分「裁切」与「拉伸」**（`tests/p8_video.rs:1462-1467`）
+   `assert!(cw >= 1040 && ch >= 1900)` 只证明「没有黑边」。若把 `video.rs:783` 的 cover 分支改成裸 `scale={w}:{h}`（拉伸），testsrc 的 640×480 会被拉满 1080×1920，`cropdetect` 仍给 ~1060×1920，`mp4_dimensions`、时长、事件全过——**cover 分支对「拉伸 vs 裁切」没有鉴别力**，且三条对照变异只覆盖 contain（CF1）。VERIFICATION 措辞「无黑边，4:3 被裁而不是加边」准确的一半只是「没加边」。建议补第四条变异（cover 去 `force_original_aspect_ratio=increase,crop` 改 `,setsar=1`）或在 cover 里再用一次 content-box 比例/几何断言。
+
+2. **「aac 重编码」这一断言实际没有鉴别力**（`tests/p8_video.rs:1486-1488`、`VERIFICATION.md` 缺口段「aac 重编码」）
+   夹具 `tone1.m4a` / `tone4.m4a` 生成时本身就是 `-c:a aac`（`tests/p8_video.rs:1358-1370`），probe 只看 `codec_name`，所以断言 `starts_with("aac,audio,")` **只能证明 `-map 1:a?` 把音轨接进来了**（CF3 确实靠它变红），区分不了「`-c:a aac` 重编码」与「默认 direct copy / 默认 aac 编码器」。若要真验重编码，夹具应换成非 aac 源（如 `sine → pcm_s16le` 的 wav）或断言 bit_rate/pix 变化。
+
+3. **VERIFICATION 中「`git status` 只有 `rust/crates/musedesk-runtime/tests/p8_video.rs`」与事实不符**（`VERIFICATION.md:2760` 附近）
+   实际 `git status --porcelain` 为三行：`M VERIFICATION.md`、`M rust/README.md`、`M rust/crates/musedesk-runtime/tests/p8_video.rs`（文档自身也被改）。实质结论（生产代码零改动 → dist 不重建）已由 `video.rs`/`executor.rs` 哈希与 dist 三件实测证实，但这句话字面不成立，应写成「源码零改动，仅测试 + 两份文档」。
+
+4. **断言对单一 ffmpeg/ffprobe 构建的容忍度偏窄且未在测试内提示**（`tests/p8_video.rs:1372-1381, 1416, 1432, 1425`）
+   - probe 参数写 `stream=codec_type,codec_name,duration`，实际输出是 `h264,video,3.500000`——依赖 ffprobe **内部字段定义顺序**（codec_name 在 codec_type 前），不是参数书写顺序；换构建/换版本一改顺序全红。
+   - 时长写死 `,3.500000` / `,2.000000`（精确字符串），帧数写死 `"105"`，cropdetect 只给 `cw >= 1040` 的 20 px 余量（实测 1060）。
+   - 文档已披露「仅此构建」，但测试失败时不会提示「换 ffmpeg 构建可能不适用」。不构成 flaky（同一构建确定性强，`cropdetect` 默认 reset=0 累积框、帧窗固定），属可移植性风险。
+
+5. **残留临时文件断言可能空过**（`tests/p8_video.rs:1439-1447`）
+   `std::fs::read_dir(...).map(...).unwrap_or_default()` 在 `video/` 目录不存在或读失败时返回空集 → `assert!(tmp_left.is_empty())` 直接通过。拿不到「路径写错/目录没建」的信号；应先断言目录存在再列。
+
+### NOTE
+
+1. `real_content_box`（`tests/p8_video.rs:1228-1246`）不检查 `out.status.success()`：ffmpeg 非零退出且 stderr 恰好含 `crop=` 时不会暴露；通常因无 `crop=` 而 panic，可接受，但建议补 status 断言。
+2. `VERIFICATION.md` 把 `video.rs.rev62.bak` 当现存留档引用，但 `rev62_cf.py:92` 的 `finally` 里有 `os.remove(BAK)`，磁盘上已无该文件，只剩 `rev62_cf_run.out:1` 的 hash；文档里「本轮真出现过：对照后基线跑挂，日志带 unused variable: audio」的那份中途失败日志未落盘（`rev62_cf_run.out:23` 的同名 warning 是 CF3 自身的正常编译告警，不是那次事故），无法复核，只能采信叙述。
+3. `VERIFICATION.md` 缺口语录「容器 2 s」没有断言或留档支撑：测试只打 `stream=…,duration`（流级），没查 `-show_entries format=duration`。
+4. `-movflags +faststart`（`video.rs:856-857`）本轮**未被任何断言验证**（未检查 moov 是否在 mdat 前）；`-r 30` 只由 `nb_frames=105` 间接体现，`out["video"]["fps"]` 未断言。文档没声称验过，但缺省清单更新时别把它算进已验证。
+5. `rev62_cf.py:54` 的 CF1 模式是 `…decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[v{idx}]`，VERIFICATION 表格描述里省掉了 `pad={w}:{h}`（写成 `pad=(ow-iw)/2…`），描述与脚本字面有出入，不影响结论。
+6. 夹具目录与四个 `setup(tag)` 项目目录都留在 `%TEMP%/musedesk-p8v-compose-real-*`（夹具约数百 KB），跑后不清理——与本文件既有 `setup(tag)` 一贯行为一致，非本轮新增问题。tag 全部互异（`compose-real-fx/contain/cover/audio/audiolong`），`temp_dir` 又带 pid，无并发冲突。
+
+---
+
+## 结论
+
+**PASS WITH NOTES。** 核心交付成立且可复核：`p8_video.rs` 只追加了 4 个辅助函数 + 1 条 opt-in 测试（1204 → 1528 行，19 → 20 个 `#[test]`），`MUSEDESK_TEST_FFMPEG` 未设时在触碰任何文件这前就返回（零副作用、与 `rev62_p8v_noenv.out` / `rev62_cargo_ws.out` 的跳过行为吻合）；设了之后四场景的每个断言都能在 `video.rs` 的 `compose_clip_filter` / `compose_args`、`executor.rs` 的 `{{in_json}}` / `compose_clips` / `run_compose` 里找到对应实现，`real_compose_run` 的 `InputText → Transform({{in_json}}) → VideoCompose.clips` 与 audio 端口确实走的是「JSON 原样嵌入 + 数组形状」那条路。留档数字、哈希、版本串、行号、rc、`restored identical`、dist 三件体积/哈希逐条与磁盘一致，三条对照变异都红在目标断言（`:1424` / `:1519` / `:1486`）且是 `assert old in orig` 保证命中真实源码行的真变异，mtime 问题及其修法（`os.utime`）如文档所述。没有 HIGH/MED 项；五条 LOW 里真正需要动一下的是：cover 分支缺鉴别力（缺第四条变异）、「aac 重编码」断言只证到音轨存在、`git status` 那句话字面不实、probe/crop 断言对构建的容忍度偏窄且无提示、残留检查可空过——这五条都不动生产代码，改测试五六行或改文档措辞即可，不阻塞本轮结论。
+
+### 审议后修复（rev62）
+
+- **低 #1（cover 断言对「拉伸 vs 裁切」无鉴别力）→ 已修**：新增夹具 `clipD.mp4`（640×480 灰底 + 左上角 100×100 红块）与 `real_pixel`（`crop=2:2:x:y` → `rawvideo rgb24`，yuv420p 的 crop 要偶数尺寸），新场景「cover 裁不是拉」：cover 放大到 2560×1920 再居中裁 1080×1920 → 红块落在裁切窗外，`real_pixel(4,4)` 实测 `rgb(128,128,128)`（灰）。对照补 **CF4**（cover 去 `:force_original_aspect_ratio=increase,crop={w}:{h}` → 拉伸）红在 `p8_video.rs:1535` `cover crops the 4:3 clip (box cut off -> pixel (4,4) gray), got rgb(253,0,0)`，rc=101。
+- **低 #2（`aac` 断言只证到音轨存在，不证重编码）→ 已修**：`tone1` / `tone4` 改为 PCM s16le 的 `.wav`（`-c:a pcm_s16le`），输出音轨是 `aac,audio,…` 才过；CF3 仍红在 `:1551` `audio is re-encoded to aac: h264,video,2.000000`。
+- **低 #3（VERIFICATION「git status 只有 p8_video」字面不实）→ 已改口径**：写成「工作区改动只有测试文件 + 本轮两份文档（VERIFICATION.md / rust/README.md）」；源码零改动仍由 `video.rs` `48156f40…` / `executor.rs` `028d858c…` 哈希与 dist 三件实测支撑。
+- **低 #4（断言对构建敏感、无提示）→ 未放松断言（保持严格），已在 VERIFICATION 缺口写明**：ffprobe csv 字段顺序按构建内部定义（本机实测 `codec_name,codec_type,duration`）、时长写死 `3.500000` / `2.000000`、cropdetect 宽度只留 20 px 余量（实测 1060）；换构建可能全红，只在本机这一份跑过。
+- **低 #5（tmp 残留断言可空过）→ 已修**：先 `assert!(video_dir.is_dir(), "video dir must exist after a compose run")` 再列 `compose-*`。
+- **NOTE #1（`real_content_box` 不查退出码）→ 已修**：加 `assert!(out.status.success(), "cropdetect failed: …")`。
+- **NOTE #2（备份文件）→ 已在 VERIFICATION 写明**：`video.rs.rev62.bak` 在脚本 `finally` 删除，只剩 `rev62_cf_run.out` 首行的 sha256 `48156f40bef1ccbb…`；那一次「对照后基线跑挂、日志带 unused variable: audio」的中途日志未落盘，已在文中标注为叙述。
+- **NOTE #3（「容器 2 s」无断言）→ 已修**：两个 audio 场景各加 `ffprobe -show_entries format=duration -of csv=p=0` 以 `2.0` 开头的断言。
+- **NOTE #4（`+faststart` / fps 未断言）→ 已写进缺口**：`-movflags +faststart` 本轮没有断言，`-r 30` 只由 `nb_frames=105` 间接体现，`out["video"]["fps"]` 未单独断言。
+- **NOTE #5（CF1 描述省了 pad 尺寸）→ 已改**：表里逐字写 `:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black`。
+- **NOTE #6（夹具留 `%TEMP%`）→ 已写进缺口**：与既有 `setup(tag)` 行为一致，不清理。
+
+**修复后重测**（`verify-shell/`）：`rev62_p8v_real.out` 20 passed / rc=0（4.36 s，五行证据含 `pixel(4,4)=rgb(128,128,128)`、`tone1=1.000s` + `aac,audio,1.000000`、`tone4=2.020s` + `aac,audio,2.020000`）；`rev62_p8v_noenv.out` 20 passed / rc=0（2.46 s，带 skipped 行）；`rev62_cargo_ws.out` 220 passed / 14 段 / rc=0；`rev62_smoke.out` 336 passed / rc=0；`rev62_cf_run.out` CF1–CF4 全 rc=101（`:1470` / `:1589` `aac,audio,4.000000` / `:1551` / `:1535` `rgb(253,0,0)`），`restored identical: True (48156f40bef1ccbba1b5695f7f5a6f891ba6f9e869002941e7199037dbfc449f)`。`p8_video.rs` 终态 1603 行、sha256 `f9bd5765ca63c01e…`。

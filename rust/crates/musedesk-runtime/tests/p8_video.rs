@@ -1202,3 +1202,402 @@ fn video_compose_accepts_a_single_video_object_from_an_upstream_node() {
     assert!(!err.contains("clips must be"), "{err}");
     assert!(!err.contains("clip not found"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// video_compose: real ffmpeg (opt-in via MUSEDESK_TEST_FFMPEG)
+// ---------------------------------------------------------------------------
+
+/// Runs `bin args...` and returns trimmed stdout; panics with stderr on a non-zero exit.
+fn real_cmd(bin: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new(bin)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("{}: {e}", bin.display()));
+    assert!(
+        out.status.success(),
+        "{} {:?} failed: {}",
+        bin.display(),
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Size of the non-black content box on the frame at `at` seconds into `file`, as measured
+/// by ffmpeg's `cropdetect` (last `crop=W:H:X:Y` it logs).
+fn real_content_box(ffmpeg: &std::path::Path, file: &std::path::Path, at: &str) -> (u32, u32) {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-ss", at, "-i"])
+        .arg(file)
+        .args(["-vf", "cropdetect=24:2:0", "-frames:v", "12", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cropdetect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    let last = log
+        .rsplit("crop=")
+        .next()
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no cropdetect line in: {log}"));
+    let mut it = last.split(':');
+    let w: u32 = it.next().and_then(|s| s.parse().ok()).expect("cropdetect width");
+    let h: u32 = it.next().and_then(|s| s.parse().ok()).expect("cropdetect height");
+    (w, h)
+}
+
+/// rgb24 of the top-left pixel of a 2x2 crop at `(x, y)` (even offsets; yuv420p `crop` wants
+/// even sizes) on the first frame of `file`.
+fn real_pixel(ffmpeg: &std::path::Path, file: &std::path::Path, x: u32, y: u32) -> (u8, u8, u8) {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args([
+            "-vf",
+            &format!("crop=2:2:{x}:{y}"),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pixel probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout.len(), 12, "expected a 2x2 rgb24 block");
+    (out.stdout[0], out.stdout[1], out.stdout[2])
+}
+
+/// Copies the fixture files into the project's artifacts dir, wires
+/// InputText -> Transform (`{{in_json}}`) -> VideoCompose (plus a second InputText on `audio`
+/// when given) and runs that graph once.
+fn real_compose_run(
+    tag: &str,
+    ffmpeg: &str,
+    fixtures: &std::path::Path,
+    fit: &str,
+    aspect: &str,
+    height: u32,
+    clips: &[&str],
+    audio: Option<&str>,
+    now: i64,
+) -> (Executor, Store, Project) {
+    let (store, project, _bot) = setup(tag);
+    let artifacts = store.project_dir(&project.id).join("artifacts");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    for f in clips.iter().chain(audio.iter()) {
+        std::fs::copy(fixtures.join(*f), artifacts.join(*f)).unwrap();
+    }
+    let mut nodes = vec![
+        node(
+            "t",
+            NodeKind::InputText,
+            json!({ "text": serde_json::to_string(clips).unwrap() }),
+        ),
+        node("r", NodeKind::Transform, json!({ "template": "{{in_json}}" })),
+        node(
+            "v",
+            NodeKind::VideoCompose,
+            json!({
+                "aspect": aspect, "height": height, "fps": 30, "fit": fit,
+                "ffmpegPath": ffmpeg
+            }),
+        ),
+    ];
+    let mut edges = vec![
+        edge(("t", "out"), ("r", "in")),
+        edge(("r", "out"), ("v", "clips")),
+    ];
+    if let Some(a) = audio {
+        nodes.push(node("a", NodeKind::InputText, json!({ "text": a })));
+        edges.push(edge(("a", "out"), ("v", "audio")));
+    }
+    let runner = VideoRunner::new();
+    let exec = run(&store, &project, Graph { nodes, edges }, &runner, now);
+    (exec, store, project)
+}
+
+fn done_output(exec: &Executor) -> serde_json::Value {
+    assert_eq!(
+        exec.state.runs["v"].state,
+        NodeState::Done,
+        "compose failed: {:?}",
+        exec.state.runs["v"].error
+    );
+    exec.state.runs["v"].output.clone().unwrap()
+}
+
+/// Real-ffmpeg compose is opt-in so plain `cargo test` stays hermetic. Point
+/// `MUSEDESK_TEST_FFMPEG` at an ffmpeg.exe with `ffprobe.exe` next to it: the test then
+/// generates two real clips with lavfi, runs the graph through the executor, and checks the
+/// bytes ffmpeg actually produced — frame size read back from the mp4's tkhd, duration,
+/// stream layout, and the content box (letterboxed for `contain`, full frame for `cover`),
+/// plus the `-shortest` behaviour with a shorter / longer tone on `audio`.
+#[test]
+fn video_compose_runs_real_ffmpeg_when_a_binary_is_provided() {
+    let Ok(ffmpeg) = std::env::var("MUSEDESK_TEST_FFMPEG") else {
+        eprintln!("skipped: MUSEDESK_TEST_FFMPEG is not set (real-ffmpeg compose is opt-in)");
+        return;
+    };
+    let ffmpeg_path = PathBuf::from(&ffmpeg);
+    assert!(ffmpeg_path.is_file(), "MUSEDESK_TEST_FFMPEG is not a file: {ffmpeg}");
+    let ffprobe_path =
+        ffmpeg_path.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+    assert!(
+        ffprobe_path.is_file(),
+        "ffprobe must sit next to ffmpeg: {}",
+        ffprobe_path.display()
+    );
+    let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+
+    // fixtures: A is 1080x1920 / 2 s (already the 9:16 canvas), B is 640x480 / 1.5 s (4:3 —
+    // letterboxed by `contain`, cropped by `cover`), D is 640x480 gray with a red 100x100 box
+    // in the top-left corner (tells cropped from stretched under `cover`), plus a 1 s and a
+    // 4 s PCM tone in a .wav (so the output being aac proves the `-c:a aac` re-encode).
+    let fx = temp_dir("compose-real-fx");
+    let clip_a = fx.join("clipA.mp4");
+    real_cmd(
+        &ffmpeg_path,
+        &[
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=1080x1920:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+            "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", &s(&clip_a),
+        ],
+    );
+    let clip_b = fx.join("clipB.mp4");
+    real_cmd(
+        &ffmpeg_path,
+        &[
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100",
+            "-t", "1.5", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", &s(&clip_b),
+        ],
+    );
+    let clip_d = fx.join("clipD.mp4");
+    real_cmd(
+        &ffmpeg_path,
+        &[
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=gray:size=640x480:rate=30",
+            "-vf", "drawbox=x=0:y=0:w=100:h=100:color=red:t=fill",
+            "-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            &s(&clip_d),
+        ],
+    );
+    let tone1 = fx.join("tone1.wav");
+    real_cmd(
+        &ffmpeg_path,
+        &[
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=44100",
+            "-t", "1", "-c:a", "pcm_s16le", &s(&tone1),
+        ],
+    );
+    let tone4 = fx.join("tone4.wav");
+    real_cmd(
+        &ffmpeg_path,
+        &[
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100",
+            "-t", "4", "-c:a", "pcm_s16le", &s(&tone4),
+        ],
+    );
+
+    let probe_streams = |file: &std::path::Path| {
+        real_cmd(
+            &ffprobe_path,
+            &[
+                "-v", "error",
+                "-show_entries", "stream=codec_type,codec_name,duration",
+                "-of", "csv=p=0",
+                &s(file),
+            ],
+        )
+    };
+
+    // --- contain: two clips on the 1080x1920 canvas -----------------------------
+    let (exec, store, project) = real_compose_run(
+        "compose-real-contain", &ffmpeg, &fx, "contain", "9:16", 1920,
+        &["clipA.mp4", "clipB.mp4"], None, 7_000,
+    );
+    let out = done_output(&exec);
+    let file = out["file"].as_str().unwrap().to_string();
+    assert!(file.starts_with("v-compose-1"), "{file}");
+    assert_eq!(out["video"]["width"], 1080, "{out}");
+    assert_eq!(out["video"]["height"], 1920, "{out}");
+    assert_eq!(out["video"]["fit"], "contain", "{out}");
+    let path = store
+        .artifact_path(&project.id, &file)
+        .expect("composed artifact on disk");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        mp4_dimensions(&bytes),
+        Some((1080, 1920)),
+        "frame size read back from the real mp4's tkhd"
+    );
+    let probe = probe_streams(&path);
+    let lines: Vec<&str> = probe.lines().collect();
+    assert!(
+        lines.iter().any(|l| l.starts_with("h264,video,")),
+        "one h264 video stream: {probe}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains(",audio,")),
+        "no audio were wired, so the output has none: {probe}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("h264,video,") && l.ends_with(",3.500000")),
+        "2 s + 1.5 s concatenated: {probe}"
+    );
+    // cropdetect trims a few edge columns off the test pattern, so the box is ~1060x810
+    // rather than exactly 1080x810 — what matters is the height: a 4:3 clip in a 9:16 canvas
+    // is letterboxed to 1080x810, not stretched to 1080x1920.
+    let (cw, ch) = real_content_box(&ffmpeg_path, &path, "2.3");
+    assert!(cw >= 1040, "contain content spans the width: {cw}x{ch}");
+    assert!(
+        (800..=816).contains(&ch),
+        "contain letterboxes the 4:3 clip (~1080x810), got {cw}x{ch}"
+    );
+    let frames = real_cmd(
+        &ffprobe_path,
+        &["-v", "error", "-show_entries", "stream=nb_frames", "-of", "csv=p=0", &s(&path)],
+    );
+    assert_eq!(frames.trim(), "105", "30 fps x 3.5 s = 105 frames: {frames}");
+    eprintln!("[real-ffmpeg contain] {file} 1080x1920 box {cw}x{ch} frames {frames} | {probe}");
+    let tasks = events_of(&store, &project.id, "node.video_task");
+    assert!(
+        tasks.iter().any(|t| t.contains("composed") && t.contains("(1080x1920, contain)")),
+        "{tasks:?}"
+    );
+    let tmp_left: Vec<String> = std::fs::read_dir(store.project_dir(&project.id).join("video"))
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("compose-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(tmp_left.is_empty(), "compose tmp left behind: {tmp_left:?}");
+
+    // --- cover: the same clips fill the canvas (4:3 clip is cropped, not padded) --
+    let (exec, store, project) = real_compose_run(
+        "compose-real-cover", &ffmpeg, &fx, "cover", "9:16", 1920,
+        &["clipA.mp4", "clipB.mp4"], None, 8_000,
+    );
+    let out = done_output(&exec);
+    assert_eq!(out["video"]["fit"], "cover", "{out}");
+    let file = out["file"].as_str().unwrap().to_string();
+    let path = store.artifact_path(&project.id, &file).unwrap();
+    assert_eq!(mp4_dimensions(&std::fs::read(&path).unwrap()), Some((1080, 1920)));
+    let probe = probe_streams(&path);
+    assert!(
+        probe.lines().any(|l| l.starts_with("h264,video,") && l.ends_with(",3.500000")),
+        "{probe}"
+    );
+    let (cw, ch) = real_content_box(&ffmpeg_path, &path, "2.3");
+    assert!(
+        cw >= 1040 && ch >= 1900,
+        "cover fills the canvas with no bars, got {cw}x{ch}"
+    );
+    eprintln!("[real-ffmpeg cover] {file} box {cw}x{ch} | {probe}");
+    let tasks = events_of(&store, &project.id, "node.video_task");
+    assert!(
+        tasks.iter().any(|t| t.contains("composed") && t.contains("(1080x1920, cover)")),
+        "{tasks:?}"
+    );
+
+    // --- cover crops instead of stretching ---------------------------------------
+    // clipD (4:3) carries a red 100x100 box at (0,0). `cover` scales it to 2560x1920 and
+    // crops the centre 1080x1920, so the box (scaled x 0..400) falls outside the crop and
+    // pixel (4,4) stays gray; a stretched scale would keep the box at the top-left and
+    // paint (4,4) red.
+    let (exec, store, project) = real_compose_run(
+        "compose-real-covercrop", &ffmpeg, &fx, "cover", "9:16", 1920,
+        &["clipD.mp4"], None, 8_500,
+    );
+    let out = done_output(&exec);
+    let file = out["file"].as_str().unwrap().to_string();
+    let path = store.artifact_path(&project.id, &file).unwrap();
+    let (r, g, b) = real_pixel(&ffmpeg_path, &path, 4, 4);
+    assert!(
+        r.abs_diff(g) <= 16 && g.abs_diff(b) <= 16 && (96..=160).contains(&g),
+        "cover crops the 4:3 clip (box cut off -> pixel (4,4) gray), got rgb({r},{g},{b})"
+    );
+    eprintln!("[real-ffmpeg cover-crop] {file} pixel(4,4)=rgb({r},{g},{b})");
+
+    // --- audio: a 1 s tone under a 2 s clip keeps the 2 s picture -----------------
+    let (exec, store, project) = real_compose_run(
+        "compose-real-audio", &ffmpeg, &fx, "contain", "9:16", 1920,
+        &["clipA.mp4"], Some("tone1.wav"), 9_000,
+    );
+    let out = done_output(&exec);
+    let file = out["file"].as_str().unwrap().to_string();
+    let path = store.artifact_path(&project.id, &file).unwrap();
+    let probe = probe_streams(&path);
+    let lines: Vec<&str> = probe.lines().collect();
+    assert!(
+        lines.iter().any(|l| l.starts_with("aac,audio,")),
+        "audio is re-encoded to aac: {probe}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("h264,video,") && l.ends_with(",2.000000")),
+        "the video keeps its 2 s: {probe}"
+    );
+    let tone1_len: f64 = lines
+        .iter()
+        .find(|l| l.starts_with("aac,audio,"))
+        .and_then(|l| l.rsplit(',').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    assert!(tone1_len <= 1.2, "the 1 s tone is left as 1 s: {probe}");
+    let fmt = real_cmd(
+        &ffprobe_path,
+        &["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &s(&path)],
+    );
+    assert!(fmt.starts_with("2.0"), "container stays 2 s although the tone is 1 s: {fmt}");
+    eprintln!("[real-ffmpeg audio 1s] {file} tone1={tone1_len:.3}s | {probe}");
+
+    // --- audio: a 4 s tone is cut to the 2 s picture (`-shortest`) ---------------
+    let (exec, store, project) = real_compose_run(
+        "compose-real-audiolong", &ffmpeg, &fx, "contain", "9:16", 1920,
+        &["clipA.mp4"], Some("tone4.wav"), 10_000,
+    );
+    let out = done_output(&exec);
+    let file = out["file"].as_str().unwrap().to_string();
+    let path = store.artifact_path(&project.id, &file).unwrap();
+    let probe = probe_streams(&path);
+    let lines: Vec<&str> = probe.lines().collect();
+    let tone4_len: f64 = lines
+        .iter()
+        .find(|l| l.starts_with("aac,audio,"))
+        .and_then(|l| l.rsplit(',').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    assert!(
+        tone4_len <= 2.3,
+        "the 4 s tone is cut to the 2 s picture: {probe}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("h264,video,") && l.ends_with(",2.000000")),
+        "video stays 2 s: {probe}"
+    );
+    let fmt = real_cmd(
+        &ffprobe_path,
+        &["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &s(&path)],
+    );
+    assert!(fmt.starts_with("2.0"), "container is 2 s (tone cut to the picture): {fmt}");
+    eprintln!("[real-ffmpeg audio 4s] {file} tone4={tone4_len:.3}s | {probe}");
+}

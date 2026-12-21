@@ -2713,3 +2713,51 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - **工作台预览**：`src` 为 `http://asset.localhost/…`、`readyState 4`、`networkState 1`、1280×720、`duration 10`、`err null`、`previewUrl null`、`stageAspect "1280 / 720"`、`hidden false`；`played {ok:true, currentTime:2.460047, paused:false, readyState:4}`；`fetch` 200 `video/mp4` 17,893,514 字节；关预览 `hidden true / src null / previewUrl null`。
 - **收尾**：只杀 `E:\…\dist\MuseDesk\MuseDesk.exe` pid 64108（`Get-CimInstance` 按 `ExecutablePath` 筛）；`D:\Program Files\MuseDesk\MuseDesk.exe` 5 个进程（7416 / 2120 / 13388 / 13236 / 2936）未动；保活任务已停；`accounts.json` 从 `p844_real_accounts.backup.json` 字节还原（902 B sha256 `6d7fcd6c4528783c…`，active 回 `acct-1a28888b60a-1` muse-B）；项目 `proj-1a297fddb56-0` 已删（`workspace/projects` 为空）。
 - **rev2 后仍成立的缺口**：真站仍只跑成功路径（`clear_composer_leftovers` 首拍 `rm=0` 直接返回 → 真清理路径 / `leftovers != names.len()` / 24 拍清不掉 / `busy` 放行仍只有单测与变异）；「同账号第二次提交同名图」只由 G3 + DOM 轨迹佐证；成片体积站点不稳定（三次真站 15,190,592 / 16,451,229 / 17,893,514 B），未做像素比较；复审 NOTE #7 的两个毫秒级窗口保留。
+
+### P8.42 rev62：`video_compose` 真 ffmpeg 实跑验证（第四十九轮，测试轮）
+
+**背景**：缺省清单里 `video_compose` 一直挂着「本机无 ffmpeg / ffprobe，真跑（滤镜、concat、音频、`-shortest`）未验证，只验了缺 ffmpeg / clip 不存在 / bad fit 三条 config 错误与滤镜字符串断言」。本轮把 ffmpeg / ffprobe 装到仓库外 `E:/第二电脑/Muse desk/tools/ffmpeg/package/`（npmmirror 的 `@ffmpeg-installer/win32-x64@4.1.0` + `@ffprobe-installer/win32-x64@5.1.0`：`ffmpeg.exe` 64,458,752 B `N-92722-gf22fcd4483`，含 libx264；`ffprobe.exe` 80,995,328 B `2023-02-13-git-2296078397`），用一条 **opt-in** 的真 ffmpeg 测试把这条分支实跑了一遍。本机 PATH 里仍然没有 ffmpeg，测试用绝对路径 `ffmpegPath`。
+
+**改动（仅测试文件，无生产代码变化）**：`rust/crates/musedesk-runtime/tests/p8_video.rs` 1204 → **1603** 行，`#[test]` 19 → 20；新增 5 个辅助 + 1 条测试：
+- `real_cmd(bin, args)`：跑 ffmpeg/ffprobe，非零退出带 stderr panic；返回 trim 过的 stdout。
+- `real_content_box(ffmpeg, file, at)`：先断言退出码 0，再在 `-ss at` 后跑 `cropdetect=24:2:0`，取最后一条 `crop=W:H:X:Y` 的宽高 = 画面非黑内容框。
+- `real_pixel(ffmpeg, file, x, y)`：`crop=2:2:x:y`（yuv420p 的 crop 要偶数尺寸）→ `rawvideo -pix_fmt rgb24`，取左上像素 rgb。
+- `real_compose_run(tag, ffmpeg, fixtures, fit, aspect, height, clips, audio, now)`：把夹具拷进项目 `artifacts/`，接 `InputText → Transform(template "{{in_json}}") → VideoCompose.clips`，有 `audio` 时再加一个 `InputText → VideoCompose.audio`，走既有 `run()`。
+- `done_output(exec)`：节点必须 `Done`（否则带 error panic），返回输出 JSON。
+- 测试 `video_compose_runs_real_ffmpeg_when_a_binary_is_provided`：
+  - **`MUSEDESK_TEST_FFMPEG` 未设 → 打印 `skipped: MUSEDESK_TEST_FFMPEG is not set (real-ffmpeg compose is opt-in)` 后 return**（在任何 `temp_dir` / `is_file` / `Command` 之前；普通 `cargo test` 零外部依赖）；设了 → `ffmpeg` 必须存在、同目录必须有 `ffprobe(.exe)`，不满足直接断言失败（不静默跳过）。
+  - lavfi 夹具：`clipA.mp4` 1080×1920@30 / 2 s（带 440 Hz）、`clipB.mp4` 640×480@30 / 1.5 s（带 880 Hz，4:3）、`clipD.mp4` 640×480 灰底左上角红块 100×100（1 s，用来分辨 cover 是「裁」还是「拉」）、`tone1.wav` 1 s / `tone4.wav` 4 s（**PCM s16le，不是 aac**，这样输出音轨是 `aac` 才证明 `-c:a aac` 真的重编码了）。
+  - 五个场景（9:16 / height 1920 / fps 30）：
+    1. **contain**（clips A+B，无音频）：输出 `v-compose-1.mp4`；`mp4_dimensions` 从真 mp4 的 tkhd 读回 **(1080,1920)**；`ffprobe` csv `stream=codec_type,codec_name,duration` 只有 `h264,video,3.500000`（2+1.5 s 拼接、**无音轨**）；`nb_frames=105`（30 fps × 3.5 s）；`cropdetect` 在 2.3 s 处（clipB 段）**1060×810**（cropdetect 削掉边缘几列；高 810 = 4:3 内容被 letterbox，不是拉成 1080×1920）；`node.video_task` 事件含 `composed` 与 `(1080x1920, contain)`；`video/compose-*.mp4` 临时文件不残留（先断言 `video/` 目录存在再列）。
+    2. **cover**（同 clips）：1080×1920、`h264,video,3.500000`，`cropdetect` 2.3 s 处 **1080×1920**（没有黑边）；事件 `(1080x1920, cover)`。
+    3. **cover 是裁不是拉**（clipD，单 clip）：cover 把 640×480 放大到 2560×1920 再居中裁 1080×1920 → 左上红块（放大后 x 0..400）落在裁切窗外，`real_pixel(4,4)` = **rgb(128,128,128) 灰**；若按拉伸铺满，红块会留在左上角、该点应是红（对照 CF4 实测 `rgb(253,0,0)`）。
+    4. **audio 短**（clipA 2 s + `tone1.wav` 1 s）：流 `h264,video,2.000000` + `aac,audio,1.000000`，`format=duration` **2.0** → 视频保持 2 s，短音轨照原长结束（`-shortest` 不会把画面缩到 1 s）。
+    5. **audio 长**（clipA 2 s + `tone4.wav` 4 s）：`h264,video,2.000000` + `aac,audio,2.020000`，`format=duration` **2.0** → 4 s 音轨被 `-shortest` 截到画面长度。
+
+**实跑留档（`verify-shell/`）**：
+- `rev62_p8v_real.out`：`MUSEDESK_TEST_FFMPEG=E:/第二电脑/Muse desk/tools/ffmpeg/package/ffmpeg.exe cargo test --offline -p musedesk-runtime --test p8_video -- --nocapture` → **20 passed / rc=0**（4.36 s）。证据行：`[real-ffmpeg contain] v-compose-1.mp4 1080x1920 box 1060x810 frames 105 | h264,video,3.500000`；`[real-ffmpeg cover] v-compose-1.mp4 box 1080x1920 | h264,video,3.500000`；`[real-ffmpeg cover-crop] v-compose-1.mp4 pixel(4,4)=rgb(128,128,128)`；`[real-ffmpeg audio 1s] v-compose-1.mp4 tone1=1.000s | h264,video,2.000000` + `aac,audio,1.000000`；`[real-ffmpeg audio 4s] v-compose-1.mp4 tone4=2.020s | h264,video,2.000000` + `aac,audio,2.020000`。
+- `rev62_p8v_noenv.out`：不设环境变量同套件 → **20 passed / rc=0**（2.46 s），输出里带 `skipped: MUSEDESK_TEST_FFMPEG is not set`。
+- `rev62_cargo_ws.out`：`cargo test --offline --workspace` → **220 passed**（14 个 `test result: ok` 段）/ **rc=0**。
+- `rev62_smoke.out`：`node rust/scripts/ui_smoke.mjs` → **336 passed, 0 failed** / `rc=0`。
+- 生产代码零改动：`crates/musedesk-runtime/src/video.rs` sha256 `48156f40bef1ccbb…`、`executor.rs` `028d858c20f59e8d…` 与改前一致；工作区改动只有 `rust/crates/musedesk-runtime/tests/p8_video.rs`（sha256 `f9bd5765ca63c01e…`）与本轮两份文档（`VERIFICATION.md` / `rust/README.md`）。因此 **dist 不重建**——`dist/MuseDesk/MuseDesk.exe` 8,560,640 B `e0a862645de4ce8c…`、`README.txt` 2,845 B `57996938e813b70a…`、zip 2,741,621 B `943f11e2381cc193…` 仍是 rev61 rev2 那三件。
+
+**对照实验（`verify-shell/rev62_cf.py` → `rev62_cf_run.out`；备份 `video.rs.rev62.bak` sha256 `48156f40bef1ccbb…`，四条各跑完恢复并 `restored identical: True`）**
+
+| 变异 | 内容 | 红的测试与断言（行号） | rc |
+|---|---|---|---|
+| CF1 | `compose_clip_filter` 的 contain 去掉 `:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black`（改 `,setsar=1`，拉伸铺满） | `video_compose_runs_real_ffmpeg_when_a_binary_is_provided` @ `p8_video.rs:1470` `contain letterboxes the 4:3 clip (~1080x810), got 1080x1920` | 101 |
+| CF2 | `compose_args` 去掉 `-shortest` | 同测试 @ `:1589` `the 4 s tone is cut to the 2 s picture: h264,video,2.000000 / aac,audio,4.000000` | 101 |
+| CF3 | `compose_args` 忽略 `audio`（`if let Some(a) = None::<&Path>`） | 同测试 @ `:1551` `audio is re-encoded to aac: h264,video,2.000000`（无音轨） | 101 |
+| CF4 | `compose_clip_filter` 的 cover 去掉 `:force_original_aspect_ratio=increase,crop={w}:{h}`（拉伸铺满） | 同测试 @ `:1535` `cover crops the 4:3 clip (box cut off -> pixel (4,4) gray), got rgb(253,0,0)` | 101 |
+
+四条都红在断言上（不是编译错）；`rev62_cf_run.out` 末行 `all rc: [101, 101, 101, 101]`、`restored identical: True (48156f40…)`。CF4 是复审低 #1 的整改：首版 cover 断言只证「没有黑边」，拉伸也能过，靠 clipD 的红块像素才把「裁 vs 拉」区分开。
+
+**踩到的一个坑（脚本已修）**：`shutil.copy2` 复原会带回旧 mtime → cargo 认为源没变、**不重编译**，下一跑仍用被变异的二进制。本轮真出现过：对照后基线跑挂，日志带 `unused variable: audio`（那是 CF3 的编译产物；该次失败日志未落盘，仅在此叙述）。修法：复原后 `os.utime(SRC, None)` 刷 mtime；最终脚本带这一行并整跑重来，基线全绿（`rev62_p8v_real.out` rc=0，无该 warning）。备份 `.rev62.bak` 在脚本 `finally` 里已删，sha 留在 `rev62_cf_run.out` 首行。
+
+**仍成立的缺口（更新）**：
+- `video_compose` 的音频只验到「PCM → `-c:a aac` 重编码 + `-shortest` 截长音轨」：**短音轨那段没补静音**（音轨 1.0 s、画面 2 s、容器 2 s，后半段无声）；无音量归一；多 clip 的音频没试。
+- `-movflags +faststart`（moov 在 mdat 前）本轮没有断言；`-r fps` 只由 `nb_frames=105` 间接体现（`out["video"]["fps"]` 的 30 未单独断言）。
+- 断言对 ffmpeg / ffprobe 构建敏感：ffprobe csv 字段顺序按构建内部定义（本机实测 `codec_name,codec_type,duration`），时长写死 `3.500000` / `2.000000`，cropdetect 宽度只留 20 px 余量（实测 1060）——换构建可能全红；只在本机这一份（ffmpeg 4.1-era N-92722 / ffprobe 2023-02-13）跑过，别的构建、非 Windows 未验。
+- 真壳（`MuseDesk.exe`）里对拼接成片 `v-compose-*.mp4` 的**工作台预览**没另起壳跑：预览走的是既有按扩展名 `artifact_mime` + `project_artifact_media` 那条路（p844 已用 `video-vt-*.mp4` 验到 1280×720 播放）；拼接产物这一份没在 UI 里点开过。
+- 夹具与 `setup(tag)` 项目目录留在 `%TEMP%/musedesk-p8v-compose-real-*`（数百 KB），跑后不清理（与既有 `setup(tag)` 一致）。
+- 其余旧缺口不变（真站只跑成功路径、非 Windows 平台、`video_eval_raw`、12 MiB 大负载、像素级比较等）。
