@@ -1503,6 +1503,7 @@ function renderInspector() {
     $("ins-compose-fps").value = cfg.fps === undefined || cfg.fps === null ? "" : String(cfg.fps);
     $("ins-compose-fit").value = cfg.fit === "cover" ? "cover" : "contain";
     $("ins-compose-ffmpeg").value = typeof cfg.ffmpegPath === "string" ? cfg.ffmpegPath : "";
+    $("ins-compose-timeout").value = cfg.timeoutSec === undefined || cfg.timeoutSec === null ? "" : String(cfg.timeoutSec);
   }
 }
 
@@ -2297,6 +2298,7 @@ $("ins-compose-fit").addEventListener("change", () => setCfgField("fit", $("ins-
 $("ins-compose-ffmpeg").addEventListener("input", () =>
   setCfgField("ffmpegPath", $("ins-compose-ffmpeg").value.trim())
 );
+$("ins-compose-timeout").addEventListener("input", () => clampCfgNum("ins-compose-timeout", "timeoutSec", 1, 3600));
 
 /* P8.36: port drag-to-connect — delegated from the canvas so it survives re-renders */
 $("wb-canvas").addEventListener("pointerdown", (ev) => {

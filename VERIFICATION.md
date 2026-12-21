@@ -2804,3 +2804,53 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 真壳里对拼接成片 `v-compose-*.mp4` 的工作台预览仍未点开过；重建的 dist exe 本轮未起壳跑一遍。
 - 夹具与 `setup(tag)` 临时目录留 `%TEMP%/musedesk-p8v-compose-real-*`，跑后不清理。
 - 其余旧缺口不变。
+
+### P8.44 rev64：`video_compose` 子进程加实际耗时上限（`timeoutSec`，默认 120 s）+ kill 断言（第五十一轮，代码轮）
+
+**背景**：rev63 复审「中 #1」—— `executor.rs` 的 `Command::new(&ffmpeg).args(&args).output()` 无超时，而 rev63 加的 `-af apad` 是无界滤镜、`-shortest` 是唯一收尾条件；换一份不认 `-shortest` 的 ffmpeg 构建（或 ffmpeg 卡死）就是无限写盘 + 节点永不返回。**分支选择**：选「子进程加实际耗时上限并 kill」，不选「改 `apad=whole_dur=…` / `-t` 摘掉 `-shortest` 依赖」——后者要拼接后的画面总时长，而 `video_compose` 的输入只有 clip 路径（节点 config 无时长、executor 也无 ffprobe 依赖），算不出 `whole_dur`；同理「去掉 `-shortest` 仍正常结束」这条断言只有在有界 pad 方案下才成立，本轮不做。
+
+**改动（生产代码 3 处 `video.rs` / `executor.rs` / `catalog.rs` + UI 面板 + 单测 + 集成测试 + 设计文档）**：
+- `rust/crates/musedesk-runtime/src/video.rs` 993 → **1155** 行（sha256 `ef6dcea25ae1b30c…`）：
+  - 常量 `DEFAULT_COMPOSE_TIMEOUT_SEC = 120` / `MIN_COMPOSE_TIMEOUT_SEC = 1` / `MAX_COMPOSE_TIMEOUT_SEC = 3600`（`:51-57`，注释写明为什么需要上限：`apad` 无界、`-shortest` 是唯一收尾）。
+  - `ComposeConfig.timeout_sec`（`:726-727`），`from_node` 读 `timeoutSec`（默认 120、`1..=3600`，越界报 `config.timeoutSec must be within 1..=3600, got N`，`:753-758`）。
+  - 新增 `ChildOutcome { Exited { status, stderr }, TimedOut { secs, stderr } }`（`:887-894`）与 `ChildError { Spawn, Log, Kill, Wait }`（`:899-908`，每个变体自带消息，无 `Display` impl —— 复审低 #7 删掉了没人用的 impl）；**`run_child_with_timeout`**（`:923` 起）：`try_wait` 10 ms 轮询，到点 `kill()` + `wait()`；`stdin` 置 null（防 ffmpeg 读控制台）、`stdout` 丢弃、**`stderr` 写临时文件** `%TEMP%/musedesk-child-<pid>-<seq>-<nanos>.log` 读后即删（不用管道：孤儿孙进程会拿着写端把排水线程卡死，`kill` 之后也解不开）。复审低 #4/#5 的修复：日志创建失败单独报 `ChildError::Log`（不再冒充「ffmpeg not found」）；`kill()` 失败不吞——先 `try_wait` 看子进程是否其实已退出（是则取其状态 `Exited`），否则返回 `ChildError::Kill` 而不是阻塞在 `wait()`（保证必返回）。
+  - 单测 `compose_timeout_defaults_and_is_validated`（`:1106-1126`）：默认 120、`{"timeoutSec":30}` → 30（`:1111`）、`0` 与 `99999` 都报含 `timeoutSec` 的错；并从 `musedesk_core::catalog::node_catalog()` 取 `video_compose` 的 `default_config` 断言 `timeoutSec == 120`、`from_node(default_config)` → 120。
+- `rust/crates/musedesk-core/src/catalog.rs`（sha256 `1c7e364a660b0f8b…`）：`video_compose` 的 `default_config` 加 `"timeoutSec": 120`（`:105`）——该文件约定「executor 读的每个键在这里有默认」，新增配置键同步进面板默认。
+- `rust/crates/musedesk-runtime/src/executor.rs`（sha256 `8c076b0171a467eb…`）：`run_compose` 里 `Command::new(&ffmpeg).args(&args).output()` → `run_child_with_timeout(&mut cmd, Duration::from_secs(cfg.timeout_sec))`（`:2569`）；`Exited` → 原逻辑不变（非 0 仍报 `ffmpeg exited with {status}: {tail}`）；`TimedOut` → 删 `out_tmp` 并返回 `video_compose {id}: ffmpeg timed out after {secs}s and was killed (raise config.timeoutSec, max 3600, for a longer compose): {tail}`（`:2588-2593`，复审中 #1 的提示：错误文案直接告诉用户调大哪个键）；`Spawn` 仍报 `ffmpeg not found ({ffmpeg}): {m}`（`:2571-2573`，既有测试依赖）、`Log` → `cannot capture ffmpeg stderr: {m}`（`:2574-2576`）、`Kill` → `cannot kill ffmpeg ({ffmpeg}) at the {timeoutSec}s cap: {m}`（`:2577-2580`）、`Wait` → `cannot wait for ffmpeg ({ffmpeg}): {m}`（`:2581-2583`）；stderr 尾部提取收成闭包 `tail`（仍最后 400 字符、trim）。
+- **UI 面板（复审中 #1 的补齐）**：`rust/apps/desktop/ui/index.html`（sha256 `28c9f09af9d6e2bc…`）`:252` 加 `<label>子进程超时秒（1–3600，默认 120；到点 kill）<input id="ins-compose-timeout" …></label>`；`rust/apps/desktop/ui/app.js`（sha256 `c660f5be9996abf7…`）`:1506` 回填 `cfg.timeoutSec`、`:2301` 监听 `clampCfgNum("ins-compose-timeout", "timeoutSec", 1, 3600)`；`rust/scripts/ui_smoke.mjs`（sha256 `831c7b8f2ede604a…`）mock catalog `defaultConfig` 加 `timeoutSec: 120`、`:1021` 补字段回填断言、`:1046-1054` 三条 clamp/sync 断言（0→1、99999→3600、90→90）、保存断言含 `timeoutSec === 90`。
+- **设计文档**：`DESIGN-video.md`（sha256 `3f07b6e4541b6998…`）`video_compose` 的 `default_config` 补 `"timeoutSec": 120`、补校验范围（`height/fps/fit/timeoutSec`）与一段「子进程实际耗时上限（P8.44 rev64）」：`run_child_with_timeout` 机制、超时错误文案、`kill()` 失败处理、Windows 无进程组 kill 的限制。
+- `rust/crates/musedesk-runtime/tests/p8_video.rs` 1607 → **1718** 行（sha256 `04cae7e69dfeab34…`）：
+  - 新辅助 `hanging_ffmpeg(dir, marker)`（`:1211`）：Windows `.cmd` = `ping -n 4 127.0.0.1 >nul`（约 3 s）后 `echo finished > marker`；unix `sleep 3` 后 `echo finished > marker`（复审低 #6：3 s 对 1 s 上限，两侧各留约 2 s 调度余量）。
+  - 新测试 `video_compose_kills_a_hanging_ffmpeg_at_timeout_sec`（`:1240`，**常开、不需 ffmpeg**）：`ffmpegPath` 指向该脚本、`timeoutSec: 1`，跑 `run()` 后断言 节点 Failed、错误含 `timed out after 1s and was killed` 与 `timeoutSec`（`:1265`）、`elapsed < 10 s`、`video/` 无 `compose-*` 残留、无 `node.retrying`，以及**跑完再等 4 s 后 marker 仍不存在**（`:1284-1289`）——只「放弃不 kill」的变异会让脚本在 3 s 跑完写下 marker 而变红（CF2）；末尾 `remove_dir_all(&bin_dir)` 清掉脚本目录（`:1290`，复审低 #6 的 `%TEMP%` 残留）。
+  - opt-in 真 ffmpeg 测试末尾追加一段（`:1696-1717`）：`ffmpeg -hide_banner -loglevel error -re -stream_loop -1 -i clipA.mp4 -f null -` 配 1 s 上限 → `TimedOut { secs: 1 }`、`elapsed < 10 s`，证据行 `[real-ffmpeg timeout] killed after …`。
+
+**实跑（`verify-shell/`）**：
+- `rev64_kill.out`：`cargo test --offline -p musedesk-runtime --test p8_video video_compose_kills_a_hanging_ffmpeg_at_timeout_sec -- --nocapture` → **1 passed / rc=0**（5.12 s = 1 s 上限 + 4 s marker 等待），`[compose-timeout] killed at 1.0880498s | video_compose v: ffmpeg timed out after 1s and was killed (raise config.timeoutSec, max 3600, for a longer compose): `。
+- `rev64_p8v_real.out`：设 `MUSEDESK_TEST_FFMPEG` 跑整套件（`--nocapture`）→ **21 passed / rc=0**（5.33 s），证据行：`contain 1060x810 frames 105`、`cover 1080x1920`、`cover-crop pixel(4,4)=rgb(128,128,128)`、`audio 1s tone1=2.020s`、`audio 4s tone4=2.020s`、`[compose-timeout] killed at 1.0806047s`、**`[real-ffmpeg timeout] killed after 1.0417427s`**。
+- `rev64_p8v_noenv.out`：不设环境变量、带 `--nocapture` → **21 passed / rc=0**（5.22 s），含 `skipped: MUSEDESK_TEST_FFMPEG is not set (real-ffmpeg compose is opt-in)` 行与 `[compose-timeout] killed at 1.1261729s`（复审低 #2：上一版没加 `--nocapture`，passing 测试的 `eprintln!` 被 cargo 吞掉，日志里没有 skipped 行）。
+- `rev64_cargo_ws.out`：`cargo test --offline --workspace` → **222 passed**（14 段）/ **rc=0**（`video::tests` 6 条 + `p8_video` 21 条）。
+- `rev64_smoke.out`：`node rust/scripts/ui_smoke.mjs` → **339 passed, 0 failed** / `rc=0`（rev63 是 336，+3 条 `P8.44` clamp/sync 断言）。
+
+**对照实验（`verify-shell/rev64_cf.py` → `rev64_cf_run.out`；备份 `video.rs.rev64.bak` sha256 `ef6dcea2…` / `executor.rs.rev64.bak` sha256 `8c076b01…`，四条恢复后 `restored identical: True`）**
+
+| 变异 | 内容 | 红的断言（行号） | rc |
+|---|---|---|---|
+| CF1 | `if Instant::now() >= deadline {` → `if false {`（截止永不触发，挂起的子进程被等到底） | `p8_video.rs:1265` `assert!(err.contains("timed out after 1s and was killed"), "{err}")`（6.33 s 后脚本自己退出，错误变成读不到 out_tmp） | 101 |
+| CF2 | 到点只放弃不 kill（把 deadline 分支换成 `break None;`） | `p8_video.rs:1285` `the child was left running instead of killed: it finished and wrote …\finished.txt` | 101 |
+| CF3 | `run_child_with_timeout(&mut cmd, Duration::from_secs(cfg.timeout_sec))` → `from_millis`（1 s 变 1 ms） | `p8_video.rs:1265`，错误 `video_compose v: ffmpeg timed out after 0s and was killed (raise config.timeoutSec, max 3600, for a longer compose):` | 101 |
+| CF4 | `let timeout_sec = cfg_u64(cfg, "timeoutSec", DEFAULT_COMPOSE_TIMEOUT_SEC)?;` → `let timeout_sec = 120u64;`（配置失效） | `video.rs:1111` `assertion left == right failed: left: 120, right: 30` | 101 |
+
+四条全 rc=101，`all rc: [101, 101, 101, 101]`。CF1–CF3 跑常开的 `video_compose_kills_a_hanging_ffmpeg_at_timeout_sec`（只用脚本、不触发真 ffmpeg 子进程，避免 CF 留下孤儿 ffmpeg），CF4 跑 `video::tests::compose_timeout_defaults_and_is_validated`；脚本沿用 rev63 的 `timeout=420`、`all(rc == 101)` 判据与 `os.utime` 刷 mtime。
+
+**dist 重建（生产代码 + UI 改了 → 重建）**：`cargo build --release --offline -p musedesk-desktop` **1m 29s / exit=0**（`verify-shell/rev64_build.log`，仅 cargo config 弃用 warning）。
+- `dist/MuseDesk/MuseDesk.exe` **8,562,176 B** sha256 `2c056005cb9e3fe0579176b056a2600b72938068f6718d2a7044412a0f784b3a`（rev63 那份 8,561,152 B `707031d3…`；+1 KB 来自内嵌的 UI 改动）。
+- `dist/MuseDesk/README.txt` 未改：2,845 B sha256 `57996938e813b70a…`。
+- `dist/MuseDesk-0.1.0-win-x64.zip` **2,742,526 B** sha256 `4e0c11ab05de966763003009af43f2d0b84e60d74cdd6fd2cc63399764a0da95`（ZipInfo date_time `(2026,12,21,20,4,10)`、DEFLATE、`external_attr 0o644<<16`、create_system 0；两件解压后 sha 与散装全等，`testzip()` None）。
+- 本轮**没有**起真壳（改动是子进程等待方式 + 一个 config 字段 + 面板输入框；真 ffmpeg 测试、常开超时测试、ui_smoke 已覆盖；壳代码未改）。
+
+**仍成立的缺口（更新）**：
+- `timeoutSec` 的**默认 120 s 实际触发**没跑过（跑满 120 s 不现实）；只有 `1 s` 场景被常开测试与真 ffmpeg 断言覆盖。固定上限与片长无关：极长的拼接在慢机上可能在 120 s 被误杀，命中后是非重试 config 错误（文案已提示调大 `config.timeoutSec`，上限 3600；UI 已可填）。
+- kill 杀掉的是直接子进程：若 `ffmpegPath` 指向 `.cmd` / wrapper 之类的中间层，孙进程不被连带杀（Windows 无进程组 kill；实测被杀的 `cmd.exe` 留下约 2–3 s 的 `ping` 子进程自然退出，marker 不会写）。真实 ffmpeg 无孙进程。`kill()` 失败且子进程仍活着时 `run_child_with_timeout` 返回 `ChildError::Kill` 而不是等它（不泄漏阻塞，但该进程会留着）。
+- `musedesk-child-*.log`（stderr 临时文件）的清理逻辑没有断言（读后 `remove_file`，失败被忽略）；复审时本机实测四条路径后 `%TEMP%` 中 `musedesk-child-*` 计数为 0。
+- 静音电平未断言、多音轨混音未验（与 rev63 相同）；`-af` 若将来进 `-filter_complex` 须移进图里的前提仍未写进代码注释。
+- 其余 rev63 缺口不变（`+faststart` 无断言、断言对 ffmpeg/ffprobe 构建敏感、真壳预览 `v-compose-*.mp4` 未点开、夹具留 `%TEMP%`）。

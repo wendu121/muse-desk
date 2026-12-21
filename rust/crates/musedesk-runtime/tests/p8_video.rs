@@ -1203,10 +1203,97 @@ fn video_compose_accepts_a_single_video_object_from_an_upstream_node() {
     assert!(!err.contains("clip not found"), "{err}");
 }
 
+/// A stand-in "ffmpeg" that sleeps for ~3 s and only then drops a marker file: a `.cmd` waiting
+/// on `ping` on Windows, a shell script on unix. Used to prove `video_compose` kills its child
+/// at `timeoutSec` — a child that were only *abandoned* (not killed) would still write the
+/// marker when its 3 s run completes. 3 s against a 1 s cap leaves 2 s of scheduling slack on
+/// both sides (the kill must win by ~2 s, an abandoned child must finish ~2 s before the check).
+fn hanging_ffmpeg(dir: &std::path::Path, marker: &std::path::Path) -> PathBuf {
+    if cfg!(windows) {
+        let p = dir.join("hang-ffmpeg.cmd");
+        std::fs::write(
+            &p,
+            format!(
+                "@echo off\r\nping -n 4 127.0.0.1 >nul\r\necho finished > \"{}\"\r\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.join("hang-ffmpeg.sh");
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\nsleep 3\necho finished > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+}
+
+#[test]
+fn video_compose_kills_a_hanging_ffmpeg_at_timeout_sec() {
+    let (store, project, bot) = setup("compose-timeout");
+    let _ = &bot;
+    let clip = store
+        .write_artifact_bytes(&project.id, "v", "vt-1", 1, "mp4", &fake_mp4(1080, 1920))
+        .unwrap();
+    let clip_name = clip.file_name().unwrap().to_string_lossy().to_string();
+    let bin_dir = temp_dir("compose-timeout-bin");
+    let marker = bin_dir.join("finished.txt");
+    let hang = hanging_ffmpeg(&bin_dir, &marker);
+    let runner = VideoRunner::new();
+    let cfg = json!({
+        "aspect": "9:16", "height": 1920, "fps": 30, "fit": "contain",
+        "ffmpegPath": hang.to_string_lossy(), "timeoutSec": 1
+    });
+    let (t, r) = clip_nodes(&clip_name);
+    let graph = Graph {
+        nodes: vec![t, r, node("v", NodeKind::VideoCompose, cfg)],
+        edges: vec![edge(("t", "out"), ("r", "in")), edge(("r", "out"), ("v", "clips"))],
+    };
+    let started = std::time::Instant::now();
+    let exec = run(&store, &project, graph, &runner, 6_000);
+    let elapsed = started.elapsed();
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("timed out after 1s and was killed"), "{err}");
+    assert!(err.contains("timeoutSec"), "{err}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the child was killed at the 1 s cap instead of being waited out: {elapsed:?}"
+    );
+    let left: Vec<String> = std::fs::read_dir(store.project_dir(&project.id).join("video"))
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("compose-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(left.is_empty(), "compose tmp left behind after kill: {left:?}");
+    assert!(events_of(&store, &project.id, "node.retrying").is_empty());
+    // the child must be dead: if it were merely abandoned it would finish its ~3 s run and
+    // drop the marker (wait past 3 s of script time before checking)
+    assert!(!marker.exists(), "marker exists before the script could have finished");
+    std::thread::sleep(std::time::Duration::from_millis(4000));
+    assert!(
+        !marker.exists(),
+        "the child was left running instead of killed: it finished and wrote {}",
+        marker.display()
+    );
+    let _ = std::fs::remove_dir_all(&bin_dir);
+    eprintln!("[compose-timeout] killed at {elapsed:?} | {err}");
+}
+
 // ---------------------------------------------------------------------------
 // video_compose: real ffmpeg (opt-in via MUSEDESK_TEST_FFMPEG)
 // ---------------------------------------------------------------------------
-
 /// Runs `bin args...` and returns trimmed stdout; panics with stderr on a non-zero exit.
 fn real_cmd(bin: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new(bin)
@@ -1342,7 +1429,8 @@ fn done_output(exec: &Executor) -> serde_json::Value {
 /// bytes ffmpeg actually produced — frame size read back from the mp4's tkhd, duration,
 /// stream layout, and the content box (letterboxed for `contain`, full frame for `cover`),
 /// plus the audio branch: a short tone is padded with silence (`apad`) to the picture length
-/// and a long tone is cut there (`-shortest`).
+/// and a long tone is cut there (`-shortest`), and the wall-clock cap: a real ffmpeg looped
+/// under `-re` is killed at 1 s (`run_child_with_timeout`).
 #[test]
 fn video_compose_runs_real_ffmpeg_when_a_binary_is_provided() {
     let Ok(ffmpeg) = std::env::var("MUSEDESK_TEST_FFMPEG") else {
@@ -1604,4 +1692,27 @@ fn video_compose_runs_real_ffmpeg_when_a_binary_is_provided() {
     );
     assert!(fmt.starts_with("2.0"), "container is 2 s (tone cut to the picture): {fmt}");
     eprintln!("[real-ffmpeg audio 4s] {file} tone4={tone4_len:.3}s | {probe}");
+
+    // --- timeout: a real ffmpeg held open past the cap is killed, not waited out ----
+    // `-re` paces the looped 2 s clip at 1x, so this child would otherwise run forever; the
+    // 1 s cap must return TimedOut instead of blocking the node.
+    let mut hang = std::process::Command::new(&ffmpeg_path);
+    hang.args(["-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i"])
+        .arg(&clip_a)
+        .args(["-f", "null", "-"]);
+    let started = std::time::Instant::now();
+    let outcome = run_child_with_timeout(&mut hang, std::time::Duration::from_secs(1)).unwrap();
+    let elapsed = started.elapsed();
+    match outcome {
+        ChildOutcome::TimedOut { secs, .. } => assert_eq!(secs, 1),
+        ChildOutcome::Exited { status, stderr } => panic!(
+            "the looped -re child should outlive the 1 s cap, it exited with {status}: {}",
+            String::from_utf8_lossy(&stderr)
+        ),
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "killed at the cap: {elapsed:?}"
+    );
+    eprintln!("[real-ffmpeg timeout] killed after {elapsed:?}");
 }

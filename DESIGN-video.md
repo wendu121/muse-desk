@@ -89,8 +89,11 @@ outputs: file: Text（mp4 artifact 名）
          video: Json（{file,width,height,durationSec,fps,fit}）
 ```
 
-`default_config`：`{ "aspect": "9:16", "height": 1920, "fps": 30, "fit": "contain", "ffmpegPath": "" }`（`transitionSec` 已删：单条 `filter_complex` 里不做转场，段间直接 `concat`）。
+`default_config`：`{ "aspect": "9:16", "height": 1920, "fps": 30, "fit": "contain", "ffmpegPath": "", "timeoutSec": 120 }`（`transitionSec` 已删：单条 `filter_complex` 里不做转场，段间直接 `concat`）。
 `aspect=9:16, height=1920 → W=1080`；`aspect=16:9, height=1080 → W=1920`。
+校验（节点 config，`NodeFail::config` 非重试）：`height ∈ [16, 4320]`（默认 1920）、`fps ∈ [1, 120]`（默认 30）、`fit ∈ {contain, cover}`、`timeoutSec ∈ [1, 3600]`（默认 120，`DEFAULT_COMPOSE_TIMEOUT_SEC` / UI 输入框同范围 clamp）。
+
+**子进程墙钟上限（P8.44 rev64）**：`timeoutSec` 是 ffmpeg 子进程的墙钟上限（`run_child_with_timeout`：10 ms `try_wait` 轮询，到点 `kill()` + `wait()`；stderr 落 `%TEMP%/musedesk-child-*.log` 读后删）。原因：音频分支的 `-af apad` 无界、`-shortest` 是唯一收尾，换一份不认 `-shortest` 的 ffmpeg 构建或卡死就会无限写盘。到点删 `out_tmp` 并报 `ffmpeg timed out after {secs}s and was killed (raise config.timeoutSec, max 3600, for a longer compose)`（非重试）；`kill()` 失败不吞——子进程其实已退出就取其状态，否则报 `cannot kill ffmpeg …` 而不阻塞在 `wait()`。限制：Windows 无进程组 kill，`ffmpegPath` 指向 `.cmd`/wrapper 时孙进程不连带终止。
 
 **不变形的唯一合法 filter（对照实验会断言字符串）**
 

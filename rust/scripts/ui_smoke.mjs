@@ -191,7 +191,7 @@ const FAKE_TAURI = String.raw`
     { kind: "bot_pool", label: "Bot 池（扇出）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { botIds: [] } },
     { kind: "group_chat", label: "Bot 群聊（圆桌）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }, { name: "transcript", ty: "json" }], executable: true, defaultConfig: { botIds: [], mode: "round_robin", leadBotId: "", deciderBotId: "", reviewerBotId: "", reworkFrom: "", maxReworks: 3, maxTurns: 12, delegateBotIds: [] } },
     { kind: "video_generate", label: "视频生成（站点任务）", inputs: [{ name: "prompt", ty: "text" }, { name: "firstFrame", ty: "text" }, { name: "refImages", ty: "json" }, { name: "context", ty: "text" }], outputs: [{ name: "video", ty: "json" }, { name: "file", ty: "text" }], executable: true, defaultConfig: { botId: "", model: "", durationSec: 8, aspect: "9:16", prompt: "", timeoutSec: 600, pollMs: 3000, busyRetries: 3, maxRefImages: 3 } },
-    { kind: "video_compose", label: "视频合成（ffmpeg）", inputs: [{ name: "clips", ty: "json" }, { name: "audio", ty: "text" }], outputs: [{ name: "video", ty: "json" }, { name: "file", ty: "text" }], executable: true, defaultConfig: { aspect: "9:16", height: 1920, fps: 30, fit: "contain", ffmpegPath: "" } },
+    { kind: "video_compose", label: "视频合成（ffmpeg）", inputs: [{ name: "clips", ty: "json" }, { name: "audio", ty: "text" }], outputs: [{ name: "video", ty: "json" }, { name: "file", ty: "text" }], executable: true, defaultConfig: { aspect: "9:16", height: 1920, fps: 30, fit: "contain", ffmpegPath: "", timeoutSec: 120 } },
     { kind: "merge_concat", label: "合并·拼接", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: {} },
     { kind: "merge_vote", label: "合并·投票", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: {} },
     { kind: "merge_judge", label: "合并·评审", inputs: [{ name: "candidates", ty: "json" }, { name: "criteria", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { criteria: "" } },
@@ -1016,9 +1016,9 @@ const TEST_SRC = String.raw`
   const cGraph = lastGraph();
   const cNode = cGraph && cGraph.nodes.find((n) => n.id === "compose");
   ok("P8.36: add video_compose → node id compose / type / title", !!cNode && cNode.type === "video_compose" && cNode.title === "视频合成（ffmpeg）", JSON.stringify(cNode));
-  ok("P8.36: video_compose keeps the catalog defaults", !!cNode && cNode.config.aspect === "9:16" && cNode.config.height === 1920 && cNode.config.fps === 30 && cNode.config.fit === "contain" && cNode.config.ffmpegPath === "", JSON.stringify(cNode && cNode.config));
+  ok("P8.36: video_compose keeps the catalog defaults", !!cNode && cNode.config.aspect === "9:16" && cNode.config.height === 1920 && cNode.config.fps === 30 && cNode.config.fit === "contain" && cNode.config.ffmpegPath === "" && cNode.config.timeoutSec === 120, JSON.stringify(cNode && cNode.config));
   ok("P8.36: compose inspector row shown, video row hidden", !$("ins-compose-row").classList.contains("hidden") && $("ins-video-row").classList.contains("hidden"), $("ins-compose-row").className + " / " + $("ins-video-row").className);
-  ok("P8.36: compose fields filled from config", $("ins-compose-aspect").value === "9:16" && $("ins-compose-height").value === "1920" && $("ins-compose-fps").value === "30" && $("ins-compose-fit").value === "contain" && $("ins-compose-ffmpeg").value === "", [$("ins-compose-aspect").value, $("ins-compose-height").value, $("ins-compose-fps").value, $("ins-compose-fit").value].join("/"));
+  ok("P8.36: compose fields filled from config", $("ins-compose-aspect").value === "9:16" && $("ins-compose-height").value === "1920" && $("ins-compose-fps").value === "30" && $("ins-compose-fit").value === "contain" && $("ins-compose-ffmpeg").value === "" && $("ins-compose-timeout").value === "120", [$("ins-compose-aspect").value, $("ins-compose-height").value, $("ins-compose-fps").value, $("ins-compose-fit").value, $("ins-compose-timeout").value].join("/"));
   ok("P8.36: compose card meta shows fit + height + fps", (() => { const t = document.querySelector('.node-card[data-node-id="compose"] .node-meta').textContent; return t.indexOf("contain") >= 0 && t.indexOf("1920p") >= 0 && t.indexOf("30fps") >= 0; })(), document.querySelector('.node-card[data-node-id="compose"] .node-meta').textContent);
   $("ins-compose-aspect").value = "16:9";
   $("ins-compose-aspect").dispatchEvent(new Event("change"));
@@ -1043,10 +1043,19 @@ const TEST_SRC = String.raw`
   $("ins-compose-ffmpeg").value = "  /opt/ffmpeg  ";
   $("ins-compose-ffmpeg").dispatchEvent(new Event("input"));
   ok("P8.36: ffmpegPath is trimmed into config", JSON.parse($("ins-config").value).ffmpegPath === "/opt/ffmpeg", $("ins-config").value);
+  $("ins-compose-timeout").value = "0";
+  $("ins-compose-timeout").dispatchEvent(new Event("input"));
+  ok("P8.44: compose timeoutSec clamps up to 1", JSON.parse($("ins-config").value).timeoutSec === 1, $("ins-config").value);
+  $("ins-compose-timeout").value = "99999";
+  $("ins-compose-timeout").dispatchEvent(new Event("input"));
+  ok("P8.44: compose timeoutSec clamps down to 3600", JSON.parse($("ins-config").value).timeoutSec === 3600, $("ins-config").value);
+  $("ins-compose-timeout").value = "90";
+  $("ins-compose-timeout").dispatchEvent(new Event("input"));
+  ok("P8.44: compose timeoutSec syncs config", JSON.parse($("ins-config").value).timeoutSec === 90, $("ins-config").value);
   $("ins-save").click();
   await sleep(150);
   const csaved = lastGraph().nodes.find((n) => n.id === "compose");
-  ok("P8.36: save persists every typed compose field", !!csaved && csaved.config.aspect === "16:9" && csaved.config.height === 1080 && csaved.config.fps === 24 && csaved.config.fit === "cover" && csaved.config.ffmpegPath === "/opt/ffmpeg", JSON.stringify(csaved && csaved.config));
+  ok("P8.36: save persists every typed compose field", !!csaved && csaved.config.aspect === "16:9" && csaved.config.height === 1080 && csaved.config.fps === 24 && csaved.config.fit === "cover" && csaved.config.ffmpegPath === "/opt/ffmpeg" && csaved.config.timeoutSec === 90, JSON.stringify(csaved && csaved.config));
 
   // ---- lay the cards out inside the visible canvas so elementFromPoint can hit the ports
   const placeCards = (map) => {

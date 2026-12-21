@@ -14,6 +14,8 @@
 //! - `ComposeConfig` + `compose_filter_graph` / `compose_args` — local ffmpeg composition that
 //!   never stretches a frame: `force_original_aspect_ratio=decrease` + `pad` (contain) or
 //!   `increase` + `crop` (cover).
+//! - `run_child_with_timeout` — the wall-clock cap (`config.timeoutSec`, default 120 s) around
+//!   the compose child: `-af apad` is unbounded, so a hung ffmpeg must be killed, not waited on.
 
 use musedesk_core::graph::fnv1a64;
 use musedesk_core::store::{atomic_write, Store};
@@ -46,6 +48,13 @@ pub const DOWNLOAD_RETRIES: u32 = 2;
 pub const COMPOSE_FITS: [&str; 2] = ["contain", "cover"];
 pub const DEFAULT_COMPOSE_HEIGHT: u32 = 1920;
 pub const DEFAULT_COMPOSE_FPS: u32 = 30;
+/// rev64: wall-clock cap for the ffmpeg child of `video_compose` (`config.timeoutSec`). The
+/// audio branch uses `-af apad`, an *unbounded* filter: `-shortest` is what ends it, so a build
+/// that does not honour `-shortest` there (or a stuck ffmpeg) would write frames until the disk
+/// fills. The cap is the backstop that does not depend on ffmpeg semantics.
+pub const DEFAULT_COMPOSE_TIMEOUT_SEC: u64 = 120;
+pub const MIN_COMPOSE_TIMEOUT_SEC: u64 = 1;
+pub const MAX_COMPOSE_TIMEOUT_SEC: u64 = 3600;
 
 // ---------------------------------------------------------------------------
 // task model
@@ -714,6 +723,8 @@ pub struct ComposeConfig {
     pub fps: u32,
     pub fit: String,
     pub ffmpeg_path: String,
+    /// Wall-clock cap for one ffmpeg run (`config.timeoutSec`, default 120 s).
+    pub timeout_sec: u64,
 }
 
 impl ComposeConfig {
@@ -739,12 +750,19 @@ impl ComposeConfig {
             ));
         }
         let ffmpeg_path = cfg_str(cfg, "ffmpegPath", "")?;
+        let timeout_sec = cfg_u64(cfg, "timeoutSec", DEFAULT_COMPOSE_TIMEOUT_SEC)?;
+        if timeout_sec < MIN_COMPOSE_TIMEOUT_SEC || timeout_sec > MAX_COMPOSE_TIMEOUT_SEC {
+            return Err(format!(
+                "config.timeoutSec must be within {MIN_COMPOSE_TIMEOUT_SEC}..={MAX_COMPOSE_TIMEOUT_SEC}, got {timeout_sec}"
+            ));
+        }
         Ok(Self {
             aspect,
             height: height as u32,
             fps: fps as u32,
             fit,
             ffmpeg_path,
+            timeout_sec,
         })
     }
 
@@ -864,6 +882,127 @@ pub fn compose_args(
     Ok(args)
 }
 
+/// How a child process ended when run under [`run_child_with_timeout`].
+#[derive(Debug)]
+pub enum ChildOutcome {
+    Exited {
+        status: std::process::ExitStatus,
+        stderr: Vec<u8>,
+    },
+    /// The deadline passed: the child was killed and reaped, `secs` is the cap that fired.
+    TimedOut { secs: u64, stderr: Vec<u8> },
+}
+
+/// Why [`run_child_with_timeout`] could not even get to an outcome. Each variant keeps its own
+/// message so the executor can name the failing step instead of calling everything "not found".
+#[derive(Debug)]
+pub enum ChildError {
+    /// `spawn` itself failed (no such program, not executable, ...).
+    Spawn(String),
+    /// the `%TEMP%` stderr log could not be created.
+    Log(String),
+    /// `kill()` at the deadline failed and the child did not exit on its own either.
+    Kill(String),
+    /// `try_wait` failed.
+    Wait(String),
+}
+
+/// Runs `cmd` to completion or until `timeout`, whichever comes first (`rev64`).
+///
+/// `Command::output()` waits forever, which is the wrong tool for the compose child: `-af apad`
+/// is an unbounded filter and `-shortest` is the only thing that ends it, so an ffmpeg that
+/// ignores `-shortest` (or just hangs) would write frames until the disk fills. This helper
+/// polls `try_wait` like the video poll loops do and `kill()` + `wait()`s at the deadline.
+/// A failing `kill()` is not swallowed: if the child actually exited in the meantime its status
+/// is taken (`Exited`), otherwise the call returns `ChildError::Kill` instead of blocking in
+/// `wait()` — the helper always returns.
+///
+/// stderr is captured into a temp file instead of a pipe: a pipe needs a draining thread, and
+/// an orphaned grandchild holding the write end would block that drain even after `kill`.
+/// stdout is discarded, stdin is null (ffmpeg would otherwise read the console).
+pub fn run_child_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<ChildOutcome, ChildError> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let log_path = std::env::temp_dir().join(format!(
+        "musedesk-child-{}-{}-{}.log",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+    let log = std::fs::File::create(&log_path).map_err(|e| {
+        ChildError::Log(format!(
+            "cannot create stderr log {}: {e}",
+            log_path.display()
+        ))
+    })?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&log_path);
+            return Err(ChildError::Spawn(e.to_string()));
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    match child.kill() {
+                        Ok(()) => {
+                            let _ = child.wait();
+                            break None;
+                        }
+                        Err(e) => {
+                            // the child may have exited between `try_wait` and `kill`: take
+                            // that status if so, otherwise report instead of blocking in wait()
+                            if let Ok(Some(status)) = child.try_wait() {
+                                break Some(status);
+                            }
+                            let _ = std::fs::remove_file(&log_path);
+                            return Err(ChildError::Kill(e.to_string()));
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&log_path);
+                return Err(ChildError::Wait(e.to_string()));
+            }
+        }
+    };
+    let mut stderr = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(&log_path) {
+        let _ = f.read_to_end(&mut stderr);
+    }
+    let _ = std::fs::remove_file(&log_path);
+    match status {
+        Some(status) => Ok(ChildOutcome::Exited { status, stderr }),
+        None => Ok(ChildOutcome::TimedOut {
+            secs: timeout.as_secs(),
+            stderr,
+        }),
+    }
+}
+
 /// Base64 for the `project_artifact_media` IPC reply (the desktop crate has no base64 dep; the
 /// runtime already carries one).
 pub fn b64_encode(bytes: &[u8]) -> String {
@@ -961,6 +1100,29 @@ mod tests {
         let joined = video_only.join(" ");
         assert!(!joined.contains("apad"), "{joined}");
         assert!(!joined.contains("-shortest"), "{joined}");
+    }
+
+    #[test]
+    fn compose_timeout_defaults_and_is_validated() {
+        let cfg = ComposeConfig::from_node(&serde_json::json!({})).unwrap();
+        assert_eq!(cfg.timeout_sec, DEFAULT_COMPOSE_TIMEOUT_SEC);
+        assert_eq!(cfg.timeout_sec, 120);
+        let cfg = ComposeConfig::from_node(&serde_json::json!({"timeoutSec": 30})).unwrap();
+        assert_eq!(cfg.timeout_sec, 30);
+        let too_small =
+            ComposeConfig::from_node(&serde_json::json!({"timeoutSec": 0})).unwrap_err();
+        assert!(too_small.contains("timeoutSec"), "{too_small}");
+        let too_big =
+            ComposeConfig::from_node(&serde_json::json!({"timeoutSec": 99999})).unwrap_err();
+        assert!(too_big.contains("timeoutSec"), "{too_big}");
+        // the palette default matches what `from_node` falls back to
+        let info = musedesk_core::catalog::node_catalog()
+            .into_iter()
+            .find(|k| k.kind == "video_compose")
+            .expect("video_compose is in the catalog");
+        assert_eq!(info.default_config["timeoutSec"], 120);
+        let from_defaults = ComposeConfig::from_node(&info.default_config).unwrap();
+        assert_eq!(from_defaults.timeout_sec, 120);
     }
 
     #[test]

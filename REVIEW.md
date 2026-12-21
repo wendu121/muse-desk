@@ -3,6 +3,7 @@
 <!-- rev: p8.41-ref-images rev2 -->
 <!-- rev: p8.42-video-compose-real-ffmpeg rev1 -->
 <!-- rev: p8.43-video-compose-apad rev1 -->
+<!-- rev: p8.44-video-compose-timeout rev1 -->
 <!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
@@ -3983,3 +3984,58 @@ if let Some(rv) = &reviewer_id {
 - **NOTE #1–#3 → 写进缺口不再动**：静音电平未断言、多音轨混合未验、「`-af` 若进 filter_complex 须移进图里」的前提未写注释（代码注释只写 `apad` 语义与 `-shortest` 作用）；**NOTE #4** 历史段不改。
 
 **修复后重测**（`verify-shell/`）：`rev63_cf_run.out` 已用修后脚本重跑，五条 CF 全 rc=101、恢复后 sha `3050a6bbecdc7ed2aec582a512efb271a37a978c66cda1c94d1a3de66c6f4fd1` 与备前一致；`rev63_p8v_real.out` 20 passed / rc=0（4.79 s，`tone1=2.020s`、`tone4=2.020s`）、`rev63_p8v_noenv.out` 20 passed / rc=0（2.54 s，带 skipped 行）、`rev63_cargo_ws.out` 220 passed / 14 段 / rc=0、`rev63_smoke.out` 336 passed / rc=0 均未受文档改动影响（生产/测试代码自 CF 重跑后无改动）。
+
+---
+
+## rev64：P8.44 `video_compose` 子进程墙钟上限（`timeoutSec`，默认 120 s）+ kill（第五十一轮，代码轮）审议
+
+- 审议者：独立只读 sub-agent `agent-b779e721-d610-4902-ac4d-9878331edd89`（全文留档 `verify-shell/rev64_review.md`）
+- 对象：`video.rs`（993 → 1142，`c526eaa7…`）、`executor.rs`（`f764af46…`）、`catalog.rs`（`1c7e364a…`）、`tests/p8_video.rs`（1607 → 1716，`4c5d4dd3…`）、`VERIFICATION.md` rev64 节、`rust/README.md` 第 51 轮段、`verify-shell/rev64_*`、`dist/` 三件
+- 结论：**PASS WITH NOTES**（高 0 / 中 1 / 低 8 / NOTE 5）
+
+### 发现
+
+#### 高
+无
+
+#### 中
+1. **默认 120 s 上限与实际片长无关，长拼接在慢机上会被误杀，且判成不可重试的 config 错误，UI 也没有 timeoutSec 输入框** — `video.rs:55` / `executor.rs:2582`（`NodeFail::config`）/ `app.js:1499-1506,2293-2299`（compose 检查器只有 aspect/height/fps/fit/ffmpegPath）/ `DESIGN-video.md:92`（仍写旧 `default_config`）。建议：检查器补 1..=3600 数值框、同步设计文档、错误文案写清可调大 `config.timeoutSec`。
+
+#### 低
+1. 留档数字与日志不一致：`rust/README.md:1885` 同段里既有 `1.043927s`（旧）又有 `1.0221374s`；`VERIFICATION.md` 写 CF1「4.33 s」而日志是 `4.34s`。
+2. `rev64_p8v_noenv.out` 里没有 skipped 行（未加 `--nocapture`，passing 测试的 `eprintln!` 被吞）——文档「带 skipped 行」失实。
+3. `VERIFICATION.md` 第 2818 行（catalog bullet）行尾是裸 LF。
+4. `ChildError::Spawn` 混装「日志创建失败」与「spawn 失败」，执行器一律报 `ffmpeg not found`。
+5. 超时分支 `let _ = child.kill(); let _ = child.wait();`：kill 失败后 `wait()` 仍无限阻塞、失败被静默。
+6. 测试时序余量偏窄（`ping -n 3` ≈ 2 s 对 1 s 上限只留 ~1 s），且留下 `%TEMP%\musedesk-p8v-compose-timeout-bin-<pid>` 目录（核对时已有 19 个）。
+7. `ChildError` 的 `Display` impl 无调用方。
+8. 文档行号区间 `:887-907` 略偏（`ChildError` 到 901、`Display` 到 910）。
+
+#### NOTE
+1. `TimedOut { secs }` 是配置的上限秒数而非实际耗时（<1 s 入参会显示 `after 0s`）。
+2. 到点竞态：`Ok(Some)` 优先于超时判断，窗口微秒级，不构成问题。
+3. 临时文件方案正确：四条路径后 `%TEMP%` 无 `musedesk-child-*` 残留；读 log 不截断。
+4. 旧 `output()` 的 stdout 无人依赖；生产 `Command::new` 只剩 `executor.rs:2555` 一处。
+5. 孤儿孙进程（`.cmd` 包装层）限制已记录；`stdin(null)` 对 `-y` 无副作用；命名与既有风格一致。
+
+### 结论
+**PASS WITH NOTES。** 实现、错误映射、配置校验、常开 kill 测试与文档主体扎实，哈希/行号/日志/CF/计数/dist 逐条核对一致；中 #1（固定上限误杀面 + 面板缺字段 + 设计文档未同步）与低 #1–#6 处置后重跑，低 #7–#8 已修；无阻断问题。
+
+### 审议后修复（rev64）
+
+- **中 #1（固定 120 s 与片长无关 / 非重试 config 错误 / 无面板字段 / 设计文档未同步）→ 已修（默认值保持 120）**：
+  - 错误文案改为 `video_compose {id}: ffmpeg timed out after {secs}s and was killed (raise config.timeoutSec, max 3600, for a longer compose): {tail}`（`executor.rs:2590`），直接指明调大哪个键；保持 `NodeFail::config`（超时通常是确定性失败，重试只会把同样的等待再做一遍、还可能循环）。
+  - UI 面板：`index.html:252` 加 `ins-compose-timeout`（`1–3600，默认 120；到点 kill`）；`app.js:1506` 回填、`:2301` 监听 `clampCfgNum(..., "timeoutSec", 1, 3600)`；`ui_smoke.mjs` mock `defaultConfig` 加 `timeoutSec: 120`、`:1021` 补回填断言、`:1046-1054` 三条 clamp/sync 断言、保存断言含 `timeoutSec === 90`。
+  - `DESIGN-video.md`：`default_config` 补 `"timeoutSec": 120`，补校验范围（`height/fps/fit/timeoutSec`）与「子进程墙钟上限（P8.44 rev64）」段（机制、超时文案、`kill()` 失败处理、Windows 无进程组 kill 限制）。
+  - 缺口段写明：固定上限与片长无关，极长拼接在慢机上可能被 120 s 误杀（非重试，文案已提示调大；上限 3600；面板已可填）。
+- **低 #1（README 旧数字 / CF1 秒数）→ 已改**：README 第 51 轮段整段重写为最终数字（`[real-ffmpeg timeout] killed after 1.0417427s` 等）；VERIFICATION 的 CF1 改为重跑后的 `6.33 s`。
+- **低 #2（noenv 无 skipped 行）→ 已修**：`rev64_p8v_noenv.out` 用 `-- --nocapture` 重生成，日志含 `skipped: MUSEDESK_TEST_FFMPEG is not set (real-ffmpeg compose is opt-in)` 与 `[compose-timeout] killed at 1.1261729s`，21 passed / rc=0。
+- **低 #3（裸 LF 行）→ 已修**：rev64 节整节以 CRLF 重写；全文 `bare-lf 0`。
+- **低 #4（Spawn 混装日志失败）→ 已修**：`ChildError` 加 `Log(String)` 变体（`video.rs:899-908`），executor 映射为 `cannot capture ffmpeg stderr: {m}`（`:2574-2576`）。
+- **低 #5（kill 失败后阻塞 wait）→ 已修**：deadline 分支 `match child.kill()`：`Ok(())` → `wait()` 后 `TimedOut`；`Err(e)` → 先 `try_wait()`（竞态中其实已退出就取 `Exited` 状态），否则返回 `ChildError::Kill(e)`（`video.rs` `:965-981`），executor 映射为 `cannot kill ffmpeg ({ffmpeg}) at the {timeoutSec}s cap: {m}`（`:2577-2580`）——保证必返回、不再静默。
+- **低 #6（时序余量 / `%TEMP%` 残留）→ 已修**：`hanging_ffmpeg` 改为 `ping -n 4` / `sleep 3`（约 3 s，两侧各留 ~2 s 余量）；等待改为 `sleep(4000)`（`:1284`）；测试末尾 `remove_dir_all(&bin_dir)`（`:1290`）。
+- **低 #7（无用 Display）→ 已修**：删掉 `ChildError` 的 `Display` impl，各变体自带消息由 executor 按变体映射。
+- **低 #8（行号区间）→ 已改**：文档写 `ChildOutcome :887-894`、`ChildError :899-908`、`run_child_with_timeout :923`。
+- **NOTE 1–5 → 不改/已记录**：`secs` 语义在 `ChildOutcome::TimedOut` 注释写明是「the cap that fired」；竞态由新 `try_wait` 兜底；`%TEMP%` 清理与 stdout 无依赖已由复审实测核过；孙进程限制写进 DESIGN 与缺口。
+
+**修复后重测**（`verify-shell/`，全部重跑）：`rev64_kill.out` 1 passed / rc=0（5.12 s，`killed at 1.0880498s`）；`rev64_p8v_real.out` 21 passed / rc=0（5.33 s，含 `[real-ffmpeg timeout] killed after 1.0417427s`、`[compose-timeout] killed at 1.0806047s`）；`rev64_p8v_noenv.out` 21 passed / rc=0（5.22 s，带 skipped 行）；`rev64_cargo_ws.out` 222 passed / 14 段 / rc=0；`rev64_smoke.out` **339 passed** / rc=0（+3 条 P8.44 断言）；`rev64_cf.py` 重跑四条全 rc=101（CF1 `:1265`、CF2 `:1285`、CF3 `:1265` `after 0s`、CF4 `video.rs:1111`），`restored identical: True (ef6dcea2…, 8c076b01…)`；release 重建 **1m 29s / exit=0**，dist 三件：exe **8,562,176 B** `2c056005…`、README.txt 2,845 B `57996938…`、zip **2,742,526 B** `4e0c11ab…`（成员解压 sha 与散装全等）。最终源码哈希：`video.rs` 1155 行 `ef6dcea2…`、`executor.rs` 3467 行 `8c076b01…`、`tests/p8_video.rs` 1718 行 `04cae7e6…`、`catalog.rs` `1c7e364a…`、`app.js` `c660f5be…`、`index.html` `28c9f09a…`、`ui_smoke.mjs` `831c7b8f…`、`DESIGN-video.md` `3f07b6e4…`。

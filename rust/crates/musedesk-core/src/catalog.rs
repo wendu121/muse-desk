@@ -95,12 +95,14 @@ fn default_config(kind: NodeKind) -> Value {
         }),
         // P8.36: video_compose — `height` + `aspect` fix the output canvas; `fit` is
         // contain (letterbox, default) or cover (crop). Never a bare stretch.
+        // rev64: `timeoutSec` is the wall-clock cap for the ffmpeg child (kill at the cap).
         VideoCompose => json!({
             "aspect": "9:16",
             "height": 1920,
             "fps": 30,
             "fit": "contain",
             "ffmpegPath": "",
+            "timeoutSec": 120,
         }),
         MergeConcat => json!({}),
         MergeVote => json!({}),

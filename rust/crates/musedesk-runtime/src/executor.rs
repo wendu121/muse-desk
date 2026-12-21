@@ -21,9 +21,9 @@
 
 use crate::projects::role_salt;
 use crate::video::{
-    compose_args, mp4_dimensions, ref_images_from, ComposeConfig, VideoAction, VideoConfig,
-    VideoError, VideoReply, VideoStatus, VideoSubmit, VideoTask, VideoTaskStore,
-    MAX_BUSY_BACKOFF_MS,
+    compose_args, mp4_dimensions, ref_images_from, run_child_with_timeout, ChildError,
+    ChildOutcome, ComposeConfig, VideoAction, VideoConfig, VideoError, VideoReply, VideoStatus,
+    VideoSubmit, VideoTask, VideoTaskStore, MAX_BUSY_BACKOFF_MS,
 };
 use musedesk_core::contract::{parse_output_contract, OutputContract};
 use musedesk_core::domain::{Bot, Id, NodeKind, Project, ProjectEvent, ProjectStatus};
@@ -2548,29 +2548,55 @@ impl Executor {
         }
         let args = compose_args(&paths, audio_path.as_deref(), &out_tmp, &cfg)
             .map_err(|e| NodeFail::config(format!("video_compose {node_id}: {e}")))?;
-        let output = std::process::Command::new(&ffmpeg)
-            .args(&args)
-            .output()
-            .map_err(|e| {
-                NodeFail::config(format!(
-                    "video_compose {node_id}: ffmpeg not found ({ffmpeg}): {e}"
-                ))
-            })?;
-        if !output.status.success() {
-            let _ = std::fs::remove_file(&out_tmp);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: String = stderr
-                .chars()
+        // rev64: `-af apad` is unbounded and `-shortest` is the only thing that ends it, so the
+        // child runs under a wall-clock cap (`timeoutSec`, default 120 s): a hung ffmpeg (or a
+        // build that does not honour `-shortest` here) is killed instead of writing frames until
+        // the disk fills.
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.args(&args);
+        let tail = |bytes: &[u8]| -> String {
+            let text = String::from_utf8_lossy(bytes);
+            text.chars()
                 .rev()
                 .take(400)
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
-                .collect();
+                .collect::<String>()
+                .trim()
+                .to_string()
+        };
+        let outcome = run_child_with_timeout(&mut cmd, Duration::from_secs(cfg.timeout_sec))
+            .map_err(|e| match e {
+                ChildError::Spawn(m) => NodeFail::config(format!(
+                    "video_compose {node_id}: ffmpeg not found ({ffmpeg}): {m}"
+                )),
+                ChildError::Log(m) => NodeFail::config(format!(
+                    "video_compose {node_id}: cannot capture ffmpeg stderr: {m}"
+                )),
+                ChildError::Kill(m) => NodeFail::config(format!(
+                    "video_compose {node_id}: cannot kill ffmpeg ({ffmpeg}) at the {}s cap: {m}",
+                    cfg.timeout_sec
+                )),
+                ChildError::Wait(m) => NodeFail::config(format!(
+                    "video_compose {node_id}: cannot wait for ffmpeg ({ffmpeg}): {m}"
+                )),
+            })?;
+        let (status, stderr) = match outcome {
+            ChildOutcome::Exited { status, stderr } => (status, stderr),
+            ChildOutcome::TimedOut { secs, stderr } => {
+                let _ = std::fs::remove_file(&out_tmp);
+                return Err(NodeFail::config(format!(
+                    "video_compose {node_id}: ffmpeg timed out after {secs}s and was killed (raise config.timeoutSec, max 3600, for a longer compose): {}",
+                    tail(&stderr)
+                )));
+            }
+        };
+        if !status.success() {
+            let _ = std::fs::remove_file(&out_tmp);
             return Err(NodeFail::config(format!(
-                "video_compose {node_id}: ffmpeg exited with {}: {}",
-                output.status,
-                tail.trim()
+                "video_compose {node_id}: ffmpeg exited with {status}: {}",
+                tail(&stderr)
             )));
         }
         let bytes = std::fs::read(&out_tmp).map_err(|e| {
