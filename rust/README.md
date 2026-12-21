@@ -1848,6 +1848,37 @@ restored identical): G1 revert to the bare `sleep(poll_ms)` -> the test fails at
 (`rev60_cf_G2.out`). Not re-run on the live site (runtime-only logic; the live run never hit a
 download Io retry). `DESIGN-video.md` section 15, `VERIFICATION.md` round 46.
 
+Forty-seventh pass (P8.40 rev60 M4 — real-site `video_generate` re-verification on the rebuilt
+dist, docs only, no code change). The P8.40 release (`dist/MuseDesk/MuseDesk.exe`, 8,502,784 B
+sha256 `f04a3d20e0807c6b...`) was launched with the P8.37 recipe (`verify-shell/run_p840_real_launch.sh`;
+`accounts.json` backed up to `p840_real_accounts.backup.json` 902 B sha256 `6d7fcd6c4528783c...`
+and `activeAccountId` set to `acct-1a28888b5ad-0` muse-A; three stale `DevToolsActivePort` files
+removed first; main CDP port 64630, muse-A webview port 51076; probe `p840_probe.out` shows both
+accounts enabled and the muse.ai page ready with `ta=1 stop=0 lb=false bubbles=3`). Script
+`verify-shell/p840_real_video.mjs` -> `p840_real_video.out` (64 lines) + `p840_real_state.json`.
+Project `proj-1a297b50be8-0`: `vt-1cdc79c8 submitted (5s, 9:16)` / `processing 20%` at t+4.0 s
+(`stop=1 base=3 bubbles=3 ev=6`) -> `stop=0` at t+12.1 s -> `processing 40%` at t+16.1 s -> at
+t+96.3 s `stop=1` with the site reporting `processing 20%` again (progress went 40% -> 20%, a
+site-side wobble) -> `lb=true bubbles=4` with 60% / 65% at t+100.4 s -> `state=done attempt=1
+mdone=true` (`ev=15`, `lb=false`) at t+112.4 s; `tasks.json` completed, progress 100,
+`remoteId 6f761b71-bdae-4477-9ecc-6a53dd7cdd61`, `url blob:https://muse.ai/24cb5734-...`,
+`width 1280 height 720`, `warnings []`. Artifact `video-vt-1cdc79c8-1.mp4` 15,542,731 B (1.85x
+the 8 MiB cap) — this time the script itself hashed it: sha256
+`a4c83b9ab74528c45795bc1cb7838753d17dcd53fd3602707f8e335de9f1a07b` (closes the round-45 "sha
+not archived" note). Preview (`selectProject` + `openArtifact`): `<video src>` =
+`http://asset.localhost/C%3A%5C...%5Cvideo-vt-1cdc79c8-1.mp4`, `readyState: 4`, `videoWidth:
+1280`, `videoHeight: 720`, `duration: 10`, `err: null`, `previewUrl: null`, `stageAspect:
+"1280 / 720"`; muted `play()` -> `currentTime 2.460064`, `paused: false`; `fetch(src)` -> 200
+`video/mp4` 15,542,731 bytes; closing cleared `src`, `previewUrl` stayed null. So the rev60
+change does not break the live path — though the clamped download-retry branch itself was not
+triggered (`warnings []`, the download succeeded first try) and rests on the unit test +
+counterfactual only. Cleanup: only the launched `E:\...\dist\MuseDesk\MuseDesk.exe` (pid
+22764, started 16:25:21, from the live Get-CimInstance output, not archived) was stopped; the five `D:\Program Files\MuseDesk\MuseDesk.exe`
+processes are the original Electron app started by the user at 15:34 and were not touched;
+`accounts.json` restored byte-for-byte (`6d7fcd6c4528783c...`, active back to
+`acct-1a28888b60a-1`); throwaway project deleted (`workspace/projects` empty). No cargo /
+smoke re-run (no code change). `VERIFICATION.md` round 47.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site

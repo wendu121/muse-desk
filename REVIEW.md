@@ -1,5 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
-<!-- rev: p8.40-video-download-backoff rev1 -->
+<!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
@@ -3651,3 +3651,85 @@ if let Some(rv) = &reviewer_id {
 - 低 1（`DESIGN-video.md` §13 行号漂移）：rev60 在 `executor.rs:2308` 净增 4 行，§13 引用的 5 个下游函数行号各 +4 改正：`fail_video` `:2380`→`:2384`、`video_started` `:2411`→`:2415`、`cancel_remote_if_started` `:2418`→`:2422`、`dismiss_video_lightbox` `:2432`→`:2436`、`video_timeout` `:2444`→`:2448`（已 `grep -n "fn fail_video|fn video_started|fn cancel_remote_if_started|fn dismiss_video_lightbox|fn video_timeout"` 核对）。
 - 低 2（`DESIGN-video.md` §15 归属）：改为「与已有的 submit busy（P8.36 rev55）/ rev58 的 poll sleep 用同一个 deadline」。
 - NOTE 保留：新测试新代码侧 elapsed ≈ 1.0 s 对 3 s 阈值余量约 2 s（旧代码 10.05 s / G2 8.05 s 判别无问题）；`restored identical: True` 为脚本 stdout 未落盘，但本次独立复核 bak 与现行 `executor.rs` sha256 同为 `028d858c20f59e8d1b117a7ea462404547fa7e28d70133ecf66830a0cebdedb4`；三条历史「仍挂起」bullet 保留已修项并括注「第四十六轮已修」，与仓库既有写法一致。
+
+## rev60 M4：P8.40 真站 `video_generate` 复验（第四十七轮，文档轮）审议
+
+独立审议者：general-purpose sub-agent（只读，未改仓库任何文件；留档 `verify-shell/rev60_m4_review.md`）。审议对象：工作区未提交 diff（`VERIFICATION.md` +34/−1、`rust/README.md` +31；无代码改动）。
+
+**范围**
+- HEAD：`f377957576baba753283fc6ccf4af32ba281477c`（`2026-12-21 16:17:29 +0800`，「P8.40: clamp the video download retry sleep to the generation deadline (rev60)」）
+- `git status --porcelain`：`M VERIFICATION.md`、`M rust/README.md`（仅两个 md，无 `Cargo.toml` / `Cargo.lock` / 源码改动）
+- `git diff --stat`：`VERIFICATION.md | 34 +++++++++++++++++++++++++++++++++-`、`rust/README.md | 31 +++++++++++++++++++++++++++++++`，`2 files changed, 64 insertions(+), 1 deletion(-)`
+- `git diff --check`：无输出，rc=0（干净）
+- 只读审查：未改动仓库任何文件；除本报告外未写任何文件
+
+| # | 严重度（高/中/低/NOTE） | 位置 | 发现 | 证据 |
+|---|---|---|---|---|
+| 1 | NOTE | `VERIFICATION.md:2552` | 「main CDP 端口 64630、muse-A 窗 51076（`DevToolsActivePort` 首行；未另行留档命令行）」——端口可从磁盘现存的 `DevToolsActivePort` 首行复核，与文档一致（mtime 16:25:22 / 16:25:24，与 16:25:21 起壳吻合）；「未留档命令行」自注成立（`run_p840_real_launch.sh` 无端口，脚本取 `process.argv[2]/[3]`） | `%LOCALAPPDATA%\com.musedesk.rust\EBWebView\DevToolsActivePort` = `64630\n/devtools/browser/2a54cf8b-…`；`%APPDATA%\com.musedesk.rust\accounts\acct-1a28888b5ad-0\EBWebView\DevToolsActivePort` = `51076\n/devtools/browser/317a53b4-…` |
+| 2 | 低 | `VERIFICATION.md:2568`、`rust/README.md:1875-1876` | 被杀 PID `22764`/`16:25:21` 无落盘留档（只有现场 `Get-CimInstance` 输出；文档未标注「未落盘」，第四十五轮同类信息是明确自注的）。旁证齐全：现无 `E:\*` 的 MuseDesk.exe 进程，`D:\Program Files\MuseDesk\MuseDesk.exe` 恰 5 个进程、CreationDate 15:34:20–15:34:22（与「用户 15:34 起」一致，未被误杀），且 16:25:21 起壳与两份 `DevToolsActivePort` mtime 一致 | `Get-CimInstance Win32_Process -Filter "Name='MuseDesk.exe'"` → 仅 5 行 `D:\Program Files\MuseDesk\MuseDesk.exe`（pid 7416/2120/13388/13236/2936，15:34:20–22） |
+| 3 | NOTE | `VERIFICATION.md:2552`（引 `p840_probe.out`） | 探针第 1 行 `"active":null` 未引但存在：探针读 `s.settings.activeAccountId`，而 `get_state` 的键在顶层（`keys:["accounts","activeAccountId","hibernated","maxActiveAccounts"]`），故恒为 null——探针写法问题，不是 accounts.json 未改。文档未据此下结论，`activeAccountId=acct-1a28888b5ad-0` 的事实由 `tasks.json` 的 `accountId`/`botId` 佐证 | `p840_probe.out:1` 全文；`p840_real_video.out:59` `"accountId":"acct-1a28888b5ad-0","botId":"bot-1a288fa020f-0"` |
+| 4 | NOTE | `VERIFICATION.md:2561` | 「等 `loadedmetadata` 最多 20 s」措辞与脚本略偏：脚本没有监听 `loadedmetadata`，而是轮询 `readyState>=1 && videoWidth>0`（上限 20 s）。结果 `readyState:4 / videoWidth:1280` 不受影响 | `p840_real_video.mjs:133` `while (Date.now() - t0 < 20000 && !(v.readyState >= 1 && v.videoWidth > 0)) await sleep(200);` |
+| 5 | 低 | `VERIFICATION.md:2558`、`rust/README.md:1866-1868` | sha256 这次确实落盘（`p840_real_state.json:33`），但成片已随测试项目删除（`workspace/projects` 现为空），该 sha 事后**无法再复核**；文档措辞克制（只说「脚本内算 + 落 state json / 补第四十五轮 sha 无留档来源那条」），未把它们说成可复核——可接受，但读者容易把「有留档」当「可复核」 | `p840_real_state.json:33`；`os.listdir(%APPDATA%\com.musedesk.rust\workspace\projects)` → `[]` |
+| 6 | NOTE | `p840_real_video.out:59`（文档引 `tasks.json` 未提） | `tasks.json` 的 `createdAt`/`updatedAt`/`completedAt` 三值相同，全等于 `1797841554421`（08:25:54.421Z，即建项目时刻），而任务实际 t+112.4 s（08:27:46）才 completed、artifact `modifiedMs 1797841664424`（08:27:44.424Z）——时间戳字段没随状态推进刷新。属观察，文档未引用这三字段，本轮结论不受影响 | `p840_real_video.out:59` vs `:60`；`createdAt 1797841554421` = 2026-12-21 08:25:54.421 UTC |
+| 7 | 低 | `VERIFICATION.md:2545` | 第四十六轮缺口 bullet 末尾括注通顺、指向明确（「第四十七轮已补验：…；那次下载仍是一次成功，Io 重试分支本身仍只有单测 + 对照实验」），但前句以「。」收尾后再接粗体括注，句读略生硬；信息本身没夸大成「已覆盖 Io 重试」 | `git diff` 该行；`VERIFICATION.md:2545` 全文 |
+| 8 | NOTE | `VERIFICATION.md:2556` / `:2559` / `:2576` | 本轮没有重复第四十五轮的「`lb` false→true 成因未采 eval 回显、属推断」注记，但正文只列 `stop=1 / lb=true / bubbles=4 / lb=false` 数值，未对 `lb` 翻转做任何成因归因；`video_eval_raw` 抢焦点也没写成实测 → 不构成「把推断写实测」。「站点侧进度 40%→20%」判为站点侧，取自 `evTail` 里站点脚本抓的 `processing NN%` 文本（非站点 API 直读），措辞已限「记录备查，不是应用缺陷」 | `p840_real_video.out:48-49` `stop=1 … ev=8` + evTail 末条 `processing 20%`；`:50-51` `lb=true bubbles=4 ev=10`；`:56-57` `lb=false ev=15` |
+| 9 | 低 | `VERIFICATION.md:2556`、`rust/README.md:1862` | t+100.4 s 那行 `p840_real_video.out:50` 是 `stop=0`（t+96.3 s 的 `stop=1` 已回落），文档只写了 `lb=true bubbles=4` + 60%/65%，省略了 `stop` 的回落（省略非错，时间线未失真） | `p840_real_video.out:48` `stop=1` → `:50` `stop=0 lb=true bubbles=4` |
+| 10 | NOTE | `VERIFICATION.md:2550`、`rust/README.md:1852` | 文档写 `dist/MuseDesk/MuseDesk.exe`，实为**仓库外** `E:/第二电脑/Muse desk/dist/MuseDesk/MuseDesk.exe`（沿用第四十二～四十六轮写法，收尾行 `:2568` 写了完整路径）。现场复核：8,502,784 B、sha256 `f04a3d20e0807c6b0e2a0d8e3773963163d7784a0820476bd0142c349b7d683f`、mtime 16:21（HEAD 提交 16:17:29 之后 → 与「P8.40 重建的 release」吻合） | 文件属性 + `hashlib.sha256` 实测；`git log -1 f377957 --date=iso` |
+
+## 核查通过（要点）
+
+**1. 时间线 / 数字与留档逐条对齐（全部命中 `p840_real_video.out`，64 行，`wc -l` = 64）**
+
+| 文档 | 留档 |
+|---|---|
+| 08:25:54（UTC）建项目 | `:1` `08:25:54 created: {"pid":"proj-1a297b50be8-0"}`；`tasks.json` `createdAt 1797841554421` → 实算 `2026-12-21 08:25:54.421Z` ✓（脚本用 `toISOString().slice(11,19)`，确为 UTC，标注「（UTC）」正确；本地钟 16:25:54 与 `DevToolsActivePort` mtime 16:25:22 一致） |
+| t+4.0 s `node.dispatched` / `vt-1cdc79c8 submitted (5s, 9:16)` / `processing 20%`、`stop=1 base=3 bubbles=3 ev=6` | `:2` `t+4.0s … stop=1 lb=false base=3 bubbles=3 ev=6`；`:3` evTail 三条逐字 ✓ |
+| t+12.1 s `stop=0` | `:6` `t+12.1s … stop=0 … ev=6` ✓ |
+| t+16.1 s `processing 40%`（`ev=7`） | `:8` `ev=7`；`:9` 末条 `processing 40%` ✓ |
+| t+96.3 s `stop=1`（`ev=8`，evTail 末条 `processing 20%`，40%→20% 回退） | `:48` `t+96.3s … stop=1 … ev=8`；`:49` 尾三条 `20% / 40% / 20%` ✓ |
+| t+100.4 s `lb=true bubbles=4`、60% / 65%（`ev=10`） | `:50` `t+100.4s … lb=true base=3 bubbles=4 ev=10`；`:51` 末两条 `60% / 65%` ✓ |
+| t+112.4 s `state=done attempt=1 mdone=true`（`ev=15`，`lb=false`）、尾事件 completed / node.completed / project.completed | `:56` `t+112.4s state=done attempt=1 mdone=true stop=0 lb=false base=3 bubbles=4 ev=15`；`:57` 三条逐字 ✓；`:58` `FINAL state=done error=null mdone=true` ✓ |
+| `tasks.json`：`completed` / `progress:100` / `remoteId 6f761b71-bdae-4477-9ecc-6a53dd7cdd61` / `url blob:https://muse.ai/24cb5734-…` / `file video-vt-1cdc79c8-1.mp4` / `width:1280 height:720 durationMs:0 error:null warnings:[]` | `:59` 逐字段吻合（完整 url `blob:https://muse.ai/24cb5734-49b0-4147-9ccd-0471a1fcef76`，文档用 `…` 截断）✓ |
+| `project_artifacts` `[{name:…, bytes:15542731}]`；磁盘 15,542,731 B；脚本内 sha256 `a4c83b9a…a07b`（落 `p840_real_state.json`） | `:60`、`:61`、`:62`；`p840_real_state.json:6` `bytes 15542731`、`:33` `sha256 "a4c83b9ab74528c45795bc1cb7838753d17dcd53fd3602707f8e335de9f1a07b"` ✓（state json 里**有** sha，文档「落 p840_real_state.json」成立） |
+| `> 8 MiB（≈ 1.85 倍）` | 15542731 / 8388608 = **1.85284** ✓（README 写 `1.85x`，同） |
+| 预览 `src` = `http://asset.localhost/C%3A%5C…%5Cvideo-vt-1cdc79c8-1.mp4`、`readyState:4`、`networkState:1`、`videoWidth:1280`、`videoHeight:720`、`duration:10`、`err:null`、`previewUrl:null`、`stageAspect:"1280 / 720"`、`hidden:false` | `:63` meta 字段逐一吻合（百分号编码串逐字符比对一致）✓；`state.json:8-20` 同 |
+| 静音 `play()` 2.5 s：`ok:true`、`currentTime:2.460064`、`paused:false`、`readyState:4` | `:63` played ✓（脚本 `currentTime=0`→`play()`→`sleep(2500)` 再读，`p840_real_video.mjs:144-148`） |
+| `fetch(src)`：200、`content-type: video/mp4`、`content-length: 15542731`、实读 15,542,731 字节 | `:63` full `{"status":200,"ct":"video/mp4","len":"15542731","bytes":15542731}` ✓ |
+| 关预览：`hidden:true`、`<video>` 的 `src` 属性 `null`、`wb.previewUrl` 仍 `null` | `:64` `closed: {"hidden":true,"src":null,"previewUrl":null}`；脚本 `:166` 取 `v.getAttribute("src")`，文档写「`src` 属性」措辞准确 ✓ |
+| 环境引用：`accounts ["acct-1a28888b5ad-0:muse-A:on","acct-1a28888b60a-1:muse-B:on"]`、页 `https://muse.ai/`、`聊天 — wendy`、`ta=1 stop=0 lb=false bubbles=3 ready=complete` | `p840_probe.out:1-2` 逐字吻合 ✓ |
+| 项目配置：`input_text` 提示词、bot `bot-1a288fa020f-0`、`durationSec 5`、`aspect 9:16`、`timeoutSec 300`、`pollMs 1500`、`busyRetries 3` | `p840_real_video.mjs:36-46` 配置逐项吻合 ✓（提示词文本与 `:59` `prompt` 一致） |
+
+**2. 「推断 vs 实测」**
+- rev60 的 download Io 重试钳制分支**本轮未触发**，文档三处明写且互相一致：`VERIFICATION.md:2557`「（`warnings` 空 → 下载一次成功，rev60 的 Io 重试分支本轮没被真站触发）」、`:2575`「**仍未被真站触发**（本轮 `warnings: []`、下载一次成功）—— 只有 `p8_video` 单测 + G1 / G2 对照；要真站触发得构造 CDN 下载失败，未做」、`rust/README.md:1873-1875`「clamped download-retry branch itself was not triggered … rests on the unit test + counterfactual only」。没有把 rev60 改动写成「真站已验」。
+- `stop=1` / `lb=true` / `lb=false` 只作数值记录，未写成因；未出现「eval 回显」类实测声称（上一轮 `VERIFICATION.md:2500` 的「成因没采 eval 回显、属推断」本轮正文未越界）。
+- 结论句克制：「rev60 的改动没有破坏真站链路」（`:2574`），未升级为「rev60 已真站验证」。
+- 「08:25:54（UTC）」「站点侧观察（记录备查，不是应用缺陷）」两处限定与留档一致。
+
+**3. 可复核项**
+- exe：`E:/第二电脑/Muse desk/dist/MuseDesk/MuseDesk.exe` 实测 **8,502,784 B**、sha256 `f04a3d20e0807c6b0e2a0d8e3773963163d7784a0820476bd0142c349b7d683f`，文档前缀 `f04a3d20e0807c6b…`（`VERIFICATION.md:2550`/`:2545`）与 README `f04a3d20e0807c6b...`（`:1853`）均正确；mtime 16:21 晚于 HEAD 16:17:29，与「P8.40 重建」自洽。
+- 端口 64630 / 51076：见上表 #1，从现存两份 `DevToolsActivePort` 首行核实一致。
+- `p840_probe.out` 两行全文与文档引文一致（仅未引 `"active":null`，见 #3）。
+- `p840_real_accounts.backup.json`：**902 B**，sha256 `6d7fcd6c4528783cadea9e14eabb0a62dfe33d31aa86b27096a8967f9093fed9`，文档 `6d7fcd6c4528783c…` ✓；且与当前 `accounts.json` **逐字节相同**（`a==b True`）。
+- `run_p840_real_launch.sh`：确为 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox"` + 起 `E:/第二电脑/Muse desk/dist/MuseDesk/MuseDesk.exe` + `sleep 900`（与「按 P8.37 配方起壳」「保活任务停」一致；文档所说的「删三处旧 `DevToolsActivePort`」不在脚本内，属起壳前手工步骤，两份文档表述一致）。
+- `p840_real_video.mjs` 与文档描述流程一致：`create_project`→`project_start`→4 s 采样循环（`:88` `sleep(4000)`）→`ev.slice(-3)`（`:70`）→ `project_artifacts` → 脚本内 sha（`:118`）→ `selectProject`+`openArtifact`→20 s 等元数据（`:133`）→ 静音播放 2.5 s（`:144-148`）→ `fetch` → `closePreview`（`:166`）。
+
+**4. 残留清理**
+- `%APPDATA%\com.musedesk.rust\accounts.json`：现 **902 B**，sha256 `6d7fcd6c4528783cadea9e14eabb0a62dfe33d31aa86b27096a8967f9093fed9`，与备份逐字节相同；`settings.activeAccountId` = `acct-1a28888b60a-1`（muse-B）✓，账号两个 `acct-1a28888b5ad-0`(muse-A) / `acct-1a28888b60a-1`(muse-B) 均在。
+- `%APPDATA%\com.musedesk.rust\workspace\projects`：目录存在、内容 `[]`（测试项目已删）✓。
+- 进程：`Get-CimInstance Win32_Process -Filter "Name='MuseDesk.exe'"` 只读查看 → 仅 5 个 `D:\Program Files\MuseDesk\MuseDesk.exe`（pid 7416 / 2120 / 13388 / 13236 / 2936，CreationDate 2026-12-21 15:34:20–15:34:22），**无** `E:\...\dist\MuseDesk\MuseDesk.exe` 残留在跑；原 Electron 版未被触碰 ✓（与文档「5 个进程、用户 15:34 起、未动」逐项吻合）。
+
+**5. 文档措辞 / 结构**
+- 结构：第四十七轮段落在 `VERIFICATION.md:2548-2570`，随后新增 `### 未验证 / 已知缺口（P8.40 M4 复验后）`（`:2572-2578`，5 条）；与前几轮「轮次段 + 缺口段」顺序一致；第四十六轮缺口 bullet 括注（`:2545`）通顺、未夸大（见 #7）。
+- `rust/README.md` 的 `Forty-seventh pass`（`:1851-1880`）：与中文段数字/措辞逐项一致——8,502,784 B、sha 前缀、902 B 备份 sha 前缀、64630/51076、`p840_probe.out` 的 `ta=1 stop=0 lb=false bubbles=3`、**64 lines**、`proj-1a297b50be8-0`、`vt-1cdc79c8`、t+4.0/12.1/16.1/96.3/100.4/112.4 s、`ev=6/7/8/10/15`、`stop=1 base=3 bubbles=3`、`lb=true bubbles=4` 60%/65%、`lb=false`、`remoteId 6f761b71-…`、`url blob:https://muse.ai/24cb5734-...`、`width 1280 height 720`、`warnings []`、15,542,731 B（1.85x 8 MiB）、sha256 全串、预览 5 项、播放 `currentTime 2.460064`、fetch 200 `video/mp4` 15542731、关预览 `src` 清空 / `previewUrl` 仍 null、pid 22764 / 16:25:21、5 个 Electron 进程 15:34 未动、还原 sha 与 `acct-1a28888b60a-1`、项目已删、未重跑 cargo / smoke——无数字冲突，无超出中文段的额外断言（仅缺 `ready=complete` / `networkState 1` / `hidden:false` / `assetPath` 等次要项，属裁剪）。
+- `git diff --check` 干净（rc=0）；`git status --porcelain` 只有两个 md → `Cargo.toml` / `Cargo.lock` / 源码零改动成立；「无代码改动 → 无对照实验」「本轮未重跑 cargo / smoke」与仓库状态自洽（`VERIFICATION.md:2570`）。
+- `VERIFICATION.md:2570` 声称「本轮独立审议先落 `verify-shell/rev60_m4_review.md`，随后回填 `REVIEW.md`」——`REVIEW.md` 存在（859,414 B，末段 `### 审议后修复（rev60）` 属第四十六轮），回填路径可落。
+
+结论：PASS WITH NOTES
+
+修复建议（可选，均在留档/措辞层面，不影响本轮结论）：把 `VERIFICATION.md:2561` 的「等 `loadedmetadata` 最多 20 s」改成「轮询到 `readyState>=1 && videoWidth>0` 最多 20 s」，并在 `:2568` 顺带注明 pid `22764` 系取自现场 `Get-CimInstance` 输出、未另存留档（与第四十五轮 `:2514` 的自注写法对齐）。
+
+### 审议后修复（rev60 M4）
+
+- 低 1（`VERIFICATION.md` 第四十七轮收尾段 / `rust/README.md` `Forty-seventh pass`）：pid 22764 补注「取自现场 `Get-CimInstance Win32_Process` 输出、未落盘留档」（README 同步 `from the live Get-CimInstance output, not archived`）。
+- 低 2（`VERIFICATION.md` 预览段）：`等 loadedmetadata 最多 20 s` 改为 `轮询到 readyState>=1 && videoWidth>0 最多 20 s`（与 `p840_real_video.mjs:133` 实际循环一致）。
+- NOTE 保留：端口 64630 / 51076 可复核（两个 `DevToolsActivePort` 首行，mtime 16:25:22 / 16:25:24），命令行未落盘已自注；`p840_probe.out` 首行 `"active":null` 是探针读 `s.settings.activeAccountId` 而 `get_state` 把该键放在顶层的探针口径问题（active 由 `tasks.json` 的 `accountId` 佐证）；成片 sha 落 `p840_real_state.json` 但文件已随项目删除、事后不可复核（文档未称可复核）；`tasks.json` 的 `createdAt/updatedAt/completedAt` 同为 `1797841554421`（未刷新，文档未引）；第四十六轮缺口 bullet 末尾括注句读略生硬但指向明确；第四十七轮时间线只记 `stop/lb/bubbles` 数值、未做成因归因。

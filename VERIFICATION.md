@@ -2542,5 +2542,37 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 
 ### 未验证 / 已知缺口（P8.40 后）
 
-- 真站没再跑（纯 runtime 逻辑 + 离线 mock 驱动；真站 download 的 Io 重试路径在第四十五轮真站跑里没触发过 —— 那次下载一次成功）；桌面侧 `video_download` 自己的 120 s 超时不在本轮改动内。
+- 真站没再跑（纯 runtime 逻辑 + 离线 mock 驱动；真站 download 的 Io 重试路径在第四十五轮真站跑里没触发过 —— 那次下载一次成功）；桌面侧 `video_download` 自己的 120 s 超时不在本轮改动内。**（第四十七轮已补验：用 P8.40 重建的 dist（8,502,784 B sha256 `f04a3d20…`）真站跑通一次 `video_generate` 并在工作台预览解码播放，见第四十七轮；那次下载仍是一次成功，Io 重试分支本身仍只有单测 + 对照实验。）**
 - 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、`video_eval_raw` 仍 `activate_window` 抢焦点、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造、非 Windows 平台没跑。
+
+### 第四十七轮（P8.40 rev60 M4）：真壳 / 真站复验 —— 新 dist 真站跑一次 `video_generate` + 预览播放（无代码改动）
+
+补第四十六轮留下的「rev60 只跑了离线 mock，真壳 / 真站没复验」：用 P8.40 重建的 release（`dist/MuseDesk/MuseDesk.exe` 8,502,784 B sha256 `f04a3d20e0807c6b…`）按 P8.37 配方起壳，在真站 muse.ai 上跑通一次 `video_generate`（submit → 轮询 → 下载 → 预览解码播放）。
+
+**环境**：起壳前备份 `accounts.json`（`verify-shell/p840_real_accounts.backup.json`，902 B sha256 `6d7fcd6c4528783c…`）并把 `settings.activeAccountId` 临时改为 `acct-1a28888b5ad-0`（muse-A，bot `bot-1a288fa020f-0` real-bot-A）；删三处旧 `DevToolsActivePort` 后按 `verify-shell/run_p840_real_launch.sh` 起壳（`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox"`）；main CDP 端口 **64630**、muse-A 窗 **51076**（`DevToolsActivePort` 首行；未另行留档命令行）；探针 `verify-shell/p840_probe.out`：`accounts ["acct-1a28888b5ad-0:muse-A:on","acct-1a28888b60a-1:muse-B:on"]`、muse-A 页 `https://muse.ai/` `聊天 — wendy` `ta=1 stop=0 lb=false bubbles=3 ready=complete`。脚本 `verify-shell/p840_real_video.mjs`；留档 `p840_real_video.out`（64 行）、`p840_real_state.json`。
+
+**真站生成**（项目 `proj-1a297b50be8-0`：`input_text`「a paper boat drifting down a rain puddle at golden hour, cinematic」→ `video_generate`，bot real-bot-A、5 s、9:16、`timeoutSec 300`、`pollMs 1500`、`busyRetries 3`）：
+
+- 08:25:54（UTC）建项目；t+4.0 s `node.dispatched`、`vt-1cdc79c8 submitted (5s, 9:16)`、`processing 20%`（`stop=1` `base=3` `bubbles=3` `ev=6`）；t+12.1 s `stop=0`；t+16.1 s `processing 40%`（`ev=7`）；t+96.3 s `stop=1`（`ev=8`，`evTail` 末条 `processing 20%` —— 站点侧进度 40%→20% 回退了一次）；t+100.4 s `lb=true` `bubbles=4`，`processing 60%` / `65%`（`ev=10`）；t+112.4 s `state=done attempt=1 mdone=true`（`ev=15`，`lb=false`），事件尾 `vt-1cdc79c8 completed: video-vt-1cdc79c8-1.mp4`、`node.completed`、`project.completed`；
+- `tasks.json`：`status:"completed" progress:100 remoteId:"6f761b71-bdae-4477-9ecc-6a53dd7cdd61" url:"blob:https://muse.ai/24cb5734-…" file:"video-vt-1cdc79c8-1.mp4" width:1280 height:720 durationMs:0 error:null warnings:[]`（`warnings` 空 → 下载一次成功，rev60 的 Io 重试分支本轮没被真站触发）；
+- `project_artifacts`：`[{name:"video-vt-1cdc79c8-1.mp4", bytes:15542731}]`；磁盘 15,542,731 B，**脚本内**算 sha256 = `a4c83b9ab74528c45795bc1cb7838753d17dcd53fd3602707f8e335de9f1a07b`（落 `p840_real_state.json`，补第四十五轮「sha 无留档来源」那条）；> 8 MiB（≈ 1.85 倍）→ `assetPath` 分支；
+- 站点侧观察（记录备查，不是应用缺陷）：进度条在 t+96.3 s 报过一次 `processing 20%`（40%→20% 回退，随后 60% / 65%）；`durationSec 5` 回来 `duration: 10`；9:16 回来 1280×720。
+
+**工作台预览**（main webview：`selectProject("proj-1a297b50be8-0")` + `await openArtifact("video-vt-1cdc79c8-1.mp4")`，轮询到 `readyState>=1 && videoWidth>0` 最多 20 s）：
+
+- `meta`：`src` = `http://asset.localhost/C%3A%5CUsers%5Csfkj%5CAppData%5CRoaming%5Ccom.musedesk.rust%5Cworkspace%5Cprojects%5Cproj-1a297b50be8-0%5Cartifacts%5Cvideo-vt-1cdc79c8-1.mp4`，`readyState: 4`、`networkState: 1`、`videoWidth: 1280`、`videoHeight: 720`、`duration: 10`、`err: null`、`previewUrl: null`、`stageAspect: "1280 / 720"`、`hidden: false`；
+- 静音 `play()` 2.5 s：`ok: true`、`currentTime: 2.460064`、`paused: false`、`readyState: 4`；
+- 页面 `fetch(src)`：**200**、`content-type: video/mp4`、`content-length: 15542731`、实读 15,542,731 字节；
+- 关预览：`wb-preview` hidden、`<video>` 的 `src` 属性 `null`、`wb.previewUrl` 仍 `null`。
+
+**收尾**：只杀本轮起的 `E:\第二电脑\Muse desk\dist\MuseDesk\MuseDesk.exe`（`Get-CimInstance Win32_Process` 筛 `ExecutablePath -like 'E:\*'` → pid 22764，16:25:21 起；pid 取自现场 `Get-CimInstance Win32_Process` 输出、未落盘留档）；`D:\Program Files\MuseDesk\MuseDesk.exe` 5 个进程是**原 Electron 版** MuseDesk（用户 15:34 起），未动；保活任务停；`accounts.json` 按 `p840_real_accounts.backup.json` 字节还原（sha `6d7fcd6c4528783c…` 一致，`activeAccountId` 回 `acct-1a28888b60a-1` muse-B）；测试项目目录已删（`workspace/projects` 为空）。
+
+**无代码改动 → 无对照实验**（`## 对照实验` 的 G1 / G2 属第四十六轮）。本轮未重跑 cargo / smoke（源码未动）；文档改动 `VERIFICATION.md` / `rust/README.md`；本轮独立审议先落 `verify-shell/rev60_m4_review.md`，随后回填 `REVIEW.md`。
+
+### 未验证 / 已知缺口（P8.40 M4 复验后）
+
+- 第四十六轮「真壳 / 真站没复验」已补（新 dist 真站跑通一次：15,542,731 B 成片、`videoWidth 1280×720`、`readyState 4`、静音播放 2.46 s）；rev60 的改动没有破坏真站链路。
+- rev60 的 download Io 重试钳制分支**仍未被真站触发**（本轮 `warnings: []`、下载一次成功）—— 只有 `p8_video` 单测 + G1 / G2 对照；要真站触发得构造 CDN 下载失败，未做。
+- 站点侧观察：进度条 40%→20% 回退一次（t+96.3 s）；`durationSec 5` 回来 `duration: 10`；9:16 回来 1280×720。
+- 非 Windows 平台没跑（`convertFileSrc` 的 `asset://localhost/...` 形态 / `$APPDATA` 各自目录解析）。
+- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、`video_eval_raw` 仍 `activate_window` 抢焦点、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造。
