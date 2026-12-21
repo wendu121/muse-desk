@@ -1729,6 +1729,36 @@ Desktop tests 25 → 26 (`video_site::tests` 9, new `rev58_probe_and_cancel_repo
 1 / 1 / 1 / 1 / 1 / 2 / 3 red, restored identical. Docs: `DESIGN-video.md` §13,
 `VERIFICATION.md` round 42.
 
+Forty-third pass (P8.38 rev58 — M4 real-shell re-verification, docs only, no code change).
+The rev58 release (`dist/MuseDesk/MuseDesk.exe`) was launched with the P8.37 recipe
+(`run_in_background` launch script, `--remote-debugging-port=0 --no-sandbox`, activeAccountId
+temporarily set to muse-A) and ran `video_generate` on the live chat flow with muse-A
+(`bot-1a288fa020f-0`). On the idle chat page `HAS_PROMPT_SCRIPT` evaluated `true`,
+`cancel_script(null)` returned `{status:"not_running", remoteId:null}` (not `cancelled`) and
+`CLOSE_LIGHTBOX_SCRIPT` without a lightbox returned `{closed:false}`. A — cancel while generating
+(`proj-1a2970d0e07-0`, `timeoutSec 120`): `vt-732b6253 submitted (5s, 9:16)` → `processing 20%`
+with `stop=1` and no remote id → `project_cancel` → `cancelled` at 1.9 s (that sample still read `stop=1`; the post-terminal FINAL read at 05:22:28,
+about t+3.9 s, read `stop:0`), `base=2` / `bubbles=2` untouched, page stayed on
+`https://muse.ai/`. Per `video_started` a `Cancel` goes out without a remote id and the desktop
+arm runs `cancel_script`; the run logged no Cancel return value, so that call is inferred from the
+code path plus the DOM samples. B —
+timeout (`proj-1a2970dc057-1`, `timeoutSec 8`): attempt 1 `vt-fd711844` timed out with `stop=1`,
+`stop` sampled 0 at t+5.8 s (consistent with the cancel click); attempt 2 `vt-c6d3c23d` first replied `submit busy, retrying: the
+site is still generating the previous reply`, then submitted, reached `processing 40%`, timed out
+with `stop=0` (the cancel script's no-stop branch would answer `not_running`, mapped to a `Config`
+error and discarded by `let _ =`; the reply itself was not read this run), and the
+node failed → `project.failed` at 13.0 s; both task rows carry `remoteId:null`, page never changed
+(`base=2`, `ta=1`, `lb=false`). Site-side follow-up (`p838_m4_after.out`): about 1.5 minutes later
+the thread gained two video bubbles (`bubbles` 2 → 4) after three submissions (one cancelled, two
+timed out); the log only has the aggregate count, so "one per timed-out attempt, none for the
+cancelled one" is an inference, not a per-submission mapping — what the site does internally is
+undetermined, so this is not evidence that stop cannot cancel an accepted generation. What is
+confirmed is app-side: the `cancelled` / `failed` rows never claim those late bubbles, and the page
+never changed. Not observed this round: `CloseLightbox` /
+`video_eval_raw` with a lightbox actually open (neither run opened one), a submit-phase `stop=0`
+timeout on the real site, and the full success path on the live site (still only the rev56 116 s
+run). `VERIFICATION.md` round 43.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site

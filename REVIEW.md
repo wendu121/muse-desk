@@ -1,5 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
-<!-- rev: p8.38-video rev1 -->
+<!-- rev: p8.38-video rev2 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
 <!-- rev: p8.32-sidebar-filter-reorder -->
@@ -3481,3 +3481,41 @@ if let Some(rv) = &reviewer_id {
 - 数字更新：`p8_video` 15 → 18（三条新测试：poll sleep、cancel still sent without remote id、failure closes the lightbox）；`cargo test --offline` 重跑 `0 / 35 / 26 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 18 / 13`、EXIT=0（`verify-shell/rev58_cargo_test.out`）；对照脚本改 G1–G7 并重跑：**1 / 1 / 1 / 1 / 1 / 2 / 3 红**（G1 = `video_started` 回 `remote_id.is_some()` → `video_generate_cancel_still_sent_while_generating_without_remote_id`；G2 = `video_started` 恒 `true` → busy backoff；G3 = poll 尾 sleep 去钳制 → poll sleep，10.19 s；G4 = `fail_video` 去 dismiss → failure closes；G5 = 探针回退 → `rev58_probe_…`；G6 = cancel 回 `cancelled` → 2 红；G7 = `video_timeout` 去 dismiss → 3 红），备份重做 `video_site.rs` 27,003 B `a26d04aa…` / `executor.rs` 141,651 B `4a5fdd4f…`，跑前/跑后 diff sha `2103062ca83d82eb…d2cf849866`，每组 `restored identical: True`。
 - 文档同步：`VERIFICATION.md` 第四十二轮第 1–3 条、测试计数、`## 对照实验`（G1–G7、备份体量 / sha）、缺口段；`DESIGN-video.md` §12 陈旧断言 + §13 判据 / 行号；`rust/README.md` 新段（`Forty-second pass`、`video_started`、计数 18、G1–G7）。
 - 未动（NOTE 保留）：`video_eval_raw` 仍取 `account_turn_lock` 并 `activate_window`；download 重试 sleep 未钳制（不属本轮 6 条）；`p8_video` 时间断言余量 ~3 s；`not_running` 的 Cancel 回复被 `let _ =` 丢弃无影响；仍无真壳 / 真站复核。
+
+## rev58 M4：P8.38 真壳 / 真站复验（第四十三轮，文档轮）审议
+
+独立审议者：general-purpose sub-agent（只读，未改仓库任何文件；留档 `verify-shell/rev58_m4_review.md`）。审议对象：工作区未提交 diff（2 文件：`VERIFICATION.md`、`rust/README.md`，无代码改动），即 `VERIFICATION.md` 第四十三轮段 + 第四十二轮末尾括注、`rust/README.md` `Forty-third pass` 段；核对留档 `verify-shell/p838_probe0.out` / `p838_m4_cancel.out` / `p838_m4_timeout.out` / `p838_m4_after.out` / `p838_m4_state.json` / `p838_m4_state_b.json` / `p838m4_accounts.backup.json` / `p838_m4_cancel.mjs` / `p838_m4_timeout.mjs` / `p838_probe0.mjs` / `run_p838_launch.sh`，以及盘上 `accounts.json`、`workspace/projects`、两份 `DevToolsActivePort`、进程表。
+
+本轮只审文档改动，未改仓库内任何文件。核对了 `git status` / `git diff` / `git diff --check`、rev58 源码（`video_site.rs`、`executor.rs`、`bot_cmds.rs`）以及 `verify-shell/` 下全部留档：`p838_probe0.out`、`p838_m4_cancel.out`、`p838_m4_timeout.out`、`p838_m4_after.out`、`p838_m4_state(_b).json`、`p838m4_accounts.backup.json`、三个 `.mjs` 与 `run_p838_launch.sh`；并核了当前盘上的 `accounts.json` / `workspace/projects` / `DevToolsActivePort` / 进程表。
+
+结论是核心证据基本对得上：项目 / 任务 / 账号 / bot id、`durationSec 5` / `aspect 9:16` / `pollMs 1500` / `timeoutSec 120|8`、prompt、`progress 20|40`、`base=2` / `bubbles=2` / `bubbles:4`、after.out 的 6 个时刻与正文、exe 尺寸与 sha256、`accounts.json` 902 B sha256 `6d7fcd6c4528783c…` 及还原现状、`workspace/projects` 为空、无 MuseDesk 残留及 6 个 `msedgewebview2.exe` 挂在 SearchHost 下，均与留档 / 现状一致；CRLF 保持、`git diff --check` 干净、仓库只有 `VERIFICATION.md` 与 `rust/README.md` 两个文件被改。问题集中在取消那一跑的 stop 时刻与 FINAL 时刻写错、以及把"站点 stop 停不掉已入队生成"从一次观测写成了普遍结论。
+
+## 发现
+
+| # | 级别 | 位置 | 问题 |
+| --- | --- | --- | --- |
+| 1 | 中 | `VERIFICATION.md:2428`；`rust/README.md:1740-1741` | 文档写「t+1.9 s `state=cancelled attempt=1`……DOM `stop` 已回 0」和「t+2.8 s FINAL」，与留档矛盾：`p838_m4_cancel.out:9` 该行是 `t+1.9s state=cancelled attempt=1 stop=1 base=2 lb=false ta=1 bubbles=2 ev=7`（`stop=1`），`stop=0` 只出现在 `p838_m4_cancel.out:12` 的 `05:22:28 FINAL ... DOM={"stop":0,...}`。另 `t+2.8 s` 不可能：`p838_m4_cancel.mjs:137` 在 terminal（1.9 s，05:22:26）后 `await sleep(2000)` 才打 FINAL，按脚本与回显 FINAL 约为 t+3.9 s（05:22:28）。`rust/README.md:1740-1741` 的「`cancelled` at 1.9 s, the site stop button went 1 → 0」同样把 1→0 写在 1.9 s 处。建议改为「t+1.9 s `stop` 仍为 1；`05:22:28` FINAL 时 `stop=0`（t+1.9~3.9 s 之间采到 0）」，删掉「t+2.8 s」。 |
+| 2 | 中 | `VERIFICATION.md:2440`、`VERIFICATION.md:2451`；`rust/README.md:1750-1751` | 把推断写成了站点结论：「**站点接单后点 stop 停不掉已入队的生成**（stop 只撤掉 composer 的等待态）」/「the site's stop button does not stop an already-accepted generation」。`p838_m4_after.out:1-10` 只给出聚合计数 `bubbles` 2→4、末条正文「And here's the second one…」（两条新气泡），没有逐个提交的映射；同段也写明「两次提交各一个」只是推断。而且被取消那次的提交（05:22:26）到 05:26:17 没有产出气泡（文档自己也写了），与「接单后 stop 停不掉」的普遍说法相冲突，`VERIFICATION.md:2450` 还拿「站点无气泡」当作 Cancel 生效的确认——两处口径相互矛盾。现有证据最多支持「超时那两次提交在 app 判超时并采样到 stop=0 后约 1.5 min 仍各产出气泡；被取消那次没有气泡（可能停在入队前，或 stop 在某个阶段有效）」，站点内部「stop 只撤掉 composer 等待态」无从由留档得出。建议把这两处及 README 改成带「推断 / 未确认」限定的观测句，去掉普遍性站点结论（或明确写出两种解释并存）。 |
+| 3 | 低 | `VERIFICATION.md:2430`、`VERIFICATION.md:2434`；`rust/README.md:1742` | 因果措辞强于留档：「**Cancel 确实发出并点到了站点 stop**（`video_started` 判据在真站成立）」「t+5.8 s 看到 `stop=0`（站点 stop 被点掉）」「`cancel script` really clicks the site stop」。实际留档里两跑都没有记录 Cancel 动作的调用或返回值（`p838_m4_cancel.out` 只有 `project_cancel` 的 `{"ok":true,...}`；`p838_m4_timeout.out` 无 Cancel 记录），DOM 是 600/700 ms 轮询的合成样本；B attempt 2 的 `cancel_script` 返回 `not_running` 与 `VideoError::Config` 也是按源码路径推的而非回显。按 rev58 源码（`executor.rs:2411/2418/2444`、`bot_cmds.rs:1085-1099`）这条因果链是确定的，但文档宜标成「按代码路径推出 + 采样看到 stop 0」，或把 Cancel 返回值/动作补进留档；「`video_started` 判据在真站成立」改为「真站生成阶段 `status=Processing`、`remoteId=null`，按判据会发 Cancel，且取消成功」。 |
+| 4 | 低 | `VERIFICATION.md:2444` | 文档写「`git diff --stat` 只有 `VERIFICATION.md` / `rust/README.md` / `REVIEW.md`」，实际 `git -C "E:/第二电脑/Muse desk/muse-desk" diff --stat` 只有 `VERIFICATION.md`（40+/1-）与 `rust/README.md`（24+）；`REVIEW.md` 未改（mtime 12:28，早于本轮 13:20 的运行；`git status` 亦只列这两个 M）。建议删掉 `/ REVIEW.md`。 |
+
+## NOTE（不阻断）
+
+- 其余数字 / id / 时刻逐条对过，均一致：`p838_probe0.out`（`activeAccountId acct-1a28888b5ad-0`、`hibernated: []`、`real-bot-A bot-1a288fa020f-0`、`real-judge-A bot-1a28e2bc45f-2`、页面对象含 `stop:false stopAll:0 composer:true lightbox:false`、`HAS_PROMPT_SCRIPT: true`）；`p838_m4_cancel.out` 的 `not_running` / `{"closed":false}` / t+0.6、1.2、1.9 s / 事件 / tasks.json 全字段；`p838_m4_timeout.out` 的 t+0.7、5.1、5.8、6.5、10.1、11.5、13.0 s、事件全文与 tasks.json 两条（`progress:20/40`、`remoteId:null`、`error:"timeout after 8s"`、attempt 2 warnings）；`p838_m4_after.out` 的 05:24:26/38/51…05:26:17 与两段正文（采样间隔 12–13 s，写"约每 12 s"可接受）；prompt / `durationSec 5` / `aspect 9:16` / `pollMs 1500` / `timeoutSec 120|8` 与两个脚本一致。
+- 端口 53392 / 56411 与当前两份 `DevToolsActivePort` 内容一致（mtime 13:20:17/13:20:18，落在本轮运行窗口）。`MuseDesk pid 23808` 与「启动前删三处 `DevToolsActivePort` 残留」只在文档 / `edit_verif_rev58_m4.py` 里出现，原始留档没有（`run_p838_launch.sh` 只把 `musedesk_pid=$!` 打印到 stdout 未落盘），无法独立核对，但也无矛盾。收尾现状与文档一致：无 `MuseDesk` 进程；6 个 `msedgewebview2.exe` 的父进程是 SearchHost（pid 8760）；`accounts.json` 902 B sha256 `6d7fcd6c4528783cadea9e14eabb0a62dfe33d31aa86b27096a8967f9093fed9`，与 `verify-shell/p838m4_accounts.backup.json` 逐字节相同，`settings.activeAccountId = acct-1a28888b60a-1`；`workspace/projects` 为空目录。
+- 文档改动范围与格式：`git status` 只有 `VERIFICATION.md`、`rust/README.md` 两个文件修改，无未跟踪文件；两文件全文 CRLF（bare LF = 0），新增段落同为 CRLF，`git diff --check` 退出 0；`###` 层级与既有轮次一致，README 的 `Forty-third pass` 段落插在 `### Next (P7+)` 前，风格与上一段一致。
+- 第四十二轮那条 bullet 的括注与正文不冲突：原文说的是第四十二轮没拉真壳，括注只补第四十三轮已观测的三点，并保留「灯箱开着时的 `CloseLightbox` 仍未观测」，与第四十三轮「未覆盖」段一致。`SITE_SCRIPT_VERSION = 3` 与 `executor.rs:2411/2418/2444`、`bot_cmds.rs:1094`、`video_site.rs:192` 等被引行号未变（本轮无代码改动），无需更新。
+- `DESIGN-video.md` 可不改：本轮无代码 / 设计改动，§13 已记录 rev58 行为；上一轮 docs-only 的 rev57（commit `456a9d0`）也未改 `DESIGN-video.md`，惯例一致。
+- 文档已交代「无代码改动 → 无对照实验」「未重跑 cargo / smoke」以及测试痕迹清理（accounts.json 还原、两个测试项目删除、进程停止），与现状相符；未发现其他必须交代而遗漏的事项。
+
+## 结论
+
+**PASS WITH NOTES** —— 高 0 项、中 2 项、低 2 项。核心留档、id、状态与清理现状均对得上，但需修正 `VERIFICATION.md:2428` 的 `t+1.9 s stop=0` / `t+2.8 s FINAL` 与 `git diff --stat` 三文件表述，并把「站点 stop 停不掉已入队生成」和 stop 1→0 的因果降级为带限定的观测 / 推断。
+
+### 审议后修复（rev58 M4）
+
+- 中 1（取消那跑的 `stop` 时刻与 FINAL 时刻写错）：`VERIFICATION.md` 第四十三轮 A 段改为「t+1.9 s `state=cancelled`（这一拍 DOM 仍是 `stop=1`）；脚本 terminal 后再 `sleep(2000)`，05:22:28（约 t+3.9 s）FINAL 读到 `stop:0`，`stop` 1→0 落在 t+1.9–3.9 s 之间」；`rust/README.md` 同步（删 `cancelled at 1.9 s, the site stop button went 1 → 0`，改 `t+3.9 s FINAL read stop:0`）。
+- 中 2（把「站点 stop 停不掉已入队生成」写成普遍结论、并与「站点无气泡 = 取消生效」自相矛盾）：站点侧段落与缺口段改为带限定的观测 —— 三次提交（1 取消 + 2 超时）后 `bubbles` 2→4，`after.out` 只有聚合计数、无逐个对应关系（「两次超时各一个」已标为推断）；明写「站点内部机制留档无法判定，不下『站点 stop 停不掉已入队生成』的结论」；取消那次只作「这段采样内未见气泡」；`rust/README.md` 同改（去掉 `the site's stop button does not stop an already-accepted generation`）。
+- 低 1（因果措辞强于留档）：A / B 的结论改为「按 `video_started`（`executor.rs:2411`）此时会发 `VideoAction::Cancel`，desktop 的 Cancel 臂（`bot_cmds.rs:1085-1099`）走 `cancel_script`；本轮无 Cancel 返回值留档，属代码路径 + DOM 采样的合并推断」；attempt 2 的 `not_running` / `Config` 标为「该次未直读，`cancel_script(null)` 只在 A 的空闲页直接 eval 过」；`rust/README.md` 同步。
+- 低 2（`git diff --stat` 写成三文件）：改为「源码与 `Cargo.toml` 未动；文档改动 `VERIFICATION.md` / `rust/README.md`，`REVIEW.md` 另追加本轮审议记录」。
+- NOTE 保留：`MuseDesk pid 23808` 只在启动回显、未落盘留档；`p838_m4_after.out` 采样间隔 12–13 s（写「约每 12 s」可接受）；`DESIGN-video.md` 不改（与 rev57 文档轮惯例一致）；两份文档全文 CRLF、`git diff --check` 退出 0；清理现状与文档一致（无 MuseDesk 进程、`accounts.json` 902 B sha256 `6d7fcd6c4528783c…` 与备份逐字节相同且 active=muse-B、`workspace/projects` 空）。

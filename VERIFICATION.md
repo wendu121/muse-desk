@@ -2411,4 +2411,43 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 
 - rev55 / rev56 的 6 条 NOTE 已闭合（见上），无新增代码缺口；`video_started` 门控（submit 阶段不 Cancel / 不关灯箱，生成中无 remoteId 仍取消）由单测与 G1 / G2 对照钉住。
 - 仍挂起（本轮没动）：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（12.8 MB 产物在 UI 里点预览只 `alert`）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI。
-- 本轮没有拉真壳、没有访问 muse.ai：`CloseLightbox` 走 `video_eval_raw`（不 ensure）与 `not_running` 的 desktop 侧分支只在单测 / 编译层验证；真站行为沿用 rev56 的探针留档（`close_lightbox => {closed:true, via:"button"}`、`after => {lb:false, base:1}`）。
+- 本轮没有拉真壳、没有访问 muse.ai：`CloseLightbox` 走 `video_eval_raw`（不 ensure）与 `not_running` 的 desktop 侧分支只在单测 / 编译层验证；真站行为沿用 rev56 的探针留档（`close_lightbox => {closed:true, via:"button"}`、`after => {lb:false, base:1}`）。（**第四十三轮已补做真壳复验**：`HAS_PROMPT_SCRIPT` 真站 `true`、`cancel_script(null)` → `not_running`、生成中无 `remoteId` 仍发 Cancel 且 `stop` 1→0，见第四十三轮；灯箱开着时的 `CloseLightbox` 仍未观测。）
+
+### 第四十三轮（P8.38 rev58）：M4 真壳 / 真站复验（无代码改动）
+
+需求：用户「下一步做 A 真壳 M4 复验」→「继续」。第四十二轮收尾时 `CloseLightbox`（`video_eval_raw` 不 ensure）、`cancel_script` 的 `not_running`、`HAS_PROMPT_SCRIPT` 收紧都只在单测 / 编译层验证；本轮用 dist 的 rev58 release（`E:/第二电脑/Muse desk/dist/MuseDesk/MuseDesk.exe`，8,342,016 B sha256 `b5cfd06900e07960…`）拉真壳，在 muse-A（wendy，`acct-1a28888b5ad-0`）上把 `video_generate` 的取消与超时两条路径跑了一遍。无源码改动。
+
+**配方**（沿用 P8.37）：`bash verify-shell/run_p838_launch.sh` 以 `run_in_background: true` 拉起（`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox"`，`sleep 1200` 保活 `tsbx.dll` 会话）；启动前删三处 `DevToolsActivePort` 残留，并把 `accounts.json` 的 `settings.activeAccountId` 临时改成 `acct-1a28888b5ad-0`（备份 `verify-shell/p838m4_accounts.backup.json`，902 B sha256 `6d7fcd6c4528783c…`）—— 启动时按 active 建窗，这样 muse-A 的账号窗才建得出来。端口：主窗 `C:/Users/sfkj/AppData/Local/com.musedesk.rust/EBWebView/DevToolsActivePort` → 53392；账号窗 `C:/Users/sfkj/AppData/Roaming/com.musedesk.rust/accounts/acct-1a28888b5ad-0/EBWebView/DevToolsActivePort` → 56411（MuseDesk pid 23808）。
+
+**预检**（`verify-shell/p838_probe0.out`）：`get_state` → `activeAccountId: "acct-1a28888b5ad-0"`、`hibernated: []`；`list_bots(muse-A)` → `real-bot-A`（`bot-1a288fa020f-0`，enabled）、`real-judge-A`（`bot-1a28e2bc45f-2`，enabled）；账号窗 `{href:"https://muse.ai/", title:"聊天 — wendy", stop:false, stopAll:0, composer:true, lightbox:false}`；在这一页直接 eval `HAS_PROMPT_SCRIPT` → `true`（收紧后的脚本在真站仍认得出 composer）。
+
+**A 生成中取消**（`verify-shell/p838_m4_cancel.mjs`，项目 `proj-1a2970d0e07-0`，bot `bot-1a288fa020f-0`，`durationSec 5` / `aspect 9:16` / `timeoutSec 120` / `pollMs 1500`，prompt `a cat stretching on a sunny windowsill, warm light`）：
+
+- 先对空闲页 eval：`cancel_script(null)`（脚本原文）→ `{"status":"not_running","remoteId":null}`（rev58 之前是 `cancelled`）；`CLOSE_LIGHTBOX_SCRIPT` 无灯箱 → `{"closed":false}`；
+- 提交后 t+0.6 s：`stop=1 base=2 lb=false ta=1 bubbles=2`，事件 `vt-732b6253 submitted (5s, 9:16)`、`processing 20%`（`remoteId` 仍为 `null` —— v2 聊天流整个生成阶段都拿不到 uuid）；t+1.2 s 同；
+- `project_cancel` → `{"ok":true,…}`；t+1.9 s `state=cancelled attempt=1`、事件 `project.cancelled: 1 node(s) stopped`（这一拍 DOM 仍是 `stop=1`）；脚本在 terminal 后再 `sleep(2000)`，05:22:28（约 t+3.9 s）FINAL `state=cancelled error=null m4done=true`，DOM `{stop:0, ta:1, lb:false, base:2, bubbles:2, href:"https://muse.ai/"}` —— `stop` 由 1 变 0 落在 t+1.9 s 到 t+3.9 s 之间（该区间只有这一次 DOM 采样，没有中间点）；
+- `tasks.json`：`vt-732b6253 status:"cancelled" progress:20 remoteId:null error:"cancelled by user" attempt:1`。
+- 结论：取消落在 `status=Processing`（`processing 20%` 已落事件）、`remoteId=null` 的生成阶段 —— 按 `video_started` 判据（`executor.rs:2411`）此时会发 `VideoAction::Cancel`，desktop 的 Cancel 臂（`bot_cmds.rs:1085-1099`）走 `cancel_script` 点站点 stop；观测上项目 1.9 s 进 `cancelled`、`stop` 1→0（时间窗见上）、没开灯箱、没换页、视频气泡基线（2）未动。本轮留档没有记录 Cancel 调用的返回值，「Cancel 发出并点到 stop」是代码路径 + DOM 采样的合并推断；`video_started` 在真站的实际形态（生成阶段 `Processing` + `remoteId=null`）成立。
+
+**B 超时**（`verify-shell/p838_m4_timeout.mjs`，项目 `proj-1a2970dc057-1`，同 bot / 同 prompt，`timeoutSec 8` / `pollMs 1500`）：
+
+- t+0.7 s `vt-fd711844 submitted (5s, 9:16)` / `processing 20%`，`stop=1`；t+5.1 s 同时出现 `node.retrying: video_generate video: timed out after 8s (task vt-fd711844)` 与 `vt-c6d3c23d submit busy, retrying: the site is still generating the previous reply` —— attempt 1 超时时 `stop=1`（按 `video_started` 此时会发 Cancel），t+5.8 s 采样 `stop=0`（与 Cancel 点到 stop 一致，本轮无 Cancel 调用回显）；
+- t+6.5 s attempt 2 `vt-c6d3c23d submitted (5s, 9:16)` / `processing 20%`，`stop=1` 回来；t+10.1 s `stop=0`；t+11.5 s `processing 40%`；t+13.0 s `state=failed attempt=2`、`node.failed: video_generate video: timed out after 8s (task vt-c6d3c23d)`、`project.failed`；FINAL `error="video_generate video: timed out after 8s (task vt-c6d3c23d)"`，DOM `{stop:0, ta:1, lb:false, base:2, bubbles:2, href:"https://muse.ai/"}`；
+- attempt 2 超时那一刻页面 `stop=0`：按 `cancel_script` 的无 stop 分支它会回 `{status:"not_running"}`（该次返回值本轮没直接读到；`cancel_script(null)` 在 A 的空闲页直接 eval 过是 `not_running`），desktop 的 Cancel 臂映射成 `VideoError::Config("cancel: no stop button on the page (nothing is generating)")`，被 executor `let _ =` 丢弃（运行期无行为差异，与第四十二轮第 6 条一致）；
+- `tasks.json`：`vt-fd711844`（attempt 1）`failed progress:20 remoteId:null error:"timeout after 8s" warnings:[]`；`vt-c6d3c23d`（attempt 2）`failed progress:40 remoteId:null error:"timeout after 8s" warnings:["submit busy: the site is still generating the previous reply (retry)"]`；
+- 全程 `base=2 ta=1 lb=false href="https://muse.ai/"` —— 没有换页、没有把旧气泡当新视频、灯箱从未打开。
+
+**站点侧后续**（`verify-shell/p838_m4_after.out`，约每 12 s 采样）：05:24:26 / 05:24:38 `bubbles:2`；05:24:51 起 `bubbles:4`，末条正文 `"And here's the second one — same sunny windowsill, same luxurious stretch in the warm light."`（此前页面还出现过 `"Got it — that's two in the works now. I'll send each one here as it finishes."`）。三次提交（05:22:24 被取消的 1 次 + 05:23:10 起超时的 2 次）之后线程只多了 2 个视频气泡：**应用已判超时的两次提交约 1.5 分钟后仍可能有视频产出**；但 `after.out` 只有聚合计数 `bubbles`，没有逐个提交的对应关系，所以「两次超时各产一个、被取消那次没有产出」只是与时间线吻合的推断（被取消那次到 05:26:17 确实没有气泡，但正确的读法只是「这段采样内没看到它产出」，不能单凭它证明站点撤销了那次生成）。站点内部机制（stop 是否只撤掉 composer 等待态、入队后是否可撤销、取消那次是不是根本没接单）留档无法判定，**不下「站点 stop 停不掉已入队生成」的结论**。可确认的是应用侧表现符合设计：任务行 `cancelled` / `failed`、不认领后到的旧气泡、不换页。
+
+**未覆盖（本轮）**：灯箱开着时 `CloseLightbox` 走 `video_eval_raw` 不 `ensure_video_page`、不抢焦点 —— 真站没跑到（A 1.9 s 取消、B 13.0 s 失败，视频 1.5 分钟后才到，灯箱从未打开）；`video_eval_raw` 的 `activate_window` 抢焦点未观测；submit 阶段（`stop=0`）超时不发 Cancel 的真站场景未单独构造（B attempt 2 是 poll 阶段 `stop=0`）；真站整段成功路径（poll `completed` → 下载 → 关灯箱）仍只有 rev56 的 116 s 那一跑。
+
+**无代码改动 → 无对照实验**（`## 对照实验` 的 G1–G7 属第四十二轮）。数字：本轮未重跑 cargo / smoke（源码与 `Cargo.toml` 未动；文档改动 `VERIFICATION.md` / `rust/README.md`，`REVIEW.md` 另追加本轮审议记录）。
+
+**收尾**：MuseDesk 进程已杀（`Stop-Process -Force` pid 23808，另停掉保活任务；无 MuseDesk 残留进程，`msedgewebview2.exe` 的 6 个进程父进程是 SearchHost 的 WebView 非本壳）；`accounts.json` 按 `verify-shell/p838m4_accounts.backup.json` 字节还原（902 B sha256 `6d7fcd6c4528783c…` 一致，`settings.activeAccountId` 回到 `acct-1a28888b60a-1` muse-B）；两个测试项目目录已删（`C:/Users/sfkj/AppData/Roaming/com.musedesk.rust/workspace/projects` 为空）。
+
+### 未验证 / 已知缺口（P8.38 M4 复验后）
+
+- 本轮无代码改动，无新增代码缺口；rev58 三处行为在真站得到确认：`HAS_PROMPT_SCRIPT` 真站 `true`、`cancel_script(null)` → `not_running`、生成阶段（`Processing` + `remoteId=null`）取消后项目进 `cancelled` 且 `stop` 1→0（Cancel 调用本身无回显，按代码路径 + DOM 采样推断，见上）。
+- 站点行为观测（不是应用缺陷，记录备查）：应用判超时（8 s）后约 1.5 分钟，线程仍多出 2 个视频气泡（`bubbles` 2 → 4，`p838_m4_after.out` 05:24:51）—— 三次提交（1 取消 + 2 超时）对 2 个新气泡，没有逐个对应关系（推断两次超时各一个；取消那次 05:22:26 到 05:26:17 未见气泡）；站点机制未判定，不写成「stop 停不掉已入队生成」。应用侧 `cancelled` / `failed` 的任务不认领这些后到的气泡（下一次 `video_generate` 的基线会把它们算作旧气泡）。
+- 仍缺：`CloseLightbox` 在灯箱开着时走 `video_eval_raw` 的真站行为未观测；submit 阶段（`stop=0`）不 Cancel 的真站场景未构造；真站 `completed` → 下载 → 关灯箱的成功路径仍只有 rev56 那一次。
+- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制、`video_eval_raw` 仍 `activate_window` 抢焦点。
