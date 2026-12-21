@@ -1,4 +1,6 @@
 <!-- reviewed-by: independent-subagent -->
+<!-- rev: p8.41-ref-images rev1 -->
+<!-- rev: p8.41-ref-images rev2 -->
 <!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
@@ -3733,3 +3735,107 @@ if let Some(rv) = &reviewer_id {
 - 低 1（`VERIFICATION.md` 第四十七轮收尾段 / `rust/README.md` `Forty-seventh pass`）：pid 22764 补注「取自现场 `Get-CimInstance Win32_Process` 输出、未落盘留档」（README 同步 `from the live Get-CimInstance output, not archived`）。
 - 低 2（`VERIFICATION.md` 预览段）：`等 loadedmetadata 最多 20 s` 改为 `轮询到 readyState>=1 && videoWidth>0 最多 20 s`（与 `p840_real_video.mjs:133` 实际循环一致）。
 - NOTE 保留：端口 64630 / 51076 可复核（两个 `DevToolsActivePort` 首行，mtime 16:25:22 / 16:25:24），命令行未落盘已自注；`p840_probe.out` 首行 `"active":null` 是探针读 `s.settings.activeAccountId` 而 `get_state` 把该键放在顶层的探针口径问题（active 由 `tasks.json` 的 `accountId` 佐证）；成片 sha 落 `p840_real_state.json` 但文件已随项目删除、事后不可复核（文档未称可复核）；`tasks.json` 的 `createdAt/updatedAt/completedAt` 同为 `1797841554421`（未刷新，文档未引）；第四十六轮缺口 bullet 末尾括注句读略生硬但指向明确；第四十七轮时间线只记 `stop/lb/bubbles` 数值、未做成因归因。
+
+## rev61：P8.41 firstFrame / refImages 接站点脚本（script v4）审议
+
+# rev61 审议：P8.41 firstFrame / refImages 接站点脚本（script v4）
+范围说明：只读审议。读了 `git diff`（video_site.rs / bot_cmds.rs / VERIFICATION.md / rust/README.md）、`video_site.rs` 全文、`bot_cmds.rs` 相关函数、`musedesk-runtime` 的 `VideoError/retryable/ref_images_from` 与 `executor.rs` 输入装配、`store.rs` 的 `read_artifact_bytes`；跑了 `grep`/`sed`/`sha256sum`/`wc`/`git show HEAD`/`git status`；核对了 `verify-shell/` 下 `rev61_*`、`p841_probe*.out`、`p842_real_*`、`dist/` 实物与 `AppData/com.musedesk.rust/accounts.json`、`workspace/projects`；未修改任何仓库文件。
+
+| # | 严重度 | 位置 | 发现 | 证据 |
+|---|---|---|---|---|
+| 1 | 高 | `rust/apps/desktop/src/video_site.rs:373`（`attach_state_script`） | 附件就绪判定用全文档 `document.querySelector('img[alt="' + names[i] + '"]')`，不限定 composer。发送后线程里用户消息带的同名 `img[alt]` 长期留在 DOM 里，所以同一账号第二次提交（任务重试复用同名产物、或别的项目有同名产物）时，即使 composer 一张也没挂上，`ready` 也会立刻为 `true` 并直接 `submit_script` 发送——新功能「确认缩略图出现才发送」的保证在非首跑失效；同名残留也绕过失败分支 | `p842_real_ref.out:8–12`（发送前 alts 两张、rm=2）与 `:13–77`（t+4.0 s 直至 t+112.4 s 都是 `rm=0 alts=["p842_frame.png","p842_ref.png"]`，即线程里同 alt 图长期存在）；代码 `video_site.rs:372–374` |
+| 2 | 中 | `rust/apps/desktop/src/video_site.rs:194–198`（`resolve_one`） | `&raw[..raw.len().min(64)]` 对 `&str` 按字节切片：无逗号的 `data:` 串只要第 64 字节落在多字节 UTF-8 字符内部就直接 panic（byte index is not a char boundary）。例：`"data:" + "a"*58 + "画…"`（`画` 占字节 63..66，索引 64 非边界）。输入来自 `input_text` 节点 → `refImages`/`firstFrame` 字符串，普通项目图输入即可触发，没有任何 `get(..)`/`chars()` 保护 | `video_site.rs:195–198`；`executor.rs:2096`（`ref_images_from` 原样字符串进 `VideoSubmit`） |
+| 3 | 中 | `rust/apps/desktop/src/bot_cmds.rs:1225–1228`（`video_submit`）、`rust/apps/desktop/src/video_site.rs:90–121`（`submit_script`） | `refs` 为空时不调 `clear_leftovers`，`submit_script` 也不检查 composer 是否还挂着 `移除附件`；而 attach 失败路径不清残留（`bot_cmds.rs:1294` 只在 `attempt == 0` 清）。上一轮两次尝试超时后 composer 里已挂上的缩略图会留下，下一次无 ref 的提交把旧附件静默随 prompt 发到站点 | `bot_cmds.rs:1225` `if !refs.is_empty() { attach_ref_images(...)? }`；`bot_cmds.rs:1294–1296`；`video_site.rs:95–115` 只查 textarea/stop/send，不查 `移除附件` |
+| 4 | 低 | `rust/apps/desktop/src/bot_cmds.rs:1249–1266`（`clear_leftovers`） | 固定最多 8 拍、8 拍后不再确认是否清空就返回 `Ok(())`。残留 >8 个时第二次 `attach_script` 命中 `left` 守卫返回 `{error:"io"}` → `VideoError::Io`（可重试），不是文档叙述的「清掉→再 attach→仍缺→siteChanged」，且可重试会在这里反复空转 | `video_site.rs:335–336`（`left` → `io`）；`bot_cmds.rs:1250–1265` 循环后无校验 |
+| 5 | 低 | `rust/apps/desktop/src/video_site.rs:914–916`（`rev61_resolve_ref_images_rejects_bad_or_oversized_input`） | `..\escape.png` 的断言消息写「a traversal path is a config error」，实际只是 `std::fs::read` 读不到该相对路径 → `Config`；`resolve_one` 路径分支本就允许任意本地路径、不做穿越校验，这条断言没钉住它声称的行为（若 cwd 上级恰好有 `escape.png`，测试会读成功而变红） | `video_site.rs:222–236`（路径分支无任何限制）；`video_site.rs:914–916` |
+| 6 | 低 | `rust/apps/desktop/src/video_site.rs:767–848`（4 条 rev61 单测） | 新增 6 条里 4 条是对生成 JS 文本 / `include_str!("bot_cmds.rs")` 源码的子串与下标断言，不是行为测试；G1/G2 只证明「删调用」「只放第一张」两种改法会红，`s.contains("i < items.length")`、`s.contains("dt.items.add(new File([bytes]")` 对等价错误实现不敏感；`:837` 的断言依赖 8 空格+换行的源码字面排版，rustfmt 一改就红；12 MiB 合计上限、`unique_ref_name` 的 `k` 回退分支没有行为断言 | `video_site.rs:773–795`、`830–847`；`rev61_cf_G1.out` / `rev61_cf_G2.out` 仅覆盖两种变异 |
+| 7 | 低 | `VERIFICATION.md:2607` | zip sha256 前缀写错：docs 说 `9bb7a77b8e8530fc…`，实际 `dist/MuseDesk-0.1.0-win-x64.zip` = `9bb7a77b8e853e0fc402a64ec07fdb982e178da5793bfb570a9f635688f1afb8`（第 13–16 位 `30fc` 应为 `3e0f`）。大小 2,733,132 B 与 zip 内 `MuseDesk/MuseDesk.exe` 8,526,848 + `MuseDesk/README.txt` 2,696 对得上 | `sha256sum` 实物；`unzip -l` 条目 |
+| 8 | NOTE | 留档 | 无法从留档复核的声称：① `pid 114584`、CDP 端口 `59367` / `61280` 只出现在文档编辑脚本 `verify-shell/edit_verif_rev61.py`，无原始输出落盘（`p842_real_ref.mjs:13–14` 端口取自 argv，`run_p842_real_launch.sh` 用 `--remote-debugging-port=0`）；② `*.rev61.bak` 两个备份文件已不在盘上、`restored identical vs: True bc: True` 未落盘（只能间接核对：当前文件 sha 前缀 `9522cb61f9a18e78` / `fd5fa2d36319dd16` 与 docs 给的备份 sha 一致）；③ 「解析后的 `out: ["p842_ref.png"]` 在 state.json 里可见」：`p842_real_state.json` 与 `p842_real_ref.out` 无该字段，项目已删；④ G1/G2 的 `rc 101`、`rev61_cargo_ws.out` 的 `rc=0` 不在落盘文件里（G1/G2 末尾仅有 `error: test failed`，ws 只有 `test result: ok` 行）；⑤ 「首次构建 2 条 never used 警告」只有最终 `rev61_build.log`（1m30s / exit=0 / 仅 cargo config 弃用 warning），首次构建无日志 | 各留档文件 + `grep -rn "59367\|61280\|114584" verify-shell/` 只命中 `edit_verif_rev61.py` |
+| 9 | NOTE | `p842_real_ref.out:6–12`、`p842_real_ref.mjs:110–137` | 「Rust 侧先确认缩略图再 submit」是从 DOM 轨迹推断：`sawSend` 由脚本按 `alts=[] && stop=1` 推出，留档没有 `attach_state_script` / `attach_script` 的 Rust 侧返回值日志；docs 用词也是「脚本据此判」，标注了推断属性，但严格证据只有 DOM 时序 | `p842_real_ref.mjs:110–137`；`VERIFICATION.md:2612` |
+
+## 核查通过（要点）
+
+- 行号与行数全部对得上：`video_site.rs` 547→1019 行，`SITE_SCRIPT_VERSION:48`、`FILE_INPUT_SELECTOR:54`、`REMOVE_ATTACHMENT_SELECTOR:55`、`MAX_REF_IMAGE_BYTES:59`、`MAX_REF_TOTAL_BYTES:60`、`REF_ATTACH_TIMEOUT_MS:63`、`REF_ATTACH_POLL_MS:64`、`RefImage:126`、`image_mime_of:132`、`safe_ref_name:149`、`unique_ref_name:164`、`resolve_one:187`、`resolve_ref_images:253`、`clear_attachment_script:301`、`attach_script:316`、`attach_state_script:366`；`bot_cmds.rs` 2039→2144 行，`VideoAction::Submit:1087`、`video_eval_with:1165`、`video_account:1192`、`video_submit:1211`、`attach_ref_images:1241`。
+- 测试数字：HEAD `video_site::tests` 9 → 当前 15（新增 6 条），desktop 测试 28 → 34；`rev61_cargo_ws.out` 的非 doc `test result` 序列 `0/35/34/6/23/13/4/26/13/32/19/13` 全 ok；`rev61_smoke.out` 336 passed / 0 failed；`rev61_cf_baseline.out` 15 passed，G1/G2 均 14 passed / 1 failed。
+- `resolve_ref_images` 顺序（`firstFrame` 先、`refImages` 后）、空值/空文件/不支持扩展名/读不到/单张 >6 MiB/合计 >12 MiB → `VideoError::Config`（`retryable()` 仅 Busy/Timeout/Io 为真）、`safe_ref_name` 字符集与 `unique_ref_name` 去重（`ref.png`/`ref-2.png`）与文档一致；三条新脚本返回的 `{error:"siteChanged"|"busy"|"io"}` 经 `task_from` 映射到对应错误类，同步 IIFE 无 async/await。
+- 锁与顺序：`video_submit` 先 resolve（不持锁）→ 读 account → 拿 per-account turn lock → `block_on` 内 activate → ensure_video_page → 条件 attach → submit_script；`video_account` 抽取与原 `video_eval_with` 行为等价（先锁 state 读账号、释放后再锁 turn），poll / cancel / close_lightbox / download 分支未改；`ensure_video_page` 已有 `tokio::time::sleep` 先例，attach 轮询同一上下文。
+- 版本 3→4 无漏改：全仓 grep 只剩 `rust/crates/musedesk-runtime/tests/p8_video.rs:702` 的测试文案 `"(script v3)"`（fixture 错误消息，不是版本断言）及 `video_site.rs:252/823` 注释里的 v3 历史说明；旧测试 `rev58_probe_and_cancel_report_the_truth` 钉 3→4 与 `:48` 一致，其余脚本经 `ver = SITE_SCRIPT_VERSION` 自动跟随。
+- 文档数字（除 #7）：`rev61_build.log` 1m30s / exit=0、无 dead_code 警告；exe 8,526,848 B sha `777ad76654b26a2aab1d91294340a7fb3c90c63e28474e1019159192c2e9fefc` 逐字符匹配；`README.txt` 2,696 B、UTF-8 BOM + 全 CRLF、末行文案与 docs 所引一致、sha 前缀 `79ed8f6b62e6bbad` 匹配；`p841_probe*.out` 支持隐藏多选 input / 附加文件按钮 / 117×88 blob 缩略图 / 移除附件 / change 后 `input.files[0]` 丢失 / 1500·3000·5000 ms 三拍。
+- 真站留档一致：`p842_real_ref.out` 76 行；t+112 ms `firstSeen`（frame, rm=2）、t+259 ms `seenBothAt`（4 个 alt, rm=2）、t+1158 ms `alts=[] stop=1`、t+2242 ms 起稳定两张，t+4.0 s（ev=13，20/40%）、t+100.4 s（stop=1, ev=14，40→20%）、t+104.4 s（lb=true, ev=16，60/65%）、t+112.4 s（state=done attempt=1 mdone=true ev=21，node.artifact 路径）；`tasks.json` 字段（5 s / 9:16、remoteId `5bbe3be2…`、url `blob:https://muse.ai/5fdec38c…`、file、1280×720、durationMs 0、warnings []）；artifact 15,190,592 B、sha `85176dc34bf73c8d…`、预览 meta/played/full/closed 全字段与 docs 一致；`p842_frame.png` 2,273 B sha 前缀 `ff14baa207539a5e`、`p842_ref.png` 4,801 B 前缀 `2e6cb8d063f7ee3c` 实物可复核；`accounts.json` 现 sha `6d7fcd6c4528783c…`、active `acct-1a28888b60a-1`、`workspace/projects` 为空，与收尾声称一致。
+- 缺口段诚实且与留档吻合：成片内容是否按参考图生成未验、失败分支未真站构造、路径/data URL 分支仅单测、12 MiB 未真站压（真站仅 7,074 B）、`threadBlobImg=0`、旧缺口未动，均如实列出；`p842_real_ref.out` 的 `thrBlobImg=0` 与 `t+259 ms` 4 个 alt（`maxAlts 4`）也在缺口里点名。
+- 工作区只改了 4 个文件（`git status` 无未跟踪残留、无 `.rev61.bak` 留在仓库），对照实验脚本已删备份。
+
+结论：REVISIONS_REQUIRED
+
+### 审议后修复（rev61）
+
+第一轮审议结论 REVISIONS_REQUIRED 后按条修复（细节与行号见 `VERIFICATION.md` 的「审议后修复（rev61，第四十八轮）」段）：
+
+- **高 1（`attach_state_script` 全文档 `img[alt]`）→ 已修**：`COMPOSER_ROOT_SELECTOR`（`video_site.rs:57` = `[data-hatch-composer-chrome="true"]`）内的根查询；`attach_state_script`（`:384`）用 `root.querySelector('img[alt="<name>"]')` + `leftovers: root.querySelectorAll('button[aria-label="移除附件"]').length`，根缺失 → `siteChanged`「composer root not found」；`clear_attachment_script`（`:307`）与 `attach_script`（`:328`）也只在根内找移除按钮 / 查残留。真站证据：`p843_real_ref.out` 里 t+371 ms 根内两张缩略图 + `rrm=2`（`nRoot=1`）→ 发送，t+1145 ms 起线程里 `alts` 2–4 个但 `ralts=[] rrm=0`。
+- **中 1（`&raw[..min(64)]` 按字节切 panic）→ 已修**：`resolve_one`（`video_site.rs:200`）改 `raw.chars().take(64).collect()`；单测加 `data:` + 58×`a` + `画` + `tail` 断言 `Config`；G4 变异（改回字节切）实测 panic `end byte index 64 is not a char boundary; it is inside '画' (bytes 63..66)`。
+- **中 2（无 refs 不清 composer / attach 终失败不清残留）→ 已修**：`video_submit`（`bot_cmds.rs:1216`）改成 `if refs.is_empty() { clear_composer_leftovers(&win).await?; } else { attach_ref_images(&win, &refs).await?; }`；`attach_ref_images`（`:1296`）两次尝试失败后都调 `clear_composer_leftovers`（清不掉时把清空错误与缺图说明合并报 `SiteChanged`）；就绪再加 `leftovers == names.len()` 条件，失败说明由 `attach_failure_detail`（`:1366`）生成。G1 / G5 变异分别证明「丢 attach 调用」「改回旧 `if !refs.is_empty()`」都会变红。
+- **低 1（`clear_leftovers` 8 拍后不校验）→ 已修**：`clear_composer_leftovers`（`bot_cmds.rs:1249`）`CLEAR_TICKS = 24` 拍，最后一拍后再读一次确认 `left == 0`；仍不清 → `SiteChanged("the composer still holds attachment(s) after 24 remove clicks …")`；`stop` 在挂时（`status:"busy"`）直接放行给 `submit_script` 报 busy。
+- **低 2（`..\escape.png` 断言不钉行为）→ 已修**：改成确定性的 `dir/no-such-dir/escape.png` + 断言消息含 `cannot read ref image`（写明路径分支就是直接读文件系统、不做穿越限制）。
+- **低 3（4 条源码文本断言）→ 部分修**：新增行为断言 `rev61_unique_ref_name_numbers_duplicates_and_keeps_the_extension`（`video_site.rs:984`）、12 MiB 合计上限与多字节截断两条行为断言；`rev61_submit_runs_the_attach_step_before_the_send_script`（`:871`）去掉了 8 空格源码字面量，改为 `find` 偏移 + 结构子串 + `clear_composer_leftovers(win).await` 出现次数 == 2。DOM 脚本无法在单测里执行，JS 文本断言性质仍在（已知限制，写进缺口）。
+- **低 4（zip sha 前缀笔误）→ 已修**：`VERIFICATION.md` 第 48 轮段就地改成 `9bb7a77b8e853e0f…`（旧 zip 实测），并在修复段注明。
+- **NOTE**：无法复核的当轮现场声称（pid 114584 / 端口 59367 / 61280 / `out: ["p842_ref.png"]`）已在缺口段点名；本段新跑的 pid 121764 / 端口 53649 / 53868 同样注明是现场读取、未另存。
+- **重测**：`video_site::tests` 16（desktop 35）；workspace `0/35/35/6/23/13/4/26/13/32/19/13` rc=0；`ui_smoke` 336 passed；对照 G1–G5 全红 + 恢复逐字节一致（`rev61_cf_run.out`）；release 重建 2m 10s（`rev61_build.log`）；dist 更新（exe 8,559,104 B sha `95eaf7ae…`、README.txt 2,780 B sha `118aa7ae…`、zip 2,744,680 B sha `bc4370e9…`）；修复后新 dist 真站复验 `proj-1a297e4d1b2-0` / `vt-3beed80b` 成片 16,451,229 B（`p843_real_ref.out` 82 行）。
+
+
+## rev61 rev2：增量复审（PASS WITH NOTES）
+
+独立只读增量复审（sub-agent `agent-8d8391f7-c984-437d-a476-3128ae11d053`；全文落档 `verify-shell/rev61_review2.md`，下方同文）。修复前一轮的高 1 / 中 1 / 中 2 / 低 1 / 低 2 / 低 4 复核通过，新提 3 条低 + 2 条低（文档）+ 3 条 NOTE。
+
+# rev61 增量复审（修复后）：P8.41 `firstFrame` / `refImages` 接站点脚本（script v4）
+
+范围说明：只读复审，未修改任何文件。核对了 `git status --porcelain` / `git diff` / `git diff --check`（干净，rc=0；`REVIEW.md`、`VERIFICATION.md`、`rust/README.md`、`video_site.rs`、`bot_cmds.rs` 共 5 个已改文件，无未跟踪、无 `*.rev61.bak` 残留；题述「4 个文件」不含被本轮回填的 `REVIEW.md`）；读了 `video_site.rs` 全文（1159 行）、`bot_cmds.rs` 附件路径全文（2220 行）、`theater_cmds.rs::eval_value`、`store.rs::read_artifact_bytes`、`task_from`；实测了 `dist/` 三件套、zip 内条目、`rev61_cargo_ws.out` / `rev61_smoke.out` / `rev61_build.log` / `rev61_cf_*.out` / `rev61_cf_run.out` / `rev61_cf.py` / `p843_real_ref.out` / `p843_real_state.json` / `p843_real_ref.mjs` / `p843_real_accounts.backup.json` 与 `%APPDATA%/com.musedesk.rust/accounts.json`、`workspace/projects`；未跑 cargo / node / 未起壳。
+
+| # | 严重度 | 位置 | 发现 | 证据 |
+|---|---|---|---|---|
+| 1 | 低 | `video_site.rs:313-314`（`clear_attachment_script`） | composer 根缺失时返回 `{status:"clear", removed:false, left:0}`，被 `clear_composer_leftovers` 当作「已清空」放行；而 `attach_script`（`:347-348`）与 `attach_state_script`（`:387-389`）同一条件报 `siteChanged`「composer root not found」。无 refs 路径下 `submit_script` 不查 composer 根，若站点改名该属性，遗留附件不清且照常发送——正是中 2 要堵的失效模式在站点 DOM 变动下的残留口子；单测也未钉根缺失行为 | `video_site.rs:313-314` vs `:347-348`、`:387-389`；`bot_cmds.rs:1277-1280`；`rev61_clear_attachment_script_clicks_one_remove_button`（`:855-868`）只断言查根与一次点击 |
+| 2 | 低 | `bot_cmds.rs:1278-1285`（`clear_composer_leftovers` 收尾读） | 24 拍后的复查若恰好还有 1 个按钮，脚本会点掉它并返回 `removed:true, left:0`，但判定写成 `removed != Some(true) && left == 0`，于是报 `SiteChanged("… still holds attachment(s) after 24 remove clicks (left=0 …)")`：报错文案自相矛盾（刚清空却称仍残留）。安全上偏保守（仍报错），但超过 24 个附件的场景错误信息误导，且点完即返错未再确认 | `bot_cmds.rs:1271-1285`；`video_site.rs:317-319`（`left: btns.length - 1`） |
+| 3 | 低 | `video_site.rs:345-348`（`attach_script`） | 文件输入仍用全文档 `document.querySelector('input[type="file"]')`，且在查 composer 根之前；另两个脚本已改为根内查询。若页面别处（弹层 / 侧栏）先挂了 `input[type=file]`，`DataTransfer` 会落到错误输入；本次真站 `nRoot=1` 未暴露 | `video_site.rs:345-348`；`p843_real_state.json` `nRoot:1` |
+| 4 | 低 | `VERIFICATION.md:2589-2594`（第 48 轮段行号） | 修复段声明「取代」的只有 exe / README / zip 哈希、测试计数、对照失败行号与真站记录，**不含**第 48 轮段的源码行号，而这些行号已整体后移 4–55 行：`RefImage:126→130`、`image_mime_of:132→136`、`safe_ref_name:149→153`、`unique_ref_name:164→168`、`resolve_one:187→191`、`resolve_ref_images:253→256`、`clear_attachment_script:301→307`、`attach_script:316→328`、`attach_state_script:366→384`、`video_submit:1211→1216`、`attach_ref_images:1241→1296`（修复段只顺带写了 307/328/384/1216/1296） | `grep -n` 实测当前行号；`VERIFICATION.md:2633` 取代清单 |
+| 5 | 低 | `dist/MuseDesk/README.txt` 末段、`rust/README.md:1882` | 文案写「单张 ≤ 6 MB、合计 ≤ 12 MB」，代码上限是 6 / 12 **MiB**（6,291,456 / 12,582,912）；略超 6 MB（如 6.2 MB）的图会被拒，与文案的「≤ 6 MB」不符 | `video_site.rs:66-67`；README 文本实测（2,780 B，BOM+CRLF，23 行） |
+| 6 | NOTE | `VERIFICATION.md:2644/2664` | 两处 `rc=0` 声称只存在于文档：`rev61_smoke.out` 只有 `336 passed, 0 failed, 336 total`，`rev61_cargo_ws.out` 只有各 `test result: ok` 行，均无进程码落盘（对照实验的 rc 在 `rev61_cf_run.out` 有） | 两文件 `grep -i rc` 无命中；`rev61_cf_run.out:2/20/39/58/77/96` 有 `rc=` |
+| 7 | NOTE | `bot_cmds.rs:1312/1319`、`:1274` | 两个小口子：① `task_from(&v,"attach")?` / `task_from(&st,"attach_state")?` 提前 `?` 返回时跳过本次清残留（`{error:"io"}` 时残留留到下次 submit 的清场来兜，可重试类会重入；根缺失则本来就清不了）；② clear 的 `busy` 放行依赖紧接着 `submit_script` 再查一次 stop 按钮，若 stop 在这两次 eval 之间卸载（毫秒级窗口），无 refs 提交会在未清场的情况下发送 | `bot_cmds.rs:1309-1319`、`:1274-1276`；`video_site.rs:95-97` |
+| 8 | NOTE | `VERIFICATION.md:2662`、`rust/README.md:1882` | `p843` 的 `sawSend:false` 被解释为「采样粒度」；同一条轨迹也等价支持「两张图从 composer 原子搬到线程、全程 `alts` 从未为 0」（t+371 ms `ralts` 两张、t+1145 ms `alts` 两张 `ralts=[]`），两种解读未区分；文档已自标推断，不算误导 | `p843_real_ref.out:5-17`；`p843_real_state.json` `att` |
+
+### 核查通过要点（逐条核对修复）
+
+- **高 1（全文档 `img[alt]`）→ 到位**：`COMPOSER_ROOT_SELECTOR`（`video_site.rs:57` = `[data-hatch-composer-chrome="true"]`）；`attach_state_script:384` 用 `root.querySelector('img[alt="' + names[i] + '"]')` + `leftovers: root.querySelectorAll('button[aria-label="移除附件"]').length`，根缺失 → `{error:"siteChanged", message:"composer root not found (script v…)"}`；`clear_attachment_script:307`、`attach_script:328` 同根内查询；`{rm}` 注入为单引号 JS 串包双引号属性选择器，语法正确；三脚本全同步（测试断言无 `async`/`await`）；`attach_state` 的 `error` 经 `task_from`（`video_site.rs:549-568`）映射为 `VideoError::SiteChanged`（非重试），在 `attach_ref_images:1319` 直接上抛。G3 变异（回退 `document.querySelector`）红 @ `:831:9`。真站佐证：t+371 ms `ralts` 两张 `rrm=2` `nRoot=1`，t+1145 ms 起 `alts` 2/4 个而 `ralts=[] rrm=0`。
+- **中 1（字节切 panic）→ 到位**：`video_site.rs:200` `raw.chars().take(64).collect()`；单测 `data:`+58×`a`+`画`+`tail` 断言 `Config`；G4 变异回到 `&raw[..min(64)]` 实测 panic `video_site.rs:202:21 end byte index 64 is not a char boundary; it is inside '画' (bytes 63..66)`。
+- **中 2（无 refs / 失败不清 composer）→ 到位**：`video_submit:1216` `if refs.is_empty() { clear_composer_leftovers(&win).await?; } else { attach_ref_images(&win, &refs).await?; }`（`:1230-1235`）；`attach_ref_images:1296` 进循环前清一次、每次尝试失败后清一次（`matches("clear_composer_leftovers(win).await").count()==2`），清不掉时把清空错误与 `attach_failure_detail` 合并报 `SiteChanged`（`:1349-1354`，文案会重复一个 `(script v4)`，仅观感）；就绪条件 `ready==true && left == names.len()`（`:1322`），`names` 经 `safe_ref_name`+`unique_ref_name` 去重且字符集 `[A-Za-z0-9._-]`，按 alt 逐个计数不误判；`attach_failure_detail:1366` 两支（缺图点名 / 数量不符）与调用处一致。G1 红 @ `:886:14`、G5 红 @ `:895:9`。
+- **低 1（清场不校验）→ 到位**：`clear_composer_leftovers:1249` `CLEAR_TICKS=24`、每拍一、点 150 ms、收尾再读一次；`status:"busy"` 放行正确（`stop` 挂着时不动 composer，由 `submit_script` 的 `[data-hatch-composer-action="stop"]` 分支报 `busy`）；仍不清 → `SiteChanged`（非重试），不再借 `Io` 空转。残留见上表 #2。
+- **低 2（`..\escape.png` 断言）→ 到位**：改成确定性缺失路径 `dir/no-such-dir/escape.png`，断言 `Config` + `cannot read ref image`（并写明路径分支直接读文件系统、无穿越限制）；另加多字节截断、单张 6 MiB+1、合计 12 MiB（6+6 过、+6 拒）行为断言。
+- **低 3（源码文本断言）→ 部分修，且已如实标注**：新增行为断言 `rev61_unique_ref_name_numbers_duplicates_and_keeps_the_extension`（`:984`，`ref-2`/`ref-3` 跳占名、`noname-2`）；`rev61_submit_runs_the_attach_step_before_the_send_script`（`:871`）改为定位源码片段后的偏移 + 结构子串 + 出现次数（G1/G5 可区分，反过来断言删除/移位也会红）；仍留 JS 文本断言与两处空白敏感的反向源码断言（`"\n            clear_composer_leftovers"`、`"\n                let raw = video_eval("`），rustfmt 改动后只会弱化不会误红。DOM 脚本无法在单测里跑属已知限制，文档写明。
+- **低 4（zip sha 笔误）→ 到位**：`VERIFICATION.md` 第 48 轮段旧 zip 已就地改为 `9bb7a77b8e853e0f…`（实测旧逻辑一致）；`9bb7a77b8e8530fc` 仅剩修复段说明与 `REVIEW.md` 首轮发现行。
+- **行号 / 行数全部复核一致**：`video_site.rs` 1159、`bot_cmds.rs` 2220；`video_site.rs:57/200/307/328/384/801/831/871/886/895/984/1009` 与 `bot_cmds.rs:1216/1230/1249/1296/1366` 逐行命中（`:200` 为 `chars().take(64)`、`:1230` 为 `if refs.is_empty() {`、`:1366` 为 `attach_failure_detail`）。
+- **测试与留档**：`#[test]` 计数 16（`video_site.rs`），`rev61_cf_baseline.out` 16 passed / 19 filtered；`rev61_cargo_ws.out` 309 行、序列 `0/35/35/6/23/13/4/26/13/32/19/13` 全 ok；`rev61_smoke.out` 336 passed / 0 failed；`rev61_cf_run.out` 含 `rc=0/101` 六处、`restored identical vs: True bc: True`、`final sha vs: 96d9998acdfa209a bc: 06caa0a331aea03c`，与当前两文件 sha 前 16 位实测一致；无 `*.rev61.bak` 残留。
+- **对照实验**：`rev61_cf.py` 五个变异与实际报错行一一对应（G1 `:886:14`、G2 `:801:9`、G3 `:831:9`、G4 `:202:21`、G5 `:895:9`，各 15 passed / 1 failed，rc=101），每轮后回写原文；G5 锚点正是 `G1_OLD → if !refs.is_empty()`，与文档描述一致。
+- **dist 三件套**：exe 8,559,104 B / README 2,780 B / zip 2,744,680 B 的 sha256 与文档逐字符一致；zip 两条目 `MuseDesk/MuseDesk.exe` 8,559,104、`MuseDesk/README.txt` 2,780，解压字节与散装文件 sha 全等；README 为 UTF-8 BOM + 全 CRLF（23 行），末段文案与文档所引一致（MB/MiB 见 #5）；`rev61_build.log` 6 行，`Finished … in 2m 10s`、`exit=0 elapsed=131s`，仅 cargo config 弃用警告。
+- **真站复验留档**：`p843_real_ref.out` 82 行（`.console.log` 与它 sha 相同 `ef7d617c…`），关键行：t+1 ms `alts=[] ralts=[] nRoot=1 stop=0`；`attachment evidence` 的 `firstSeen/rootFirstSeen/rootBothAt` ms=371、`rm=2`、`rrm=2`、`maxAlts 4`、`maxRootAlts 2`、`maxRootRm 2`、`nRoot 1`、`sawSend:false`；t+1145 ms 起 `alts` 2/4 个 `ralts=[] rrm=0 stop=1`；t+108.4 s `stop=1 ev=14`、t+112.4 s `lb=true ev=16`、t+116.4 s `state=done attempt=1 mdone=true ev=21`，事件尾 `node.artifact …video-vt-3beed80b-1.mp4`；`tasks.json` 字段（`4b3c…` 同款：`completed/100/remoteId f261b186…/url blob:https://muse.ai/603dd787…/video-vt-3beed80b-1.mp4/1280x720/durationMs 0/error null/warnings []`）与文档一致；`p843_real_state.json` 1,804 B 的 `att` / `meta` / `played`（`currentTime 2.466686`）/ `full`（200 `video/mp4` 16,451,229）/ `sha256 615526cc…` / `closed` 与文档一致；`p842_frame.png` 2,273 B、`p842_ref.png` 4,801 B 实物在。`p843_real_ref.mjs` 的 `ralts/rrm/nRoot` 查询与 `attach_state_script` 同选择器（`[data-hatch-composer-chrome="true"]`、`button[aria-label="移除附件"]`、`img[alt^="p842_"]`）。
+- **收尾状态**：备份与当前 `accounts.json` 均 902 B、sha `6d7fcd6c4528783c…`、字节全等，`settings.activeAccountId = acct-1a28888b60a-1`（muse-B），`workspace/projects` 为空。
+- **文档自洽**：第 48 轮段的旧 exe/README/zip 哈希、测试计数、对照失败行号、真站记录均被修复段明确列入「取代」；（源码行号遗漏见 #4）；`rust/README.md` 与 `VERIFICATION.md` 的测试计数（16 / 35、workspace 序列、336）、exe sha 前缀、成片 16,451,229 B、`proj-1a297e4d1b2-0` / `vt-3beed80b`、t+0.37 s / t+1.15 s 一致（README「4 document-wide」为 t+4.5 s 起的形态，属简写）；旧 NOTE（pid / 端口 / `out: ["p842_ref.png"]` 不可复核）已在修复段与缺口段点名，处理诚实。
+
+### 结论
+
+**PASS WITH NOTES**
+
+高 1 / 中 1 / 中 2 / 低 1 / 低 2 / 低 4 均已在代码与重测中真正落地并经变异实验钉住；低 3 按「部分修 + 如实披露」处理；无新引入的高 / 中级缺陷。遗留为 5 条低（#1 清场脚本根缺失与另两脚本口径不一、#2 25 张附件的收尾报错文案自相矛盾、#3 `attach_script` 文件输入仍全文档查、#4 第 48 轮段源码行号过期且未列入取代、#5 MB/MiB 文案）与 3 条 NOTE，均不影响本修复的正确性与可复核性。
+
+增量复审对象：rev61 修复（高 1 / 中 1 / 中 2 / 低 1 / 低 2 / 低 3 / 低 4）
+
+[Agent ID: agent-8d8391f7-c984-437d-a476-3128ae11d053]
+
+### 审议后修复（rev61 rev2）
+
+逐条处置（详见 `VERIFICATION.md`「复审后修复（rev61 rev2，第四十八轮）」）：
+- **低 #1（`clear_attachment_script` 根缺失读成已清空）→ 已修**：根缺失返回 `{error:"siteChanged", message:"composer root not found (script v4)"}`（与 `attach_script` / `attach_state_script` 一致）；单测加断言并禁止旧的 `status:"clear"` 分支。
+- **低 #2（`clear_composer_leftovers` 收尾读自相矛盾）→ 已修**：删掉循环后的第二次收尾读，循环内读 `left`：已空（`removed:false,left:0`）立即 `Ok`；点了一下（`removed:true`）睡 150 ms 后 `left==0` → `Ok`；仍不清 → `SiteChanged`。
+- **低 #3（`attach_script` 文件输入全文档查）→ 已修**：改为取根之后 `root.querySelector('input[type="file"]')`；单测加断言。
+- **自查时序补丁**：点掉最后一个附件的点击后也睡 150 ms（让 React 提交）再返回，避免紧接着的 `attach_script` `left` 守卫 / `submit_script` 读到未卸载的按钮；单测加断言。
+- **低 #4（第 48 轮段行号漂移）→ 已修**：rev2 段给出终态行号表并声明取代前两段的全部源码行号。
+- **低 #5（MB / MiB）→ 已修**：命中仅在 `dist/MuseDesk/README.txt`（`rust/README.md` 本来写 MiB），改为 `6 MiB（6,291,456 字节）/ 12 MiB（12,582,912 字节）` 并写明「输入框根内」。
+- **NOTE #6**：本轮 `rev61_cargo_ws.out` / `rev61_smoke.out` 末尾落盘 `rc=0`。**NOTE #7**：两个毫秒级窗口未改，如实保留。**NOTE #8**：新真站跑 `sawSend: true`。
+- **重测与对照**：`video_site` 16 passed；workspace `0/35/35/6/23/13/4/26/13/32/19/13` rc=0；`ui_smoke` 336 rc=0；G1–G5 全红（`89a59956018efaa7` / `328f1676577f494d` 逐字节恢复）；release 2m 08s exit=0；dist 重建（exe 8,560,640 B sha `e0a86264…`、README.txt 2,845 B sha `57996938…`、zip 2,741,621 B sha `943f11e2…`）；rev2 真站复验 `proj-1a297fddb56-0` / `vt-60383a74` 成片 17,893,514 B sha `ed1c3573…`（`sawSend: true`，根内 t+222 ms 起两张缩略图 + `rrm=2`，发送后根内空）。

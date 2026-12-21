@@ -28,7 +28,7 @@ use musedesk_runtime::projects::{
 };
 use musedesk_runtime::site::is_muse_host;
 use musedesk_runtime::theater::extract_last_reply_script;
-use musedesk_runtime::video::{VideoAction, VideoError, VideoReply};
+use musedesk_runtime::video::{VideoAction, VideoError, VideoReply, VideoSubmit};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -1085,8 +1085,9 @@ impl NodeRunner for WebviewRunner {
     fn video(&self, action: &VideoAction) -> Result<VideoReply, VideoError> {
         match action {
             VideoAction::Submit(s) => {
-                let script = crate::video_site::submit_script(s);
-                let raw = video_eval(&self.app, &s.account_id, &script, 30_000)?;
+                // rev61 (script v4): the submit now includes the attachment step (firstFrame /
+                // refImages -> composer file input) under one turn lock; see video_submit.
+                let raw = video_submit(&self.app, s, 30_000)?;
                 Ok(VideoReply::Task(crate::video_site::task_from(&raw, "submit")?))
             }
             VideoAction::Poll {
@@ -1169,16 +1170,7 @@ fn video_eval_with(
     ensure_page: bool,
 ) -> Result<Value, VideoError> {
     let state = app.state::<AppState>();
-    let account = {
-        let inner = state.inner.lock().map_err(|_| VideoError::Io(lock_err()))?;
-        inner
-            .book
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .cloned()
-            .ok_or_else(|| VideoError::Config(format!("unknown account: {account_id}")))?
-    };
+    let account = video_account(&state, account_id)?;
     let turn = account_turn_lock(account_id);
     let _turn = turn
         .lock()
@@ -1194,6 +1186,197 @@ fn video_eval_with(
             .await
             .map_err(VideoError::Io)
     })
+}
+
+/// The `Account` a video action runs on (read from the account book, untouched by the action).
+fn video_account(
+    state: &AppState,
+    account_id: &str,
+) -> Result<musedesk_runtime::account::Account, VideoError> {
+    let inner = state.inner.lock().map_err(|_| VideoError::Io(lock_err()))?;
+    inner
+        .book
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .cloned()
+        .ok_or_else(|| VideoError::Config(format!("unknown account: {account_id}")))
+}
+
+/// P8.41 (script v4): one video `submit` including the attachment step. `firstFrame` /
+/// `refImages` are resolved from the project (artifact name / path / data URL) first — a bad
+/// ref fails here as a config error before the page is touched. Then the whole sequence
+/// (clear leftover attachments -> attach -> wait for the thumbnails -> send) runs under one
+/// per-account turn lock, so no other dispatch can type into the composer in between.
+///
+/// rev61 fix: the clear runs on BOTH paths. A submit without refs used to skip the composer
+/// check, so attachments left behind by a failed attach (or a manual upload) were sent along
+/// with the next prompt; now the composer is empty (or the clear reports why it is not)
+/// before `submit_script` clicks send.
+fn video_submit(app: &AppHandle, s: &VideoSubmit, timeout_ms: u64) -> Result<Value, VideoError> {
+    let state = app.state::<AppState>();
+    let store = workspace(&state);
+    let refs = crate::video_site::resolve_ref_images(&store, &s.project_id, s)?;
+    let account = video_account(&state, &s.account_id)?;
+    let turn = account_turn_lock(&s.account_id);
+    let _turn = turn
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tauri::async_runtime::block_on(async {
+        let win = activate_window(app, &state, &account)
+            .await
+            .map_err(VideoError::Io)?;
+        crate::video_site::ensure_video_page(&win, &account.url).await?;
+        if refs.is_empty() {
+            // no images for this task: only make sure nothing older is still attached
+            clear_composer_leftovers(&win).await?;
+        } else {
+            attach_ref_images(&win, &refs).await?;
+        }
+        let script = crate::video_site::submit_script(s);
+        eval_value(&win, &script, timeout_ms)
+            .await
+            .map_err(VideoError::Io)
+    })
+}
+
+/// v4: empties the composer attachment strip — one `移除附件` click per eval (React commits
+/// between evals), at most `CLEAR_TICKS` clicks. `left` is the number of buttons still mounted
+/// after that click, so `left == 0` means the click removed the last attachment (or there was
+/// nothing to remove) and the helper returns `Ok`; the previous revision demanded an extra
+/// `removed != true` and reported a "still holds" error on the very tick that emptied the strip.
+/// The click that empties the strip still sleeps one tick before returning: the next step
+/// (`attach_script`'s `left` guard, or `submit_script`) must not observe a button React is
+/// about to unmount. A reply that is still generating (`status: "busy"`) stops the loop:
+/// `submit_script` reports `busy` right after, and the composer is not ours to touch while it
+/// streams. A missing composer root is `siteChanged` (from the script via `task_from`). More
+/// attachments than ticks is a non-retryable `siteChanged` (an `Io` here would retry the same
+/// loop).
+async fn clear_composer_leftovers(win: &tauri::WebviewWindow) -> Result<(), VideoError> {
+    use crate::video_site::{clear_attachment_script, task_from, SITE_SCRIPT_VERSION};
+    const CLEAR_TICKS: usize = 24;
+    let mut last_left: u64 = 0;
+    let mut clicks: usize = 0;
+    for _ in 0..CLEAR_TICKS {
+        let v = eval_value(win, &clear_attachment_script(), 10_000)
+            .await
+            .map_err(VideoError::Io)?;
+        if v.get("status").and_then(Value::as_str) == Some("busy") {
+            return Ok(());
+        }
+        task_from(&v, "clear")?;
+        last_left = v.get("left").and_then(Value::as_u64).unwrap_or(0);
+        let removed = v.get("removed").and_then(Value::as_bool) == Some(true);
+        if last_left == 0 && !removed {
+            // nothing was mounted: the composer was already clean
+            return Ok(());
+        }
+        if !removed {
+            // a non-empty strip without a click cannot happen with the current script
+            break;
+        }
+        clicks += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if last_left == 0 {
+            // that click removed the last attachment; the tick above let React commit it
+            return Ok(());
+        }
+    }
+    Err(VideoError::SiteChanged(format!(
+        "the composer still holds attachment(s) after {clicks} remove click(s) (left={last_left}, script v{SITE_SCRIPT_VERSION})"
+    )))
+}
+
+/// P8.41 (script v4): puts every resolved image into the composer's file input, then polls the
+/// composer root until every `img[alt="<name>"]` thumbnail is mounted AND the strip holds
+/// exactly one `移除附件` button per image (`REF_ATTACH_TIMEOUT_MS`). When the thumbnails do not
+/// show up (or the strip count does not match) the leftovers are cleared and the attach eval
+/// runs once more — a re-render that dropped the change event leaves the input empty again.
+/// Every failed attempt clears the strip, including the last one: nothing that did mount may
+/// ride along with a later submit. Still missing after that is a `siteChanged`
+/// (non-retryable) that names the images and the script version.
+async fn attach_ref_images(
+    win: &tauri::WebviewWindow,
+    refs: &[crate::video_site::RefImage],
+) -> Result<(), VideoError> {
+    use crate::video_site::{
+        attach_script, attach_state_script, task_from, REF_ATTACH_POLL_MS, REF_ATTACH_TIMEOUT_MS,
+        SITE_SCRIPT_VERSION,
+    };
+    let names: Vec<String> = refs.iter().map(|r| r.name.clone()).collect();
+    let mut last_missing: Vec<String> = names.clone();
+    let mut last_left: u64 = 0;
+    clear_composer_leftovers(win).await?;
+    for _ in 0..2 {
+        let v = eval_value(win, &attach_script(refs), 30_000)
+            .await
+            .map_err(VideoError::Io)?;
+        task_from(&v, "attach")?;
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(REF_ATTACH_TIMEOUT_MS);
+        loop {
+            let st = eval_value(win, &attach_state_script(&names), 10_000)
+                .await
+                .map_err(VideoError::Io)?;
+            task_from(&st, "attach_state")?;
+            let left = st.get("leftovers").and_then(Value::as_u64).unwrap_or(0);
+            last_left = left;
+            if st.get("ready").and_then(Value::as_bool) == Some(true) && left == names.len() as u64
+            {
+                return Ok(());
+            }
+            if st.get("ready").and_then(Value::as_bool) == Some(true) {
+                // every thumbnail is there but the strip has more (or fewer) attachments:
+                // never send an image the task did not ask for
+                last_missing = Vec::new();
+            } else {
+                last_missing = st
+                    .get("missing")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| names.clone());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(REF_ATTACH_POLL_MS)).await;
+        }
+        // both attempts (not only the retry) clear what did mount: the composer must be empty
+        // when we give up so the next submit cannot send a half-attached image list
+        if let Err(clear_err) = clear_composer_leftovers(win).await {
+            return Err(VideoError::SiteChanged(format!(
+                "{}; the composer could not be cleared afterwards either: {} (script v{SITE_SCRIPT_VERSION})",
+                attach_failure_detail(&last_missing, last_left, names.len()),
+                clear_err.message()
+            )));
+        }
+    }
+    Err(VideoError::SiteChanged(format!(
+        "{} (script v{SITE_SCRIPT_VERSION})",
+        attach_failure_detail(&last_missing, last_left, names.len())
+    )))
+}
+
+/// The human-readable half of the `attach_ref_images` failure: which image names never showed
+/// up, or (empty `missing`) that the strip held a different number of attachments than the
+/// task asked for.
+fn attach_failure_detail(missing: &[String], left: u64, expected: usize) -> String {
+    if missing.is_empty() {
+        format!(
+            "the composer attachment strip held {left} attachment(s) after attaching {expected} image(s)"
+        )
+    } else {
+        format!(
+            "the composer never showed the attachment(s) {} within {} ms (left={left}, expected={expected})",
+            missing.join(", "),
+            crate::video_site::REF_ATTACH_TIMEOUT_MS
+        )
+    }
 }
 
 /// Starts the in-page fetch (credentials included) and reads `window.__musedeskVideoDl` back
