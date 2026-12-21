@@ -1702,6 +1702,33 @@ textarea (no arbitrary fallback), and cancel closes a stale lightbox first. Desk
 counterfactuals G1–G4 (`verify-shell/p836_cf_rev56.py`, backup 24,991 B): 1 / 1 / 2 / 2 red,
 restored identical.
 
+Forty-second pass (P8.38 rev58 — the last six notes from rev55 / rev56; the Forty-first pass,
+rev57, was the environment-only `0x80080005` investigation recorded in `VERIFICATION.md` round 41
+and a launch note above, no code change). The poll sleep is now
+clamped by the deadline (`sleep(poll_ms.min(remaining))` in the busy branch and at the loop tail),
+so a 60 s `pollMs` cannot oversleep `timeoutSec`; a `VideoAction::Cancel` is only sent when the task
+has started (`video_started`: a `remote_id` or past `Submitting` / `Queued` — `cancel_remote_if_started`,
+shared by the submit / poll cancel-flag paths and `video_timeout`), so the submit phase does not
+click the page's stop button for someone else while a task that is still generating without a
+remote id (the v2 chat flow gets the uuid only with the final video bubble) is still cancelled; a
+new `VideoAction::CloseLightbox` (`close_lightbox`; desktop: `video_eval_raw` +
+`CLOSE_LIGHTBOX_SCRIPT`, no `ensure_video_page`) is sent by `video_timeout` and `fail_video` once
+the task has started (`dismiss_video_lightbox`), so a timeout or a failure leaves the account page
+on the chat instead of on the video modal and a submit-phase failure does not activate the account
+window for a lightbox it never opened; `video_download` closes the lightbox through the same raw
+eval (it no longer reloads the chat and clears `window.__musedeskVideoBase` after the bytes are
+read); `HAS_PROMPT_SCRIPT` only accepts the composer textarea
+(`textarea[data-hatch-composer-prehydration-input]`, no arbitrary `textarea` fallback); and
+`cancel_script` replies `{status:"not_running"}` instead of `cancelled` when no stop button is
+mounted (the desktop Cancel branch maps that to a Config error). `SITE_SCRIPT_VERSION` 2 → 3.
+Desktop tests 25 → 26 (`video_site::tests` 9, new `rev58_probe_and_cancel_report_the_truth`);
+`p8_video` 15 → 18 (new `video_generate_poll_sleep_never_overshoots_the_deadline`,
+`video_generate_cancel_still_sent_while_generating_without_remote_id`,
+`video_generate_failure_closes_the_lightbox`); smoke unchanged at 331. Counterfactuals G1–G7
+(`verify-shell/p836_cf_rev58.py`, backup `video_site.rs` 27,003 B / `executor.rs` 141,651 B):
+1 / 1 / 1 / 1 / 1 / 2 / 3 red, restored identical. Docs: `DESIGN-video.md` §13,
+`VERIFICATION.md` round 42.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site

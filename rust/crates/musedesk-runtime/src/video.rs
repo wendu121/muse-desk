@@ -244,22 +244,29 @@ pub enum VideoAction {
         account_id: String,
         remote_id: Option<String>,
     },
+    /// P8.38 (rev58): dismiss the video lightbox the poll opened — no task context, used after
+    /// a failure / timeout (the desktop download path closes its own lightbox after reading the
+    /// bytes, so the executor does not send this after a successful download).
+    CloseLightbox {
+        account_id: String,
+    },
 }
 
 impl VideoAction {
-    /// Short label used by tests / events (`submit`, `poll`, `download`, `cancel`).
+    /// Short label used by tests / events (`submit`, `poll`, `download`, `cancel`, `close_lightbox`).
     pub fn label(&self) -> &'static str {
         match self {
             VideoAction::Submit(_) => "submit",
             VideoAction::Poll { .. } => "poll",
             VideoAction::Download { .. } => "download",
             VideoAction::Cancel { .. } => "cancel",
+            VideoAction::CloseLightbox { .. } => "close_lightbox",
         }
     }
 }
 
-/// Reply of one action: a task snapshot for `Submit` / `Poll` / `Cancel`, the mp4 bytes for
-/// `Download`.
+/// Reply of one action: a task snapshot for `Submit` / `Poll` / `Cancel` / `CloseLightbox`,
+/// the mp4 bytes for `Download`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoReply {
     Task(VideoTask),

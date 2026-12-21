@@ -31,8 +31,10 @@ use serde_json::Value;
 use tauri::WebviewWindow;
 
 /// Bumped whenever a selector changes; quoted in every `siteChanged` message.
-/// v2 = chat flow (muse.ai has no `/video` page; see the module docs).
-pub const SITE_SCRIPT_VERSION: u32 = 2;
+/// v2 = chat flow (muse.ai has no `/video` page; see the module docs); v3 = rev58: the composer
+/// probe only accepts the composer textarea and `cancel` reports `not_running` when no stop
+/// button is mounted.
+pub const SITE_SCRIPT_VERSION: u32 = 3;
 
 /// The chat root on the account's host — the video generation composer lives there.
 pub const CHAT_PATH: &str = "/";
@@ -47,8 +49,9 @@ fn js(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// True when the chat composer is on screen (the video prompt box of script v2).
-pub const HAS_PROMPT_SCRIPT: &str = "(function(){ return !!(document.querySelector('textarea[data-hatch-composer-prehydration-input]') || document.querySelector('textarea')); })()";
+/// True when the chat composer is on screen (the video prompt box of script v2). rev58: only
+/// the composer textarea — an arbitrary `textarea` on some other route is not a composer.
+pub const HAS_PROMPT_SCRIPT: &str = "(function(){ return !!document.querySelector('textarea[data-hatch-composer-prehydration-input]'); })()";
 
 /// Types the prompt into the chat composer and clicks send. Returns `{ status: "processing",
 /// progress: 0 }` on success, or `{ error: "busy" | "siteChanged" | "auth", message }`.
@@ -169,6 +172,8 @@ pub fn poll_script(remote_id: Option<&str>) -> String {
 }
 
 /// Stops the running reply: the composer swaps send for stop while the site is generating.
+/// rev58: when no stop button is mounted the reply is `{ status: "not_running" }` — `cancelled`
+/// is only reported after a stop button was actually clicked.
 pub fn cancel_script(remote_id: Option<&str>) -> String {
     let rid = match remote_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => js(id),
@@ -184,7 +189,7 @@ pub fn cancel_script(remote_id: Option<&str>) -> String {
   }}
   var b = document.querySelector('[data-hatch-composer-action="stop"] button') || document.querySelector('[data-testid="hatch-composer-stop-button"]');
   if (b) {{ b.click(); return {{ status: "cancelled", remoteId: {rid} }}; }}
-  return {{ status: "cancelled", remoteId: {rid} }};
+  return {{ status: "not_running", remoteId: {rid} }};
 }})()"#,
         rid = rid,
     )
@@ -421,8 +426,44 @@ mod tests {
         assert!(s.contains("hatch-composer-stop-button"), "{s}");
         assert!(s.contains("remoteId: \"rid-1\""), "{s}");
         assert!(s.contains("data-hatch-media-lightbox"), "cancel closes a stale lightbox first: {s}");
+        assert!(
+            s.contains("if (b) { b.click(); return { status: \"cancelled\", remoteId: \"rid-1\" }; }"),
+            "cancelled only after the stop button was clicked: {s}"
+        );
+        assert!(
+            s.contains("return { status: \"not_running\", remoteId: \"rid-1\" };"),
+            "no stop button is not a cancel (rev58): {s}"
+        );
         let s = cancel_script(None);
         assert!(s.contains("remoteId: null"), "{s}");
+    }
+
+    #[test]
+    fn rev58_probe_and_cancel_report_the_truth() {
+        // rev58 (rev56 NOTE): the composer probe only accepts the chat composer textarea —
+        // an arbitrary textarea on another route is not a composer
+        assert!(
+            HAS_PROMPT_SCRIPT.contains("document.querySelector('textarea[data-hatch-composer-prehydration-input]')"),
+            "{HAS_PROMPT_SCRIPT}"
+        );
+        assert!(
+            !HAS_PROMPT_SCRIPT.contains("|| document.querySelector('textarea')"),
+            "no arbitrary textarea fallback: {HAS_PROMPT_SCRIPT}"
+        );
+        // rev58 (rev56 NOTE): cancel reports `cancelled` only on the `if (b)` branch
+        let c = cancel_script(Some("rid-1"));
+        assert_eq!(
+            c.matches("status: \"cancelled\"").count(),
+            1,
+            "cancelled must only be inside the if (b) branch: {c}"
+        );
+        assert!(c.contains("return { status: \"not_running\""), "{c}");
+        // the probe change bumped the script version quoted in every siteChanged message
+        assert_eq!(SITE_SCRIPT_VERSION, 3);
+        let s = submit_script(&submit());
+        assert!(s.contains("var v = 3;"), "{s}");
+        let p = poll_script(None);
+        assert!(p.contains("var v = 3;"), "{p}");
     }
 
     #[test]

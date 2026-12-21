@@ -1089,7 +1089,28 @@ impl NodeRunner for WebviewRunner {
             } => {
                 let script = crate::video_site::cancel_script(remote_id.as_deref());
                 let raw = video_eval(&self.app, account_id, &script, 20_000)?;
+                // rev58: no stop button on the page means nothing is generating — do not claim
+                // the task was cancelled
+                if raw.get("status").and_then(Value::as_str) == Some("not_running") {
+                    return Err(VideoError::Config(
+                        "cancel: no stop button on the page (nothing is generating)".into(),
+                    ));
+                }
                 Ok(VideoReply::Task(crate::video_site::task_from(&raw, task_id)?))
+            }
+            VideoAction::CloseLightbox { account_id } => {
+                // rev58: dismiss the video lightbox directly — no ensure_video_page (an ensure
+                // could navigate the page while the modal is open)
+                let raw = video_eval_raw(
+                    &self.app,
+                    account_id,
+                    crate::video_site::CLOSE_LIGHTBOX_SCRIPT,
+                    10_000,
+                )?;
+                Ok(VideoReply::Task(crate::video_site::task_from(
+                    &raw,
+                    "close_lightbox",
+                )?))
             }
             VideoAction::Download { account_id, url, .. } => {
                 let url = url.clone().ok_or_else(|| {
@@ -1102,12 +1123,34 @@ impl NodeRunner for WebviewRunner {
 }
 
 /// Runs one video script on the account webview: activates the window, makes sure it is on the
-/// video page, then evals the script while holding the per-account turn lock.
+/// chat page, then evals the script while holding the per-account turn lock.
 fn video_eval(
     app: &AppHandle,
     account_id: &str,
     script: &str,
     timeout_ms: u64,
+) -> Result<Value, VideoError> {
+    video_eval_with(app, account_id, script, timeout_ms, true)
+}
+
+/// P8.38 (rev58): evals without `ensure_video_page` — for scripts that must not navigate the
+/// page (closing the lightbox: a page ensure could reload the chat and clear the thread and
+/// `window.__musedeskVideoBase`).
+fn video_eval_raw(
+    app: &AppHandle,
+    account_id: &str,
+    script: &str,
+    timeout_ms: u64,
+) -> Result<Value, VideoError> {
+    video_eval_with(app, account_id, script, timeout_ms, false)
+}
+
+fn video_eval_with(
+    app: &AppHandle,
+    account_id: &str,
+    script: &str,
+    timeout_ms: u64,
+    ensure_page: bool,
 ) -> Result<Value, VideoError> {
     let state = app.state::<AppState>();
     let account = {
@@ -1128,7 +1171,9 @@ fn video_eval(
         let win = activate_window(app, &state, &account)
             .await
             .map_err(VideoError::Io)?;
-        crate::video_site::ensure_video_page(&win, &account.url).await?;
+        if ensure_page {
+            crate::video_site::ensure_video_page(&win, &account.url).await?;
+        }
         eval_value(&win, script, timeout_ms)
             .await
             .map_err(VideoError::Io)
@@ -1154,8 +1199,9 @@ fn video_download(app: &AppHandle, account_id: &str, url: &str) -> Result<Vec<u8
                 return Err(VideoError::Io("the video page returned 0 bytes".into()));
             }
             // script v2: the poll opened the lightbox to mount the player — close it again so
-            // the account window goes back to the chat once the bytes are safe on disk
-            let _ = video_eval(app, account_id, crate::video_site::CLOSE_LIGHTBOX_SCRIPT, 10_000);
+            // the account window goes back to the chat once the bytes are safe on disk.
+            // rev58: eval the close script directly (no ensure_video_page — see video_eval_raw)
+            let _ = video_eval_raw(app, account_id, crate::video_site::CLOSE_LIGHTBOX_SCRIPT, 10_000);
             return Ok(bytes);
         }
         if std::time::Instant::now() >= deadline {

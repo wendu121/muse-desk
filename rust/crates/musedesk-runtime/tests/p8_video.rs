@@ -162,6 +162,9 @@ struct VideoRunner {
     /// `(action label, store, project_id)`: when the driver is asked to do that action it also
     /// raises the project cancel flag, the way a user pressing Stop mid-task would.
     cancel_on: RefCell<Option<(String, Store, String)>>,
+    /// rev58: the v2 chat flow's submit reply carries no remote id (the uuid comes only with
+    /// the final video bubble) — clear it on the driver snapshot to simulate that.
+    submit_no_remote: RefCell<bool>,
 }
 
 impl VideoRunner {
@@ -173,7 +176,13 @@ impl VideoRunner {
             poll_fail: RefCell::new(VecDeque::new()),
             download_fail: RefCell::new(VecDeque::new()),
             cancel_on: RefCell::new(None),
+            submit_no_remote: RefCell::new(false),
         }
+    }
+
+    fn submit_without_remote_id(&self) -> &Self {
+        *self.submit_no_remote.borrow_mut() = true;
+        self
     }
 
     /// Raises the cancel flag as soon as the driver performs `label` (`submit` / `poll` / ...).
@@ -230,7 +239,11 @@ impl NodeRunner for VideoRunner {
                 if let Some(e) = self.submit_fail.borrow_mut().pop_front() {
                     return Err(e);
                 }
-                self.driver.submit(s).map(VideoReply::Task)
+                let mut t = self.driver.submit(s)?;
+                if *self.submit_no_remote.borrow() {
+                    t.remote_id = None;
+                }
+                Ok(VideoReply::Task(t))
             }
             VideoAction::Poll {
                 task_id, remote_id, ..
@@ -256,6 +269,10 @@ impl NodeRunner for VideoRunner {
                 .driver
                 .cancel(task_id, remote_id.as_deref())
                 .map(VideoReply::Task),
+            // rev58: lightbox dismiss — no task row to touch, just record the action
+            VideoAction::CloseLightbox { .. } => Ok(VideoReply::Task(
+                MockVideoDriver::snapshot("close_lightbox", VideoStatus::Processing, 0),
+            )),
         }
     }
 }
@@ -494,6 +511,7 @@ fn video_generate_timeout_cancels_the_remote_and_fails_retryable() {
     // both attempts timed out and cancelled their remote task
     assert_eq!(runner.count("submit"), 2, "{:?}", runner.actions());
     assert_eq!(runner.count("cancel"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("close_lightbox"), 2, "timeout dismisses the lightbox: {:?}", runner.actions());
     assert_eq!(runner.count("download"), 0);
     let rows = tasks(&store, &project.id);
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -575,7 +593,11 @@ fn video_generate_busy_backoff_never_overshoots_the_deadline() {
     assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
     let err = exec.state.runs["v"].error.clone().unwrap_or_default();
     assert!(err.contains("timed out after 1s"), "{err}");
-    assert_eq!(runner.count("cancel"), 2, "{:?}", runner.actions());
+    // rev58: submit never returned a remote id — nothing to cancel on the site (the old code
+    // clicked the page's stop button twice), and a submit failure never opened the lightbox
+    // so it does not activate the account window to dismiss it either
+    assert_eq!(runner.count("cancel"), 0, "no remote id -> no cancel: {:?}", runner.actions());
+    assert_eq!(runner.count("close_lightbox"), 0, "submit phase opened no lightbox: {:?}", runner.actions());
     assert_eq!(runner.count("download"), 0);
     let rows = tasks(&store, &project.id);
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -584,6 +606,112 @@ fn video_generate_busy_backoff_never_overshoots_the_deadline() {
             && r.error.as_deref().unwrap_or("").contains("timeout after 1s")),
         "{rows:?}"
     );
+}
+
+#[test]
+fn video_generate_poll_sleep_never_overshoots_the_deadline() {
+    // rev58 (rev55 NOTE): the poll sleep is clamped by the deadline — with a 5 s pollMs under
+    // a 1 s budget the task must time out at ~1 s per attempt, not sleep the whole interval.
+    let (store, project, bot) = setup("poll-deadline");
+    let runner = VideoRunner::new();
+    runner.snap(VideoStatus::Processing, 30, None);
+    let mut cfg = video_cfg(&bot);
+    cfg["timeoutSec"] = json!(1);
+    cfg["pollMs"] = json!(5000);
+    let started = std::time::Instant::now();
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, cfg),
+        &runner,
+        3_000,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "poll sleep overshot the 1s deadline: {elapsed:?}"
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("timed out after 1s"), "{err}");
+    // one poll per attempt (the submit snapshot carries remote-1), then cancel + dismiss
+    assert_eq!(runner.count("poll"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("cancel"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("close_lightbox"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("download"), 0);
+}
+
+#[test]
+fn video_generate_cancel_still_sent_while_generating_without_remote_id() {
+    // rev58 (review fix): in the v2 chat flow the submit reply carries no remote id — the uuid
+    // only appears with the final video bubble. A timeout or a user cancel while the task is
+    // still generating (poll phase, status Processing, remote_id None) must still click the
+    // stop button; only the submit phase (status Submitting) has nothing to cancel.
+    let (store, project, bot) = setup("no-rid-poll");
+    let runner = VideoRunner::new();
+    runner.submit_without_remote_id();
+    runner.snap(VideoStatus::Processing, 30, None);
+    let mut cfg = video_cfg(&bot);
+    cfg["timeoutSec"] = json!(1);
+    cfg["pollMs"] = json!(1);
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, cfg),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    let err = exec.state.runs["v"].error.clone().unwrap_or_default();
+    assert!(err.contains("timed out after 1s"), "{err}");
+    assert_eq!(runner.count("cancel"), 2, "generating task is cancelled: {:?}", runner.actions());
+    assert_eq!(runner.count("close_lightbox"), 2, "{:?}", runner.actions());
+    assert_eq!(runner.count("download"), 0);
+
+    // the same in the user-cancel path: stop raised on the first poll (flag seen on the next tick)
+    let (store2, project2, bot2) = setup("no-rid-cancel");
+    let r2 = VideoRunner::new();
+    r2.submit_without_remote_id();
+    r2.snap(VideoStatus::Processing, 20, None);
+    r2.cancel_on("poll", &store2, &project2.id);
+    let mut cfg2 = video_cfg(&bot2);
+    cfg2["timeoutSec"] = json!(30);
+    let exec2 = run(
+        &store2,
+        &project2,
+        single(NodeKind::VideoGenerate, cfg2),
+        &r2,
+        3_000,
+    );
+    assert_eq!(exec2.state.runs["v"].state, NodeState::Cancelled);
+    assert_eq!(r2.count("cancel"), 1, "user cancel still stops the site: {:?}", r2.actions());
+    assert_eq!(r2.count("download"), 0);
+}
+
+#[test]
+fn video_generate_failure_closes_the_lightbox() {
+    // rev58 (rev56 NOTE): a failing poll (a site error here) leaves the lightbox the poll
+    // opened — the failure path must dismiss it; a non-retryable error is not retried and
+    // never cancels the remote.
+    let (store, project, bot) = setup("fail-lightbox");
+    let runner = VideoRunner::new();
+    runner.snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"));
+    runner
+        .poll_fail
+        .borrow_mut()
+        .push_back(VideoError::SiteChanged("poll: selector gone (script v3)".into()));
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, video_cfg(&bot)),
+        &runner,
+        3_000,
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Failed);
+    assert_eq!(runner.count("poll"), 1, "{:?}", runner.actions());
+    assert_eq!(runner.count("close_lightbox"), 1, "failure dismisses the lightbox: {:?}", runner.actions());
+    assert_eq!(runner.count("cancel"), 0, "a site change does not cancel: {:?}", runner.actions());
+    assert_eq!(runner.count("download"), 0);
 }
 
 #[test]

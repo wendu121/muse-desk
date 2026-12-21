@@ -2313,7 +2313,7 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 
 - poll 灯箱归属（中）：`var mine = !!lb && (!id || title.indexOf(id) >= 0)`；灯箱不属于本任务（上次超时/取消/下载失败遗留，或轮询中用户点了别的视频）→ 点关闭（否则 `Escape`）再报 `processing 55`，不再卡在 60 直到 `timeoutSec`；自己的灯箱无 `<video>` → `65`；`<video>` 在但 `videoWidth/videoHeight` 为 0 → `80`（真站探针 `poll_rid#1` 曾拿到 0×0），两轴都 >0 才 `completed`。
 - 失败文案要 `seen &&`（低）：页面刷新丢 `__musedeskVideoLastBody` 时（`seen` 空）不会把屏幕上旧的失败文案判成这次任务的失败。
-- submit 只认 composer 选择器（低）：去掉任意 `textarea` 回退（`HAS_PROMPT_SCRIPT` 仍保留回退，未改）。
+- submit 只认 composer 选择器（低）：去掉任意 `textarea` 回退（`HAS_PROMPT_SCRIPT` 当时仍保留回退，P8.38 已收紧，见第四十二轮）。
 - `cancel_script` 先关残留灯箱再点 stop（低）。
 - 末尾多余空行已删（低，`video_site.rs` 现 24,991 B / 506 行）；测试新增 `rev56_guards_stale_lightbox_zero_size_and_old_failure_line`，submit / poll / cancel 三条补断言。
 
@@ -2333,10 +2333,10 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 
 - 聊天流**控制不了时长 / 画幅**：真站自己决定（观测到 10 s、1280×720），`durationSec` / `aspect` 只留在任务行当请求值；要 9:16 / 5 s 只能写进 prompt 措辞，未验证有效。
 - `poll_script` 靠 `window.__musedeskVideoBase` 基线认新气泡；页面若在 submit 与 poll 之间整页刷新（或壳重启），基线丢失 → 脚本重置基线并继续等，**这次已生成的视频不会被认领**，只能等 `timeoutSec`。
-- `data-hatch-*` / `aria-label` 全是 muse.ai 的内部命名，站点改版会整体失效；`SITE_SCRIPT_VERSION` 现为 2。
+- `data-hatch-*` / `aria-label` 全是 muse.ai 的内部命名，站点改版会整体失效；`SITE_SCRIPT_VERSION` 当时为 2（P8.38 后为 3，见第四十二轮）。
 - 完成判定依赖「灯箱打开后 `<video src>` 是 `blob:` 或 `https:`」；`blob:` 生命周期只到页面卸载，下载必须在同页完成（现在就是这样）。
-- 上一轮挂起项里 M4 已做；仍挂起：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（本轮产物 12.8 MB，UI 里点预览会 `alert`）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、rev55 的两条 NOTE（poll 侧 sleep 未按 remaining 钳制；submit 阶段 `remote_id` 为空仍发 Cancel —— 现在 cancel 脚本对 `null` 安全，无实际副作用）。
-- rev56 NOTE（未修，不阻塞）：`video_timeout` / 失败路径不关灯箱（靠下一次 poll 的 `mine=false` 关，或 cancel 关）；`video_download` 的 `CLOSE_LIGHTBOX_SCRIPT` 走 `video_eval`，会先过 `ensure_video_page`（灯箱开时 `textarea` 仍在 DOM，不导航）；`HAS_PROMPT_SCRIPT` 仍回退任意 `textarea`；`cancel_script` 找不到 stop 也回 `cancelled`（无害）。
+- 上一轮挂起项里 M4 已做；仍挂起：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（本轮产物 12.8 MB，UI 里点预览会 `alert`）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、rev55 的两条 NOTE（poll 侧 sleep 未按 remaining 钳制；submit 阶段 `remote_id` 为空仍发 Cancel —— 现在 cancel 脚本对 `null` 安全，无实际副作用；**两条均已在 P8.38 闭合（第二条的判据为 `video_started`：submit 阶段不发，生成中无 `remoteId` 仍发），见第四十二轮**）。
+- rev56 NOTE（未修，不阻塞）：`video_timeout` / 失败路径不关灯箱（靠下一次 poll 的 `mine=false` 关，或 cancel 关）；`video_download` 的 `CLOSE_LIGHTBOX_SCRIPT` 走 `video_eval`，会先过 `ensure_video_page`（灯箱开时 `textarea` 仍在 DOM，不导航）；`HAS_PROMPT_SCRIPT` 仍回退任意 `textarea`；`cancel_script` 找不到 stop 也回 `cancelled`（无害）。（**四条均已在 P8.38 闭合**，见第四十二轮。）
 - **环境发现（不是代码问题）**：运行中的壳里 `ensure_account_window` 新建账号 webview 一律 `HRESULT 0x80080005 服务器运行失败`（`activate_account` 切号、`create_account` 新号均复现，见 `verify-shell/m4_act.mjs` / `m4_tmp.mjs`）；启动时按 `settings.activeAccountId` 建的那个窗口正常。本轮把 `accounts.json` 的 `activeAccountId` 临时指向 muse-A 后重启才拿到 muse-A 的窗口（收尾已按 `p836m4_accounts.backup.json` 还原）。**已在 P8.37 查明**：不是应用缺陷 —— 工具沙箱注入的 `tsbx.dll` 绑在每次工具调用的会话上，调用一结束该进程里的 WebView2 环境创建就 `0x80080005` / 卡死（见「第四十一轮（P8.37）」；配方：发起启动的那次调用必须活着）。
 
 ### 第四十一轮（P8.37）：`ensure_account_window` 的 `0x80080005` 排查（环境结论，无代码改动）
@@ -2381,3 +2381,34 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 
 - 本轮没有代码改动，没有新的代码缺口；上一轮 rev56 的挂起项与 NOTE 全部照旧（`video_compose` 缺 ffmpeg、>8 MB 预览无 asset protocol、`firstFrame` / `refImages` 未接、真人手拖 / 触屏 / 高 DPI、rev55 的 2 条 NOTE + rev56 的 4 条 NOTE，见上一节）。
 - `tsbx.dll` 只做了黑盒归因（模块列表 + 会话变量 + A/B 时序），没有反编译它；`0x80080005` 与「卡死」两种表现的内部差异未再细分（都是调用结束后才出现，不影响配方）。
+
+### 第四十二轮（P8.38）：闭合 rev55 / rev56 遗留的 6 条 NOTE
+
+上一轮收尾时挂着的 6 条 NOTE（rev55 两条 + rev56 四条）全部落地，不动状态机与站点流程，只收紧边界与清理路径：
+
+1. **poll sleep 按 remaining 钳制（rev55 NOTE）**：poll 循环的 busy 分支与循环尾都改成 `sleep(poll_ms.min(remaining))`（`executor.rs:2275-2283`），`pollMs` 上限 60 s 时不再超期一个轮询间隔才超时；submit 的 busy 退避上一轮已钳制。新测试 `video_generate_poll_sleep_never_overshoots_the_deadline`（`p8_video.rs:612`）：`timeoutSec 1 + pollMs 5000` 两次尝试合计约 2 s 超时（未钳制时对照 G3 跑 10.19 s）。
+2. **取消只看任务是否已启动（rev55 NOTE）**：新增 `Executor::video_started`（`executor.rs:2411`）—— `remote_id.is_some()` 或已过 `Submitting` / `Queued`（v2 聊天流 submit 不回 remoteId，uuid 要等最终视频气泡才出现，「还在生成」也得能取消）；`cancel_remote_if_started`（`executor.rs:2418`）只在 `video_started` 时发 `VideoAction::Cancel`，submit 循环 / poll 循环的取消路径 / `video_timeout` 共用。`video_generate_busy_backoff_never_overshoots_the_deadline` 的期望改为 `cancel == 0`、`close_lightbox == 0`；新测试 `video_generate_cancel_still_sent_while_generating_without_remote_id`（`p8_video.rs:645`）：submit 无 remoteId、poll 快照 `Processing`，timeout 与用户取消两条路径都 `cancel == 2`。
+3. **超时与失败路径关灯箱（rev56 NOTE）**：`VideoAction` 加 `CloseLightbox { account_id }`（`video.rs:250`，label `close_lightbox`）；`video_timeout`（`executor.rs:2444`）与 `fail_video`（`executor.rs:2380`，签名多一个 `runner` 参数，6 个调用点同步）都经 `dismiss_video_lightbox`（`executor.rs:2432`）发一次 —— 同样以 `video_started` 门控，submit 阶段失败没开过灯箱就不发（desktop 的 `video_eval_raw` 会 `activate_window`，不为没开的灯箱切窗抢焦点）。desktop 侧该动作走 `video_eval_raw` + `CLOSE_LIGHTBOX_SCRIPT`（`bot_cmds.rs:1101`）。新测试 `video_generate_failure_closes_the_lightbox`（`p8_video.rs:692`）：poll 报 `SiteChanged` → 不重试、不 Cancel、`close_lightbox == 1`。
+4. **`video_download` 关灯箱不再过 `ensure_video_page`（rev56 NOTE）**：`video_eval` 拆成 `video_eval_with(..., ensure_page: bool)`（`bot_cmds.rs:1148`）；`video_eval_raw`（`:1139`）不跑 `ensure_video_page`，`video_download` 收尾（`:1204`）与 `CloseLightbox` 动作都走它 —— 关灯箱不会在读 bytes 之后把聊天页重载、清掉线程与 `window.__musedeskVideoBase`。
+5. **`HAS_PROMPT_SCRIPT` 不再回退任意 `textarea`（rev56 NOTE）**：只认 `textarea[data-hatch-composer-prehydration-input]`（`video_site.rs:54`），别的路由上碰巧有 textarea 不会再被当成 composer。
+6. **`cancel_script` 找不到 stop 不再回 `cancelled`（rev56 NOTE）**：没有 stop 按钮时回 `{ status: "not_running", remoteId }`（`video_site.rs:192`）；desktop 的 Cancel 分支见 `not_running` 回 `VideoError::Config("cancel: no stop button on the page (nothing is generating)")`（`bot_cmds.rs:1094`），不再冒充已取消（运行时这一回复照旧被 `let _ =` 丢弃，无行为差异）。
+- `SITE_SCRIPT_VERSION` 2 → 3（`video_site.rs:37`）：探针选择器收紧 + `cancel` 返回值变化，`siteChanged` 文案里引用的版本随之变成 3。
+- 测试：desktop 25 → **26**（新 `rev58_probe_and_cancel_report_the_truth`，`video_site::tests` 8 → 9）；`p8_video` 15 → **18**（新 `video_generate_poll_sleep_never_overshoots_the_deadline`、`video_generate_cancel_still_sent_while_generating_without_remote_id`、`video_generate_failure_closes_the_lightbox`）；`cargo test --offline` 全量 `0 / 35 / 26 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 18 / 13` 全绿（留档 `verify-shell/rev58_cargo_test.out`）；`node rust/scripts/ui_smoke.mjs` 331 passed / 0 failed（本轮没动 UI，留档 `verify-shell/rev58_smoke.out`）。
+- 小清理：`verify-shell/p836_cf_rev56.py` 的 docstring 用法由 `G1|G2|G3` 补成 `G1|G2|G3|G4`。
+
+## 对照实验
+
+- 七组对照（G1–G7，`verify-shell/p836_cf_rev58.py`，备份 `verify-shell/video_site.rs.p838r58.bak` 27,003 B sha256 `a26d04aaacd65a91…` / `verify-shell/executor.rs.p838r58.bak` 141,651 B sha256 `4a5fdd4f8d2310d6…`，每组 `finally` 恢复并打印 `restored identical: True`，输出留档 `verify-shell/p838_cf_G1..G7.out`；跑前/跑后 `git diff -- rust/apps/desktop/src/video_site.rs rust/crates/musedesk-runtime/src/executor.rs | sha256sum` 均为 `2103062ca83d82eb…d2cf849866`）：
+  - G1（`video_started` 改回只看 `task.remote_id.is_some()`）→ **1 红**（17/1）：`video_generate_cancel_still_sent_while_generating_without_remote_id`（生成中无 remoteId 时不再发 Cancel）；
+  - G2（`video_started` 恒 `true`）→ **1 红**（17/1）：`video_generate_busy_backoff_never_overshoots_the_deadline`（submit 阶段就发 Cancel / 关灯箱）；
+  - G3（poll 循环尾 sleep 去掉 deadline 钳制，改回 `sleep(poll_ms)`）→ **1 红**（17/1，10.19 s）：`video_generate_poll_sleep_never_overshoots_the_deadline`；
+  - G4（`fail_video` 去掉 `dismiss_video_lightbox`）→ **1 红**（17/1）：`video_generate_failure_closes_the_lightbox`；
+  - G5（`HAS_PROMPT_SCRIPT` 恢复 `|| document.querySelector('textarea')` 回退）→ **1 红**（8/1）：`rev58_probe_and_cancel_report_the_truth`；
+  - G6（`cancel_script` 无 stop 时也回 `cancelled`）→ **2 红**（7/2）：`cancel_script_clicks_the_composer_stop_button`、`rev58_probe_and_cancel_report_the_truth`；
+  - G7（`video_timeout` 去掉 `dismiss_video_lightbox`）→ **3 红**（15/3）：`video_generate_timeout_cancels_the_remote_and_fails_retryable`、`video_generate_busy_backoff_never_overshoots_the_deadline`、`video_generate_poll_sleep_never_overshoots_the_deadline`。
+
+### 未验证 / 已知缺口（P8.38 后）
+
+- rev55 / rev56 的 6 条 NOTE 已闭合（见上），无新增代码缺口；`video_started` 门控（submit 阶段不 Cancel / 不关灯箱，生成中无 remoteId 仍取消）由单测与 G1 / G2 对照钉住。
+- 仍挂起（本轮没动）：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（12.8 MB 产物在 UI 里点预览只 `alert`）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI。
+- 本轮没有拉真壳、没有访问 muse.ai：`CloseLightbox` 走 `video_eval_raw`（不 ensure）与 `not_running` 的 desktop 侧分支只在单测 / 编译层验证；真站行为沿用 rev56 的探针留档（`close_lightbox => {closed:true, via:"button"}`、`after => {lb:false, base:1}`）。

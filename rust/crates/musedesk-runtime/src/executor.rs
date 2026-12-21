@@ -2125,11 +2125,8 @@ impl Executor {
         save_video_task(&self.store, self.persist, &self.project.id, &task)?;
         loop {
             if self.poll_cancel() {
-                let _ = runner.video(&VideoAction::Cancel {
-                    task_id: task_id.clone(),
-                    account_id: account_id.clone(),
-                    remote_id: task.remote_id.clone(),
-                });
+                // rev58: only a task that already has a remote id can be cancelled on the site
+                Self::cancel_remote_if_started(runner, &task);
                 task.status = VideoStatus::Cancelled;
                 task.error = Some("cancelled by user".into());
                 let _ = save_video_task(&self.store, self.persist, &self.project.id, &task);
@@ -2179,7 +2176,7 @@ impl Executor {
                     backoff = backoff.saturating_mul(2).min(MAX_BUSY_BACKOFF_MS);
                     continue;
                 }
-                Err(e) => return Err(self.fail_video(node_id, &mut task, e, &bot_id)),
+                Err(e) => return Err(self.fail_video(runner, node_id, &mut task, e, &bot_id)),
             }
         }
         save_video_task(&self.store, self.persist, &self.project.id, &task)?;
@@ -2204,7 +2201,13 @@ impl Executor {
                     .error
                     .clone()
                     .unwrap_or_else(|| "site reported failure".into());
-                return Err(self.fail_video(node_id, &mut task, VideoError::Config(msg), &bot_id));
+                return Err(self.fail_video(
+                    runner,
+                    node_id,
+                    &mut task,
+                    VideoError::Config(msg),
+                    &bot_id,
+                ));
             }
             // NOTE 2: a snapshot can come back already terminal (cancelled on the site, or the
             // row was interrupted by a restart) — stop polling instead of spinning to the deadline.
@@ -2217,6 +2220,7 @@ impl Executor {
                 let msg = task.error.clone().unwrap_or(fallback);
                 let st = task.status.as_str();
                 return Err(self.fail_video(
+                    runner,
                     node_id,
                     &mut task,
                     VideoError::Config(format!("task {st}: {msg}")),
@@ -2224,11 +2228,8 @@ impl Executor {
                 ));
             }
             if self.poll_cancel() {
-                let _ = runner.video(&VideoAction::Cancel {
-                    task_id: task_id.clone(),
-                    account_id: account_id.clone(),
-                    remote_id: task.remote_id.clone(),
-                });
+                // rev58: only a task that already has a remote id can be cancelled on the site
+                Self::cancel_remote_if_started(runner, &task);
                 task.status = VideoStatus::Cancelled;
                 task.error = Some("cancelled by user".into());
                 let _ = save_video_task(&self.store, self.persist, &self.project.id, &task);
@@ -2268,13 +2269,18 @@ impl Executor {
                 }
                 Err(e) if matches!(e, VideoError::Busy(_)) && poll_busy_left > 0 => {
                     poll_busy_left -= 1;
-                    std::thread::sleep(Duration::from_millis(cfg.poll_ms));
+                    // rev58 (rev55 NOTE): clamp the poll sleep to the deadline as well — with a
+                    // large pollMs (up to 60 s) the old sleep overslept timeoutSec by up to one
+                    // poll interval before the loop-top check could time out.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(Duration::from_millis(cfg.poll_ms).min(remaining));
                     continue;
                 }
-                Err(e) => return Err(self.fail_video(node_id, &mut task, e, &bot_id)),
+                Err(e) => return Err(self.fail_video(runner, node_id, &mut task, e, &bot_id)),
             }
             if !task.status.is_terminal() {
-                std::thread::sleep(Duration::from_millis(cfg.poll_ms));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(cfg.poll_ms).min(remaining));
             }
         }
 
@@ -2302,11 +2308,12 @@ impl Executor {
                     std::thread::sleep(Duration::from_millis(cfg.poll_ms));
                     continue;
                 }
-                Err(e) => return Err(self.fail_video(node_id, &mut task, e, &bot_id)),
+                Err(e) => return Err(self.fail_video(runner, node_id, &mut task, e, &bot_id)),
             }
         };
         if bytes.is_empty() {
             return Err(self.fail_video(
+                runner,
                 node_id,
                 &mut task,
                 VideoError::Io("downloaded 0 bytes".into()),
@@ -2367,14 +2374,18 @@ impl Executor {
     }
 
     /// Marks a video task failed, persists the row, records the event and turns the error into
-    /// the node failure (retryable only for Busy / Timeout / Io).
-    fn fail_video(
+    /// the node failure (retryable only for Busy / Timeout / Io). rev58: also dismisses the
+    /// lightbox the poll may have left open on the account page (a failure has no download step
+    /// that would close it).
+    fn fail_video<R: NodeRunner>(
         &mut self,
+        runner: &R,
         node_id: &str,
         task: &mut VideoTask,
         err: VideoError,
         bot_id: &str,
     ) -> NodeFail {
+        Self::dismiss_video_lightbox(runner, task);
         task.status = VideoStatus::Failed;
         task.error = Some(err.to_string());
         task.updated_at = self.now;
@@ -2393,9 +2404,43 @@ impl Executor {
         }
     }
 
+    /// rev58: a task counts as started once submit returned — either it already has a remote
+    /// id, or it is past the submitting phase. The v2 chat flow gets the uuid only with the
+    /// final video bubble, so a task that is still generating has no remote id yet and must
+    /// still be cancellable.
+    fn video_started(task: &VideoTask) -> bool {
+        task.remote_id.is_some()
+            || !matches!(task.status, VideoStatus::Submitting | VideoStatus::Queued)
+    }
+
+    /// rev58: only a started task has something to cancel on the site — before submit returned
+    /// a Cancel would click whatever stop button is on the page instead of this task's.
+    fn cancel_remote_if_started<R: NodeRunner>(runner: &R, task: &VideoTask) {
+        if Self::video_started(task) {
+            let _ = runner.video(&VideoAction::Cancel {
+                task_id: task.task_id.clone(),
+                account_id: task.account_id.clone(),
+                remote_id: task.remote_id.clone(),
+            });
+        }
+    }
+
+    /// rev58: the poll opens the lightbox to mount the player; a failure or a timeout has no
+    /// download step that would close it — dismiss it directly (no page ensure / navigation).
+    /// Only a started task can have opened the lightbox: a submit failure has nothing to
+    /// dismiss and the desktop eval would activate (and focus) the account window for nothing.
+    fn dismiss_video_lightbox<R: NodeRunner>(runner: &R, task: &VideoTask) {
+        if Self::video_started(task) {
+            let _ = runner.video(&VideoAction::CloseLightbox {
+                account_id: task.account_id.clone(),
+            });
+        }
+    }
+
     /// P8.36 (rev55): the one "timed out waiting for the site" path — shared by the submit busy
-    /// backoff and the poll loop. Cancels the remote task, marks the row failed with
-    /// `timeout after Ns`, records one `node.video_task` event and fails retryable.
+    /// backoff and the poll loop. Cancels the remote task (only when it was started), dismisses
+    /// the lightbox, marks the row failed with `timeout after Ns`, records one `node.video_task`
+    /// event and fails retryable.
     fn video_timeout<R: NodeRunner>(
         &mut self,
         runner: &R,
@@ -2404,11 +2449,8 @@ impl Executor {
         bot_id: &str,
         timeout_sec: u64,
     ) -> NodeFail {
-        let _ = runner.video(&VideoAction::Cancel {
-            task_id: task.task_id.clone(),
-            account_id: task.account_id.clone(),
-            remote_id: task.remote_id.clone(),
-        });
+        Self::cancel_remote_if_started(runner, task);
+        Self::dismiss_video_lightbox(runner, task);
         task.status = VideoStatus::Failed;
         task.error = Some(format!("timeout after {timeout_sec}s"));
         let _ = save_video_task(&self.store, self.persist, &self.project.id, task);
