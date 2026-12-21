@@ -2,6 +2,7 @@
 <!-- rev: p8.41-ref-images rev1 -->
 <!-- rev: p8.41-ref-images rev2 -->
 <!-- rev: p8.42-video-compose-real-ffmpeg rev1 -->
+<!-- rev: p8.43-video-compose-apad rev1 -->
 <!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
@@ -3932,3 +3933,53 @@ if let Some(rv) = &reviewer_id {
 - **NOTE #6（夹具留 `%TEMP%`）→ 已写进缺口**：与既有 `setup(tag)` 行为一致，不清理。
 
 **修复后重测**（`verify-shell/`）：`rev62_p8v_real.out` 20 passed / rc=0（4.36 s，五行证据含 `pixel(4,4)=rgb(128,128,128)`、`tone1=1.000s` + `aac,audio,1.000000`、`tone4=2.020s` + `aac,audio,2.020000`）；`rev62_p8v_noenv.out` 20 passed / rc=0（2.46 s，带 skipped 行）；`rev62_cargo_ws.out` 220 passed / 14 段 / rc=0；`rev62_smoke.out` 336 passed / rc=0；`rev62_cf_run.out` CF1–CF4 全 rc=101（`:1470` / `:1589` `aac,audio,4.000000` / `:1551` / `:1535` `rgb(253,0,0)`），`restored identical: True (48156f40bef1ccbba1b5695f7f5a6f891ba6f9e869002941e7199037dbfc449f)`。`p8_video.rs` 终态 1603 行、sha256 `f9bd5765ca63c01e…`。
+
+---
+
+## rev63：P8.43 `video_compose` 短音轨补静音（`-af apad`）（第五十轮，代码轮）审议
+
+- 审议者：独立只读 sub-agent `agent-e702c44d-9d9e-4ecf-8693-ed35b753fd71`（全文留档 `verify-shell/rev63_review.md`）
+- 对象：`video.rs`（978 → 993，`3050a6bbecdc7ed2…`）、`tests/p8_video.rs`（1603 → 1607，`3765511e9e81cb4d…`）、`VERIFICATION.md` rev63 节、`rust/README.md` 第五十轮段、`verify-shell/rev63_*`、`dist/` 三件
+- 结论：**PASS WITH NOTES**（高 0 / 中 1 / 低 8 / NOTE 3）
+
+### 发现
+
+#### 高
+无
+
+#### 中
+1. **`apad` 的终止完全依赖 `-shortest`，而 ffmpeg 子进程没有超时**（`executor.rs:2551-2553`）——`Command::new(&ffmpeg).args(&args).output()` 无超时、`ffmpeg` 缺省取 PATH（`:2536-2540`）；「ffmpeg 会自己结束」靠 `-shortest` 压住无限的 `apad`（实测去掉 `-shortest` 只留 `-af apad`：6 s 后仍在写、文件涨到 786,480 B、`timeout` rc=124）。换别的 ffmpeg 构建对 `apad`/`-shortest` 处理不同 → 无限写盘 + 节点永不返回 + 无中止手段。两种修法：给子进程加超时/kill，或把终止条件从 `-shortest` 摘下来（已知画面总时长用 `apad=whole_dur=…` / `-t`）。
+
+#### 低
+1. **文档说「加 4 条断言」，实为 5 条 `assert!`**（`VERIFICATION.md` rev63 节 3 处）——`video.rs:955-963` 是 5 条。
+2. **「同一把 ffmpeg 4.1」不实**——ffmpeg `N-92722-gf22fcd4483`（2018-12，4.1-era）+ ffprobe `2023-02-13-git-2296078397`，两个构建差 4 年。
+3. **「两种都在 1 s 内出片（无挂起）」不可复现**——实测冷启动 2.62 s、另两次 1.06 s / 0.52 s；应写 rc=0 正常结束 + 实测数字。
+4. **`rev63_cf.py` docstring 仍写「三处」**（实际四处：timeout、rc 判据、CF2 `-t 5`、CF5）。
+5. **CF 收尾判据把超时 124 也算红**（`all(rc != 0 …)`）——应收紧为 `all(rc == 101 …)`。
+6. **无音频分支的结构性断言偏脆**（`video.rs:962-963` 子串匹配 token）——属合理契约，可保留（可选改 token 断言）。
+7. **子串断言可被路径误伤**（输入/输出路径含 `apad` / `-shortest` 字面会假命中）——本用例路径 `out.mp4` / `a.mp4` 不含，无实际影响。
+8. **`1.95` 下界余量 50 ms 偏紧**（实测 2.020）——与已登记的「断言对构建敏感」同类。
+
+#### NOTE
+1. 补的静音电平未断言（只断言时长，不验 `-91 dB` 数字静音）——已列缺口。
+2. `-map {i}:a?` 映该输入全部音轨，多音轨混合未验——已列缺口。
+3. `-af` 是输出音频简单滤镜；若将来音频进 `-filter_complex` 图，`-af` 必须移进图里——该前提未写进代码注释。
+4. `rust/README.md` 第四十九轮段里的历史「Still open」不必改。
+
+### 结论
+**PASS WITH NOTES。** 生产改动只有一处（音频分支加 `-af apad`，`video.rs:841-852`）；单测 5 条 `assert!`、真跑断言收紧为 `(1.95..=2.3)`、五条对照变异 CF1–CF5 全 rc=101、恢复后 `restored identical: True (3050a6bb…)`；`cargo test --workspace` 220 passed、ui_smoke 336 passed；release 重建 2m 38s、dist 三件哈希可复核；`-shortest` 是 `apad` 唯一终止条件为实测确认。中 #1 登记为缺口；低 #1–#5 为文档/脚本口径问题；低 #6–#8 与 NOTE 保持现状并写进缺口。
+
+### 审议后修复（rev63）
+
+- **中 #1（子进程无超时 + 对 `-shortest` 终止的依赖）→ 已登记为缺口，本轮未改生产代码**：写入 `VERIFICATION.md` 缺口段最前一条（含 `executor.rs:2551-2553` / `:2536-2540` 定位、去 `-shortest` 6 s 挂起 rc=124 的实测、两种修法 `超时/kill` 或 `apad=whole_dur=…` / `-t`），并标明「本轮记录未改」；作为下一轮方向。
+- **低 #1（「4 条断言」×3）→ 已改**：`加 4 条断言：有音频时` → `加 **5 条 `assert!`**（:955-963）：有音频时`；`含新 4 断言` → `含新 5 条断言`；`的 4 条新断言未在 CF 里` → `的 5 条新断言未在 CF 里`。
+- **低 #2（「同一把 ffmpeg 4.1」）→ 已改**：写为本机 ffmpeg `N-92722-gf22fcd4483`（2018-12 构建，4.1-era）+ ffprobe `2023-02-13-git-2296078397`（两个构建相差 4 年）。
+- **低 #3（「1 s 内出片」）→ 已改为可复现口径**：「两种都正常结束（rc=0、无挂起；1080×1920 单条手工命令冷/热启动分别量到 1.06 s / 0.52 s，`time` 在 shell 里）」。
+- **低 #4（cf docstring「三处」）→ 已改**：docstring 写明五条变异（CF1–CF5）+ `-t 5` 原因 + rc==101 判据。
+- **低 #5（CF 判据把 124 当红）→ 已改**：`rev63_cf.py` 收尾判据收紧为 `all(rc == 101 for rc in rc_all)`，docstring 标注「rc 必须 == 101；124=超时 不算红」；VERIFICATION 的 CF 段同步写成「四处改动 + rc==101 判据」，并已用修后脚本重跑留档 `rev63_cf_run.out`（`all rc: [101, 101, 101, 101, 101]`、CF1 `:1471` / CF2 `:1566` `aac,audio,5.000000` / CF3 `:1552` / CF4 `:1536` `rgb(253,0,0)` / CF5 `:1566` `aac,audio,1.000000`、`restored identical: True (3050a6bb…)`）。
+- **低 #6（无音频分支结构性断言偏脆）→ 保留不改**：`compose_args(..., None, ...)` 的结构性契约值得钉住；子串断言换 token 断言属可选优化，不动。
+- **低 #7（子串断言可被路径误伤）→ 保留不改**：本用例输入输出路径 `a.mp4` / `out.mp4` 不含 `apad` / `-shortest`，无假命中面；若将来改夹具名再看。
+- **低 #8（`1.95` 下界余量 50 ms）→ 保留不改**：实测 2.020，与已登记的「断言对构建敏感」同属一类，缺口已写明区间 `1.95–2.3`。
+- **NOTE #1–#3 → 写进缺口不再动**：静音电平未断言、多音轨混合未验、「`-af` 若进 filter_complex 须移进图里」的前提未写注释（代码注释只写 `apad` 语义与 `-shortest` 作用）；**NOTE #4** 历史段不改。
+
+**修复后重测**（`verify-shell/`）：`rev63_cf_run.out` 已用修后脚本重跑，五条 CF 全 rc=101、恢复后 sha `3050a6bbecdc7ed2aec582a512efb271a37a978c66cda1c94d1a3de66c6f4fd1` 与备前一致；`rev63_p8v_real.out` 20 passed / rc=0（4.79 s，`tone1=2.020s`、`tone4=2.020s`）、`rev63_p8v_noenv.out` 20 passed / rc=0（2.54 s，带 skipped 行）、`rev63_cargo_ws.out` 220 passed / 14 段 / rc=0、`rev63_smoke.out` 336 passed / rc=0 均未受文档改动影响（生产/测试代码自 CF 重跑后无改动）。

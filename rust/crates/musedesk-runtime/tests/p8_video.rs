@@ -1341,7 +1341,8 @@ fn done_output(exec: &Executor) -> serde_json::Value {
 /// generates two real clips with lavfi, runs the graph through the executor, and checks the
 /// bytes ffmpeg actually produced — frame size read back from the mp4's tkhd, duration,
 /// stream layout, and the content box (letterboxed for `contain`, full frame for `cover`),
-/// plus the `-shortest` behaviour with a shorter / longer tone on `audio`.
+/// plus the audio branch: a short tone is padded with silence (`apad`) to the picture length
+/// and a long tone is cut there (`-shortest`).
 #[test]
 fn video_compose_runs_real_ffmpeg_when_a_binary_is_provided() {
     let Ok(ffmpeg) = std::env::var("MUSEDESK_TEST_FFMPEG") else {
@@ -1538,7 +1539,7 @@ fn video_compose_runs_real_ffmpeg_when_a_binary_is_provided() {
     );
     eprintln!("[real-ffmpeg cover-crop] {file} pixel(4,4)=rgb({r},{g},{b})");
 
-    // --- audio: a 1 s tone under a 2 s clip keeps the 2 s picture -----------------
+    // --- audio: a 1 s tone under a 2 s clip is padded with silence (apad) --------
     let (exec, store, project) = real_compose_run(
         "compose-real-audio", &ffmpeg, &fx, "contain", "9:16", 1920,
         &["clipA.mp4"], Some("tone1.wav"), 9_000,
@@ -1562,12 +1563,15 @@ fn video_compose_runs_real_ffmpeg_when_a_binary_is_provided() {
         .and_then(|l| l.rsplit(',').next())
         .and_then(|v| v.parse().ok())
         .unwrap();
-    assert!(tone1_len <= 1.2, "the 1 s tone is left as 1 s: {probe}");
+    assert!(
+        (1.95..=2.3).contains(&tone1_len),
+        "the 1 s tone is padded with silence to the 2 s picture: {probe}"
+    );
     let fmt = real_cmd(
         &ffprobe_path,
         &["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &s(&path)],
     );
-    assert!(fmt.starts_with("2.0"), "container stays 2 s although the tone is 1 s: {fmt}");
+    assert!(fmt.starts_with("2.0"), "container is 2 s: {fmt}");
     eprintln!("[real-ffmpeg audio 1s] {file} tone1={tone1_len:.3}s | {probe}");
 
     // --- audio: a 4 s tone is cut to the 2 s picture (`-shortest`) ---------------
@@ -1587,7 +1591,7 @@ fn video_compose_runs_real_ffmpeg_when_a_binary_is_provided() {
         .and_then(|v| v.parse().ok())
         .unwrap();
     assert!(
-        tone4_len <= 2.3,
+        (1.95..=2.3).contains(&tone4_len),
         "the 4 s tone is cut to the 2 s picture: {probe}"
     );
     assert!(

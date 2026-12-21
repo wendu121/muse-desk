@@ -2761,3 +2761,46 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 真壳（`MuseDesk.exe`）里对拼接成片 `v-compose-*.mp4` 的**工作台预览**没另起壳跑：预览走的是既有按扩展名 `artifact_mime` + `project_artifact_media` 那条路（p844 已用 `video-vt-*.mp4` 验到 1280×720 播放）；拼接产物这一份没在 UI 里点开过。
 - 夹具与 `setup(tag)` 项目目录留在 `%TEMP%/musedesk-p8v-compose-real-*`（数百 KB），跑后不清理（与既有 `setup(tag)` 一致）。
 - 其余旧缺口不变（真站只跑成功路径、非 Windows 平台、`video_eval_raw`、12 MiB 大负载、像素级比较等）。
+
+### P8.43 rev63：`video_compose` 短音轨补静音（`-af apad`）+ 真 ffmpeg 断言（第五十轮，代码轮）
+
+**背景**：rev62 的真 ffmpeg 实跑证实：`tone1.wav` 1 s 配 2 s 画面时，输出音轨只有 `aac,audio,1.000000`、画面 `h264,video,2.000000`、容器 2 s ——「后半段无声」。根因是 `compose_args` 的音频分支只有 `-map {i}:a? -c:a aac -shortest`，没有任何垫长手段。
+
+**改动（生产代码 1 处 + 单测 + 真跑测试）**：
+- `rust/crates/musedesk-runtime/src/video.rs` 978 → **993** 行（sha256 `3050a6bbecdc7ed2…`）：`compose_args` 音频分支（`:841-852`）在 `-map {i}:a?` 之后、`-c:a aac` 之前加 **`-af apad`**（注释写明：短音轨垫静音到拼接后的画面长度；`-shortest` 仍把长音轨截在画面结束处，而且正是它让无限的 `apad` 收尾）。顺序：`-map {i}:a? -af apad -c:a aac -shortest`。
+- 单测 `args_map_the_filter_and_audio`（`video.rs:955-963`）加 **5 条 `assert!`**（`:955-963`）：有音频时 `-af apad` 与 `-shortest` 都在、无 `-an`；**无音频输入**时 `apad` 与 `-shortest` 都不在（`compose_args(..., None, ...)`）。
+- `rust/crates/musedesk-runtime/tests/p8_video.rs` 1603 → **1607** 行（sha256 `3765511e9e81cb4d…`）：短音轨场景注释改「padded with silence (apad)」，断言从 `tone1_len <= 1.2` 改成 **`(1.95..=2.3).contains(&tone1_len)`**（`p8_video.rs:1566-1569`，「the 1 s tone is padded with silence to the 2 s picture」）；长音轨也加下界 `(1.95..=2.3)`（`:1594`）。
+
+**实跑（`verify-shell/`）**：
+- `rev63_p8v_real.out`：`MUSEDESK_TEST_FFMPEG=E:/第二电脑/Muse desk/tools/ffmpeg/package/ffmpeg.exe cargo test --offline -p musedesk-runtime --test p8_video -- --nocapture` → **20 passed / rc=0**（4.79 s）。证据行：`[real-ffmpeg audio 1s] v-compose-1.mp4 tone1=2.020s | h264,video,2.000000` + `aac,audio,2.020000`（修前是 `tone1=1.000s` + `aac,audio,1.000000`）；`[real-ffmpeg audio 4s] … tone4=2.020s | h264,video,2.000000` + `aac,audio,2.020000`（长音轨仍被截在 2.02 s）；contain / cover / cover-crop 三行不变（`box 1060x810 frames 105`、`box 1080x1920`、`pixel(4,4)=rgb(128,128,128)`）。
+- `rev63_p8v_noenv.out`：不设环境变量同套件 → **20 passed / rc=0**（2.54 s），带 `skipped: MUSEDESK_TEST_FFMPEG is not set`。
+- `rev63_cargo_ws.out`：`cargo test --offline --workspace` → **220 passed**（14 段）/ **rc=0**（`video::tests` 5 条全绿，含新 5 条断言）。
+- `rev63_smoke.out`：`node rust/scripts/ui_smoke.mjs` → **336 passed, 0 failed** / `rc=0`。
+- 手工预备验证（仓库外 `verify-shell/compose_fixtures/`，本机 ffmpeg `N-92722-gf22fcd4483`（2018-12 构建，4.1-era）+ ffprobe `2023-02-13-git-2296078397` —— 两个构建相差 4 年的组合）：短音轨 + `-af apad -shortest` → `audio,2.020000` / `format 2.020000`；长音轨 + 同样参数 → `audio,2.020000`，两种都正常结束（rc=0、无挂起；1080×1920 单条手工命令冷/热启动分别量到 1.06 s / 0.52 s，`time` 在 shell 里）。另测 `audio` 指向一段**无音轨**的 mp4：`-map 1:a?` 编不出音轨时 `-af apad` 不报错，输出只有 `video,2.000000`、rc=0（保留原先 `{i}:a?` 的容忍语义，未新增失败面）。
+
+**对照实验（`verify-shell/rev63_cf.py` → `rev63_cf_run.out`；备份 `video.rs.rev63.bak` sha256 `3050a6bbecdc7ed2…`，五条恢复后 `restored identical: True`）**
+
+| 变异 | 内容 | 红的断言（行号） | rc |
+|---|---|---|---|
+| CF1 | contain 去 `:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black`（拉伸） | `p8_video.rs:1471` `contain letterboxes the 4:3 clip (~1080x810), got 1080x1920` | 101 |
+| CF2 | `-shortest` 换成 `-t 5`（apad 下不能直接删 `-shortest`：无限输出会挂住） | `:1566` `the 1 s tone is padded with silence to the 2 s picture: h264,video,2.000000 / aac,audio,5.000000`（垫过头） | 101 |
+| CF3 | 忽略 `audio`（`if let Some(a) = None::<&Path>`） | `:1552` `audio is re-encoded to aac: h264,video,2.000000`（无音轨） | 101 |
+| CF4 | cover 去 `:force_original_aspect_ratio=increase,crop={w}:{h}`（拉伸） | `:1536` `cover crops the 4:3 clip (box cut off -> pixel (4,4) gray), got rgb(253,0,0)` | 101 |
+| CF5 | 去 `-af apad`（短音轨不补静音） | `:1566` `the 1 s tone is padded with silence to the 2 s picture: h264,video,2.000000 / aac,audio,1.000000` | 101 |
+
+五条全 rc=101，`all rc: [101, 101, 101, 101, 101]`。`rev63_cf.py` 是 rev62 脚本的副本 + 四处改动：`subprocess.run(timeout=420)`（超时返回 rc=124 并记 TIMEOUT，不再可能挂死）、收尾判据由「rc≠0 即算红」收紧为 **`all(rc == 101 …)`**（防把超时 124 误当红）、CF2 由「删 `-shortest`」改「换 `-t 5`」（加 `apad` 后删 `-shortest` 会无限输出）、新增 CF5；docstring 同步写明五条变异与 rc==101 判据。CF 循环只跑真 ffmpeg 那条测试 `video_compose_runs_real_ffmpeg_when_a_binary_is_provided`；`video::tests::args_map_the_filter_and_audio` 的 5 条新断言未在 CF 里单独变红，由 `rev63_cargo_ws.out` 绿证其成立。
+
+**dist 重建（代码改了 → 重建）**：`cargo build --release --offline -p musedesk-desktop` **2m 38s / exit=0**（`verify-shell/rev63_build.log`，仅 cargo config 弃用 warning）。
+- `dist/MuseDesk/MuseDesk.exe` **8,561,152 B** sha256 `707031d3ed2649fa5ae4ae39cdd751b0aee7da4d6ec0cd06b9911d5d84d18a2c`（rev62 那份是 8,560,640 B `e0a86264…`）。
+- `dist/MuseDesk/README.txt` 未改：2,845 B sha256 `57996938e813b70a…`（它没提到音频 / compose 行为，本轮无须改）。
+- `dist/MuseDesk-0.1.0-win-x64.zip` **2,741,786 B** sha256 `5b12c0ea7a0176723c7d6edc60b1b424c632d96d9af45e0747e99c5bc575bb20`（ZipInfo date_time `(2026,12,21,19,12,0)`、DEFLATE、`external_attr 0o644<<16`、create_system 0；两件解压后 sha 与散装全等，`testzip()` None）。
+- 本轮**没有**起真壳（行为是本地 ffmpeg 参数，真 ffmpeg 测试已覆盖；壳代码未改）。
+
+**仍成立的缺口（更新）**：
+- **运行时风险（复审中 #1，本轮记录未改）**：`executor.rs:2551-2553` 的 `Command::new(&ffmpeg).args(&args).output()` 无超时（`ffmpeg` 缺省取 PATH，`:2536-2540`）；现在「ffmpeg 会自己结束」依赖 `-shortest` 压住无限的 `apad`——实测去掉 `-shortest` 只留 `-af apad` 会无限输出（`timeout 6` 杀在 rc=124，文件持续增长到 786,480 B 仍在增）。若别的 ffmpeg 构建对 `apad` / `-shortest` 处理不同，就是无限写盘、节点永不返回、无中止手段。两种修法：给子进程加超时/kill，或把终止条件从 `-shortest` 摘下来（已知画面总时长用 `apad=whole_dur=…` 或 `-t`）。
+- 音频：只验了「单音轨 → `aac` 重编码 + 短补静音 + 长截断」；**没验**音量归一、多音轨混音、`audio` 指向视频文件时的行为；补的静音是编码器默认静音电平（未断言具体电平）。
+- `-movflags +faststart`（moov 在 mdat 前）仍无断言；`-r fps` 只由 `nb_frames=105` 间接体现。
+- 断言对 ffmpeg / ffprobe 构建敏感（ffprobe csv 字段顺序按构建内部定义、时长写死 `3.500000` / `2.000000` / 区间 1.95–2.3、cropdetect 宽度只留 20 px 余量）；只在本机这一份（ffmpeg 4.1-era N-92722 / ffprobe 2023-02-13）跑过。
+- 真壳里对拼接成片 `v-compose-*.mp4` 的工作台预览仍未点开过；重建的 dist exe 本轮未起壳跑一遍。
+- 夹具与 `setup(tag)` 临时目录留 `%TEMP%/musedesk-p8v-compose-real-*`，跑后不清理。
+- 其余旧缺口不变。

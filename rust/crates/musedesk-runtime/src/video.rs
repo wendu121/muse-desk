@@ -841,6 +841,11 @@ pub fn compose_args(
     if let Some(i) = audio_idx {
         args.push("-map".into());
         args.push(format!("{i}:a?"));
+        // apad: a track shorter than the concatenated picture is padded with silence so the
+        // audio stream spans the whole video; `-shortest` still cuts a longer track at the
+        // picture's end (and is what stops the infinite pad).
+        args.push("-af".into());
+        args.push("apad".into());
         args.push("-c:a".into());
         args.push("aac".into());
         args.push("-shortest".into());
@@ -946,6 +951,16 @@ mod tests {
         assert!(joined.ends_with("out.mp4"));
         assert!(joined.contains("force_original_aspect_ratio=decrease"), "{joined}");
         assert!(!joined.contains("scale=1080:1920,"), "bare stretch: {joined}");
+        // rev63: the audio branch pads a short track with silence and still cuts a long one
+        assert!(joined.contains("-af apad"), "{joined}");
+        assert!(joined.contains("-shortest"), "{joined}");
+        assert!(!joined.contains("-an"), "{joined}");
+        // ... and no audio input means neither the pad nor `-shortest`
+        let video_only =
+            compose_args(&[PathBuf::from("a.mp4")], None, Path::new("out.mp4"), &cfg).unwrap();
+        let joined = video_only.join(" ");
+        assert!(!joined.contains("apad"), "{joined}");
+        assert!(!joined.contains("-shortest"), "{joined}");
     }
 
     #[test]
