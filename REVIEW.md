@@ -1,5 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
-<!-- rev: p8.36-video rev3 -->
+<!-- rev: p8.37-env rev1 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
 <!-- rev: p8.32-sidebar-filter-reorder -->
@@ -3346,3 +3346,70 @@ if let Some(rv) = &reviewer_id {
 - 测试：新增 `rev56_guards_stale_lightbox_zero_size_and_old_failure_line`，submit / poll / cancel 三条补守卫断言；`cargo test --offline` 全绿 `0 / 35 / 25 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 15 / 13`（desktop 25，`video_site::tests` 8）；`ui_smoke.mjs` 331 passed / 0 failed。
 - 对照实验重跑（`p836_cf_rev56.py`，新增 G4 = poll 的 `videoWidth > 0` 守卫换 `if (true)`）：G1 7/1、G2 7/1、G3 6/2、G4 6/2，每组 `restored identical: True`，跑前/跑后 `git diff -- video_site.rs | sha256sum` 均为 `c28bd4f7265263b3…f358b8`；留档 `p836_cf_G1..G4.out`。
 - 未修（NOTE，留档）：`video_timeout` / 失败路径不关灯箱；`video_download` 的 `CLOSE_LIGHTBOX_SCRIPT` 走 `video_eval`（先过 `ensure_video_page`）；`HAS_PROMPT_SCRIPT` 仍回退任意 `textarea`；`cancel_script` 找不到 stop 也回 `cancelled`。
+
+## rev57：P8.37（`ensure_account_window` 0x80080005 排查）审议
+
+独立审议者：general-purpose sub-agent（只读，未改仓库文件；评审期未启动 `MuseDesk.exe`、未访问 muse.ai，只在 `verify-shell/` 外置目录与 `C:/Users/sfkj/AppData/Local/Temp/` 做留档核对，并跑了纯查询脚本 `jobself.py`）。审议对象：工作区未提交 diff（2 文件，+60/−10，branch main），文件：`VERIFICATION.md`（+44/−1）、`rust/README.md`（+16/−9）。本轮为纯文档轮，无代码改动。
+
+### 核查事实
+
+- **改动面**：`git --no-pager diff --stat` = `VERIFICATION.md | 45 +++++…` / `rust/README.md | 25 +++…`，`2 files changed, 60 insertions(+), 10 deletions(-)`；`--numstat` = `44 1 VERIFICATION.md`、`16 9 rust/README.md`。`git status --porcelain=v1` 只有两条 ` M`（无新增/未跟踪文件），分支 `main`，HEAD `94e9b09 P8.36 rev56`。全文 diff 3 个 hunk（VERIFICATION 1 个、README 2 个），无无关行、无空白噪声（`git diff --check` 只报 1 条 EOF 空行，见发现 1）。
+- **换行/编码**：`core.autocrlf=true`、仓库无 `.gitattributes`（git blob 存 LF，工作区检出 CRLF，因此 diff 干净）。python `newline=''` 统计：`VERIFICATION.md` 421,734 B / 2383 行 2383 CRLF / 孤立 LF 0 / 孤立 CR 0；`rust/README.md` 167,213 B / 1874 行 1874 CRLF / 0 / 0。两个文件都仍是全 CRLF。**末尾**：README 结尾 `。\r\n`（无多余空行）；VERIFICATION 结尾 `。\r\n\r\n`——比 HEAD 多一个空行（`git diff --check` → `VERIFICATION.md:2383: new blank line at EOF.`）。
+- **文档结构/层级**：新增段 `VERIFICATION.md:2342` = `### 第四十一轮（P8.37）：…`，与上一轮 `:2282` `### 第四十轮（P8.36 rev56）：…` 同为三级；本轮专属 `## 对照实验` 在 `:2375`、`### 未验证 / 已知缺口（P8.37 后）` 在 `:2379`，位置与 rev56（`:2324` / `:2332`）完全同构。全文件 `## 对照实验` 共 26 处（第三十二轮起每轮各一，另有「真壳端到端验证」大段内的多条子实验）；40 个 `### 第N轮` 标题里 30 个（第二轮–第三十一轮）没有独立 `## 对照实验`，属历史写法；本轮相对 HEAD 只**新增 1 个** `## 对照实验` 标题，无重复、无错层。
+- **脚本存在与体量**（`verify-shell/`，13 个全在）：`launch_env.py` 2,357 B/73 行、`jobself.py` 2,278 B/29 行、`wct.py` 3,223 B/80 行、`wct2.py` 2,548 B/39 行、`trial.ps1` 3,988 B/79 行、`trial2.ps1` 1,556 B/25 行、`hb.mjs` 941 B/20 行、`gs.mjs` 565 B/8 行、`act_long.mjs` 581 B/11 行、`env_ps.txt` 37,154 B/**230 行**、`env_bash.txt` 38,720 B/**245 行**、`tokeninfo.py` 1,350 B/34 行。文档的「`env | sort` 245 行 / `Get-ChildItem env:` 230 行」与 `wc -l` 逐个对上。
+- **`jobself.py` 源码与默认输出**：源码第 13 行 `k32.QueryInformationJobObject(None, 9, ctypes.byref(ext), …)`（`None` = 自身 job，class 9 = `JobObjectExtendedLimitInformation`），随后 `class 4` 查 `JobObjectBasicUIRestrictions` —— 与文档「查自身 job」一致。本机实跑输出：`QueryInformationJobObject(NULL) ok True err 0` / `LimitFlags=0x2000 KILL_ON_JOB_CLOSE` / `ActiveProcessLimit=0 ProcessMemoryLimit=0 JobMemoryLimit=0` / `UI ok True err 0 mask=0x0` —— 与文档的 `0x2000 KILL_ON_JOB_CLOSE`、`ActiveProcessLimit=0`、`UIRestrictions=0x0` 逐项一致。但脚本**不打印 `IsProcessInJob`**（见发现 3）。
+- **`tsbx.dll` 路径**：`ls -la` 命中 `D:/Program Files/WorkBuddyAI/versions/5.13.2/resources/app.asar.unpacked/cli/vendor/sandbox/5.13.15/tsbx.dll`，**1,419,032 B**，mtime 2026-12-17 21:01 —— 路径与文档逐字相同。
+- **WebView2 目录**：`C:\Program Files (x86)\Microsoft\EdgeWebView\Application` = `154.0.4258.48`（10-02 01:39）、`154.0.4258.53`（10-04 03:44）、`154.0.4258.62`（10-07 21:44）+ `SetupMetrics` —— 确实只有这三个版本目录，`.62` 目录时间 2026-10-07 与文档一致。
+- **临时日志仍在**（未清理）：`C:/Users/sfkj/AppData/Local/Temp/` 下 `wv2_ps2.txt` 147,478 B(807 行, 10:37)、`wv2_ps3.txt` 59,333 B(368 行, 10:37)、`wv2_ps4.txt` 64,244 B(406 行, 10:38)、`wv2log.txt` 155,848 B(864 行, 10:21)、`md_out.txt` 0 B(10:57)。
+- **日志数字核对**：`grep -c "acct-1a28888b60a-1"` → `wv2log.txt` 14、`wv2_ps3.txt` 14、`wv2_ps4.txt` 14（与文档「14 行日志」对上）；`wv2_ps2.txt` 里 `60a-1` 为 **0** 行、但有 14 行 `acct-1a28888b5ad-0`（启动账号的 UDF）。时间间隔：日志首行到 UDF 行为 0.95 s（wv2log 10:19:08.233→10:19:09.184）、0.94 s（ps3）、0.92 s（ps4），「1.6 s」只能在「从进程 spawn 起算」时成立（无留档）。
+- **A/B 与试次数字**：表格（`:2350` 282 ms / `:2351` 57 ms）与 `## 对照实验`（`:2377`）逐字一致；`13/13 = trial.ps1 5 组（CFG1–CFG5，已读源码确认 5 个配置各 1 次 activate）+ trial2.ps1 8 次循环（`for $n=1..8`，8 次 activate）= 5+8` ✓；`8 次失败 = 6 次卡死 + 2 次 53/57 ms` ✓；文档的启动方式枚举（`Start-Process` + python `Popen` DEVNULL / 继承 stdio / `CREATE_NEW_CONSOLE` / `DETACHED_PROCESS`）与 `trial.ps1` CFG1–CFG5 逐条对得上。
+- **留档缺口**：`verify-shell/` 里**没有** `trial.ps1` / `trial2.ps1` / `hb.mjs` / `gs.mjs` / `act_long.mjs` 的任何运行输出（`grep -rl "CFG1\|T1 port=\|startupAcct"` 只命中 `trial.ps1` 自身和生成脚本 `edit_verif_rev57.py`；`ls` 2026-12-21 10:20–11:05 只有脚本 `launch_env.py`/`jobself.py`/`tokeninfo.py`/`wct*.py`/`trial*.ps1`/`hb.mjs`/`gs.mjs`/`act_long.mjs`/`js.mjs` 和编辑脚本）。282 ms / 57 ms / 53 ms / 13/13 / 561–995 ms / 端口 56535 这几组数字目前只能回溯到本次会话记录，磁盘上无 `.out`/`.log`（见发现 4）。旧证据仍在：`p836m4_start2.out` / `p836m4_poll1.out` 逐行含 `HRESULT(0x80080005) … "服务器运行失败"`，支持 rev56 那条挂起项的原始现象描述。
+- **环境变量 diff 实算**（python 按 `key=value` 解析两份留档）：`env_ps.txt` 228 个键（另有 2 行非 kv 的 `X-Client-Platform: windows` / `X-Client-Product: WorkBuddy`），`env_bash.txt` 240 个键（另有 3 行 `}` 来自 `BASH_FUNC_*%%` 多行函数体）。不同的公共键实为 12 个：`BAGGAGE`、`BASH_ENV`、`CODEBUDDY_CONVERSATION_MESSAGE_ID`、`CODEBUDDY_SAFE_DELETE_REPORT_PATH`、`CODEBUDDY_TOOL_CALL_ID`、`LSBOX_AUDIT_SHMEM`、`LSBOX_SHMEM_NAME`、`PATH`、`PATHEXT`、`PSMODULEPATH`、`SANDBOX_IPC_TRACE_PARENT`、`TRACEPARENT`；只在 PS 侧的 2 个：`WECOM_CLI_ACCESS_TOKEN`、`WECOM_CLI_ADDITIONAL_HEADERS_ENTERPRISE_ID`；只在 bash 侧的 13 个：`BASH_FUNC_rm%%`/`rmdir%%`/`unlink%%`、`CODEBUDDY_ARTIFACTS`、`CODEBUDDY_CURRENT_MODEL_ID`、`CODEBUDDY_SERVICE_PROXY_URL`、`EXEPATH`、`HOME`、`MSYSTEM`、`OLDPWD`、`PWD`、`SHLVL`、`_`。所有 `WORKBUDDY_*`（36 个）与 `CHROME_CRASHPAD_PIPE_NAME` 两侧完全同值（`SANDBOX_CENTER_IPC_ADDRESS` / `SANDBOX_CENTER_UID` / `SANDBOX_IPC_TRACE_SESSION` / `SANDBOX_SESSION_VFS_ENABLED` / `SANDBOX_VFS_WORKER_NODE` 同值，`SANDBOX_IPC_TRACE_PARENT` 不同）。`LSBOX_SHMEM_NAME` 例：`Local\LiteSandbox_14568_03527de4-…-_9xx20SFfUtdO9ueP` vs `…_Tqy10SFfUtdO9ueP`，`LSBOX_AUDIT_SHMEM`：`Local\LiteSandbox_Audit_14568_322933218` vs `…322960468` —— 「每调用一个随机后缀/递增」成立，与 `tsbx.dll` 同属 LiteSandbox 命名空间。
+- **`tokeninfo.py`**：读源码确认查 `TokenElevation`(20) 与 `TokenIntegrityLevel`(25) 并 `ConvertSidToStringSidW`，输出 `elevated N` + `integrity sid S-1-16-…`，与文档「medium（`S-1-16-8192`）、`elevated 0`」口径一致（本轮未对运行进程复跑）。
+- **`rust/README.md` 与 VERIFICATION 互照**：Launch note（`:1549-1559`）与「Shell environment (resolved in P8.37…)」（`:1866-1870`）方向一致（都是「调用保活 + 无重试，因为 57 ms 确定性」），与 VERIFICATION `:2371`「不加 `ensure_account_window` 重试（失败是确定性的 57 ms，重试只会把 57 ms 变成 3×57 ms）」不矛盾；唯一数字不一致见发现 5。
+- **「会话结束 vs Bash/PowerShell 工具」措辞**：新增段与 README 都明确写成「调用有没有结束」，并把「Bash 行 PowerShell 不行」显式标为假象（`:2364`、README `:1556-1557`），未发现把变量错记成 shell 类型的残留表述。`未验证` 段（`:2382`）明确「只做了黑盒归因…没有反编译」，与根因段（`:2367`）的语气落差见发现 6。
+- **过度断言检查**：`tsbx.dll` 存在性、`LSBOX_*` 每调用不同、A/B 时序都有据；但「绑在会话对象上→会话对象消失→COM 起不来」的因果链、「手点启动的真壳没有沙箱注入，不受影响」、「启动时建窗口发生在发起调用还没结束的那 1–2 s 内」是推断，未反编译也未实测手点启动（发现 6）。没有任何把没测过的写成测过的硬伤（如 UI 冒烟、`cargo test` 本轮确实没跑也没声称跑了）。
+
+### 发现表
+
+| 编号 | 级别 | 文件:行 | 问题 | 处置 |
+| --- | --- | --- | --- | --- |
+| 1 | 低 | `VERIFICATION.md:2383` | 文件末尾多一个空行：HEAD 是 `。\r\n`，现为 `。\r\n\r\n`，`git diff --check` → `VERIFICATION.md:2383: new blank line at EOF.`（与 rev56 发现 5 同类） | 删掉末尾那一个空行即可（1 行） |
+| 2 | 中 | `VERIFICATION.md:2350-2351`、`:2353-2354`、`:2377` | 本轮全部核心测量（282 ms / 57 ms / 53 ms / 13/13 / 8 次失败 / 6 次卡死 / 561–995 ms / 端口 56535）在 `verify-shell/` **无任何运行留档**，只有脚本；同轮 rev56 的惯例是 `.out` 落盘（`p836m4_start*.out`、`rev56_cargo_test.out`）。结论目前只能回溯到会话记录，离线不可复核 | 不阻塞（结论自身自洽、脚本可复跑）；建议补 `rev57_trial1.out` / `rev57_trial2.out` / `rev57_ab.out` 三份留档并在 `:2350` / `:2377` 引用 |
+| 3 | 低 | `VERIFICATION.md:2359`、`:2373` | `IsProcessInJob=True` 不是 `jobself.py` 的输出（该脚本只打 `LimitFlags` / `ActiveProcessLimit` / `ProcessMemoryLimit` / `UIRestrictions`），它出自 `verify-shell/jobinfo.py`（按 pid 外部查，入口就是 `IsProcessInJob` + `OpenProcess`）；脚本清单 `:2373` 也没列 `jobinfo.py` / `js.mjs` / `m4r57_p2.mjs` | 把 `IsProcessInJob=True` 归到 `jobinfo.py`，清单补三名 |
+| 4 | 低 | `VERIFICATION.md:2361` | 环境变量 diff 描述与实测不符：称「`SANDBOX_*` 两侧同值」，实际 `SANDBOX_IPC_TRACE_PARENT` 一侧 `ts-msg-1849`、另一侧 `ts-msg-1854`；「只有 … 不同」还漏列 `BASH_ENV`（`safe-delete-bash-env.sh` vs `shell-runtime-bash-env.sh`）、`CODEBUDDY_CONVERSATION_MESSAGE_ID`、`CODEBUDDY_SAFE_DELETE_REPORT_PATH`，以及只在 PS 侧的 `WECOM_CLI_ACCESS_TOKEN` / `WECOM_CLI_ADDITIONAL_HEADERS_ENTERPRISE_ID` | 改成「除 `SANDBOX_IPC_TRACE_PARENT`（每调用递增）外 `SANDBOX_*` / `WORKBUDDY_*` 同值」，并补列漏项；结论（这些差异都不是变量）不受影响 |
+| 5 | 低 | `rust/README.md:1555` vs `VERIFICATION.md:2353` | README 写「While the call is alive, 13/13 activations succeed (282-995ms)」，把 `hb.mjs` A/B 的那一次 282 ms 混进 13 次激活区间；VERIFICATION 的口径是 13/13 = **561–995 ms**，282 ms 是另一条（同进程 A/B 的 t+70 s 样本） | README 改 `561-995ms`（或写 `13/13 (561-995ms), plus the 282ms A/B sample`） |
+| 6 | 低 | `VERIFICATION.md:2367`、`:2371`、`:2355`、`rust/README.md:1551`、`:1867` | 过度断言/推断写成事实：根因段断言 `tsbx.dll`「绑在每次工具调用的会话对象上…会话对象消失→浏览器进程起不来」，实际只有黑盒证据（模块列表 + `LSBOX_*` 每调用不同 + A/B 时序），缺口段 `:2382` 已注明未反编译，两处语气不一致；「手点启动的真壳没有沙箱注入，不受影响」与「启动时建窗口发生在发起调用还没结束的那 1–2 s 内」（1–2 s 无留档）同样未实测 | 根因段加「（黑盒归因）」限定；「手点启动」与「1–2 s」标注为推断或补一次实测 |
+| 7 | 低 | `VERIFICATION.md:2363` | 日志数字/措辞两处偏松：（a）「1.6 s 起来」按日志首行到 UDF 行只隔 0.92–0.95 s（1.6 s 须从进程 spawn 起算，无留档）；（b）「一行账号 UDF 的日志都没有」不精确——`wv2_ps2.txt` 里有 14 行启动账号 `acct-1a28888b5ad-0` 的 UDF 日志，只是目标账号 `60a-1` 为 0 行 | 改成「没有目标账号 UDF 的日志」；1.6 s 改成「约 0.9 s（自日志首行）」或注明起算点 |
+| 8 | 低 | `VERIFICATION.md:2381` | 「rev55 / rev56 的 4+5 条 NOTE」与本文上一节口径不一致：上一节写的是「rev55 的两条 NOTE」+「rev56 NOTE（4 项）」，`REVIEW.md` rev55 NOTE 段是 4 条、rev56 是「中 1 / 低 5」 | 统一说法（例如「rev55 的 4 条 NOTE + rev56 的 5 条低级别（其中 4 条已记为 NOTE）」） |
+
+### NOTE（不阻塞）
+
+- `wct.py` / `wct2.py` 列进了脚本清单（`:2373`），但正文没有引用等待链（Wait Chain Traversal）的结果——那正是「主线程卡在 COM 激活」最直接的一手证据（`wct.py` 里 `OBJTYPE[9] = "ComActivation"`）。建议补一句结论或把 `python wct.py <pid>` 的输出落盘。
+- `env_ps.txt` / `env_bash.txt` 的「230 / 245 行」是 `wc -l` 口径（含 2 行 `X-Client-*` / 3 行 `}`），逐项 diff 需先按 `key=value` 解析；另外这两份留档里有明文凭据（`WORKBUDDY_VLM_AUTH_TOKEN`、`WORKBUDDY_PAC_RPC_TOKEN`、`WECOM_CLI_ACCESS_TOKEN`、`CODEBUDDY_DOCUMENT_TOKEN`、`MUSE2API_KEY` 等），在仓库外、未进 git，评审里不复述值，提醒别把它们贴进 `REVIEW.md` / commit。
+- 临时日志都还在（`wv2_ps2/3/4.txt`、`wv2log.txt`、`md_out.txt`，10:21–10:57），未清理；文档 `:2363` 只写了 `--log-file=…`，可补上实际文件名便于复核。
+- `6 次主线程卡死（activate_account 30–240 s 不返回…）` 的时长口径来自 `act_long.mjs` 的 `timeoutMs` 参数（trial 里 15000/20000/240000）与 `hb.mjs` 的 120000，脚本本身能说明，但同样无输出留档。
+- 本轮确实没有重启 `MuseDesk.exe`：`tsbx.dll` 在 `MuseDesk` 进程模块列表里、`get_state` 同步命令超时、`1+1` 正常返回 2 这几条只能凭脚本与会话记录，本次只读审议无法独立复现（与发现 2 同源）。
+- CRLF 与行数已核对：`VERIFICATION.md` 2383/2383、`rust/README.md` 1874/1874，无孤立 LF/CR；README 结尾无多余空行（只有 VERIFICATION 多一行空行，见发现 1）。
+- `## 对照实验` 计数用 python 逐个「轮次段」扫过：本轮只新增 1 个标题、层级 `##` 与 rev56 相同，未破坏既有结构。
+
+### 必须修改项（若有）
+
+无阻断项。8 条全是低/中级别文档与留档项：发现 1（末尾空行）与发现 4/5（两处数字口径）改动量都是一两行，建议本轮顺手收；发现 2（缺三份留档）建议补上，其余记入 NOTE。
+
+### 结论
+
+**PASS WITH NOTES** — 高 0 项、中 1 项、低 7 项。改动面干净（只有 `VERIFICATION.md` 与 `rust/README.md`，无代码、无多余文件），换行仍是全 CRLF，新增段的标题层级、`## 对照实验`、`未验证` 三件套与上一轮同构；文档里的脚本名/体量（13 个全在，`env` 245/230 行）、`jobself.py` 的自查输出（`LimitFlags=0x2000 KILL_ON_JOB_CLOSE`、`ActiveProcessLimit=0`、`UIRestrictions=0x0`）、`tsbx.dll` 路径（1,419,032 B）、WebView2 三个版本目录、临时日志的 14 行 / 0 行分布都与实测对上，A/B 表与对照实验 bullet 完全自洽，`13/13 = 5+8`、`8 = 6+2`、README 与 VERIFICATION 无互相矛盾，也没有「Bash vs PowerShell」的残留表述。剩下的是一条中级别（核心测量无落盘留档）和七条低级别（末尾空行、`IsProcessInJob` 归属、`SANDBOX_*` 同值口径、README 282 ms 混入 13/13 区间、根因段黑盒断言语气、日志 1.6 s / 「一行都没有」措辞、rev55+rev56 NOTE 条数）。
+
+### 审议后修复（rev57）
+
+- 发现 1（低，末尾空行）：`VERIFICATION.md` 末尾空行删掉，`git diff --check` 干净。
+- 发现 2（中，核心测量无留档）：补了三份真实留档并引用 —— `rev57_trial2.out`（`trial2.ps1` 复跑 8/8，571–925 ms）、`rev57_trial1.out`（`trial.ps1` 复跑 CFG1–CFG4，548–615 ms）、`rev57_ab.out`（同进程 A/B 复跑：t+70 s `activate` 370 ms 成功 → 调用结束后 `hibernate` 成功、`activate` `0x80080005`）。复跑把「`close_fds=False` + 继承 stdio」那组换成 `CREATE_NEW_CONSOLE` / `DETACHED_PROCESS`（继承 stdio 会让 MuseDesk 拿到工具的输出管道、脚本回显被挂住；首跑它在调用存活时是通过的），文中已写明。
+- 发现 3（低，`IsProcessInJob` 归属）：改标 `verify-shell/jobinfo.py`；脚本清单补 `jobinfo.py` / `js.mjs` / `m4r57_p2.mjs` / 留档三份与 `wct*.py` 未用的说明。
+- 发现 4（低，环境变量 diff 口径）：改成「公共键 12 个不同（含 `BASH_ENV`、`SANDBOX_IPC_TRACE_PARENT`、`CODEBUDDY_CONVERSATION_MESSAGE_ID` / `CODEBUDDY_SAFE_DELETE_REPORT_PATH`）；只 PS 2 个（`WECOM_CLI_*`）；只 Bash 13 个；36 个 `WORKBUDDY_*` 与 `CHROME_CRASHPAD_PIPE_NAME` 同值，`SANDBOX_*` 除 `SANDBOX_IPC_TRACE_PARENT` 外同值」。
+- 发现 5（低，README 282 ms 混进 13/13 区间）：改成 `13/13 activations succeed (561-995ms; the 282ms sample is the t+70s A/B in that same run)`。
+- 发现 6（低，推断写成事实）：根因段标「（黑盒归因，未反编译 `tsbx.dll`）」，把因果链写成「推断的因果链」并列出三条一手事实；「手点启动不受影响」与「1–2 s」都标了推断。
+- 发现 7（低，日志数字）：改成「目标账号 `acct-1a28888b60a-1` 14 行、从日志首行起约 0.9 s（`wv2_ps3/ps4.txt`）；调用结束后（`wv2_ps2.txt`）只有启动账号 `acct-1a28888b5ad-0` 的 14 行、目标账号 0 行」。
+- 发现 8（低，NOTE 条数口径）：改成「rev55 的 2 条 NOTE + rev56 的 4 条 NOTE」。
+- NOTE 里「`env_*.txt` 含明文凭据」已注意：`REVIEW.md` 与 commit 不复述任何值；临时日志（`wv2_*.txt` / `md_out.txt`）仍在 `%TEMP%`，未进仓库。
+- 数字更新：存活期 25/25（13 首跑 + 12 复跑），结束后 9 次失败（6 次卡死、3 次 `0x80080005`）。

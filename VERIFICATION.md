@@ -2337,4 +2337,47 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 完成判定依赖「灯箱打开后 `<video src>` 是 `blob:` 或 `https:`」；`blob:` 生命周期只到页面卸载，下载必须在同页完成（现在就是这样）。
 - 上一轮挂起项里 M4 已做；仍挂起：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（本轮产物 12.8 MB，UI 里点预览会 `alert`）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、rev55 的两条 NOTE（poll 侧 sleep 未按 remaining 钳制；submit 阶段 `remote_id` 为空仍发 Cancel —— 现在 cancel 脚本对 `null` 安全，无实际副作用）。
 - rev56 NOTE（未修，不阻塞）：`video_timeout` / 失败路径不关灯箱（靠下一次 poll 的 `mine=false` 关，或 cancel 关）；`video_download` 的 `CLOSE_LIGHTBOX_SCRIPT` 走 `video_eval`，会先过 `ensure_video_page`（灯箱开时 `textarea` 仍在 DOM，不导航）；`HAS_PROMPT_SCRIPT` 仍回退任意 `textarea`；`cancel_script` 找不到 stop 也回 `cancelled`（无害）。
-- **环境发现（不是代码问题）**：运行中的壳里 `ensure_account_window` 新建账号 webview 一律 `HRESULT 0x80080005 服务器运行失败`（`activate_account` 切号、`create_account` 新号均复现，见 `verify-shell/m4_act.mjs` / `m4_tmp.mjs`）；启动时按 `settings.activeAccountId` 建的那个窗口正常。本轮把 `accounts.json` 的 `activeAccountId` 临时指向 muse-A 后重启才拿到 muse-A 的窗口（收尾已按 `p836m4_accounts.backup.json` 还原）。待单独立项排查（候选：`--no-sandbox`、RDP 会话、WebView2 154.0.4258.62 的 profile 复用）。
+- **环境发现（不是代码问题）**：运行中的壳里 `ensure_account_window` 新建账号 webview 一律 `HRESULT 0x80080005 服务器运行失败`（`activate_account` 切号、`create_account` 新号均复现，见 `verify-shell/m4_act.mjs` / `m4_tmp.mjs`）；启动时按 `settings.activeAccountId` 建的那个窗口正常。本轮把 `accounts.json` 的 `activeAccountId` 临时指向 muse-A 后重启才拿到 muse-A 的窗口（收尾已按 `p836m4_accounts.backup.json` 还原）。**已在 P8.37 查明**：不是应用缺陷 —— 工具沙箱注入的 `tsbx.dll` 绑在每次工具调用的会话上，调用一结束该进程里的 WebView2 环境创建就 `0x80080005` / 卡死（见「第四十一轮（P8.37）」；配方：发起启动的那次调用必须活着）。
+
+### 第四十一轮（P8.37）：`ensure_account_window` 的 `0x80080005` 排查（环境结论，无代码改动）
+
+起因是 rev56 挂起的「环境发现」：运行中的壳里新建账号 webview 一律 `HRESULT 0x80080005 服务器运行失败`，而启动时按 `settings.activeAccountId` 建的那个窗口正常。本轮把变量一个个换掉，结论是**不是 MuseDesk 的缺陷**：WorkBuddy 工具沙箱注入到子进程里的 `tsbx.dll` 只在「发起它的那次工具调用还活着」时可用。
+
+**同进程 A/B（留档 `verify-shell/rev57_ab.out`，端口 59805，2026-12-21 11:32–11:35；首跑端口 56535 同向：282 ms / 57 ms）**：
+
+| 时刻 | 条件 | `hibernate_account` + `activate_account` |
+| --- | --- | --- |
+| t+70 s | 发起启动的那次工具调用还活着（`run_in_background` 里 `Start-Sleep -Seconds 150`） | 成功 **370 ms**（muse-B，`{"ok":true,"ms":370}`） |
+| t+153 s（调用已结束） | 同一进程、同一账号；hibernate muse-B 后 activate muse-A | hibernate 成功；activate **`0x80080005`**（首跑 57 ms） |
+
+- 调用存活期间激活：**25/25 成功**（首跑 `trial.ps1` 5 组 + `trial2.ps1` 8 次 = 13，561–995 ms；复跑 `rev57_trial1.out` 4 组 + `rev57_trial2.out` 8 次 = 12，548–925 ms）。复跑把「`close_fds=False` + 继承 stdio」那组换成了 `CREATE_NEW_CONSOLE` / `DETACHED_PROCESS`：继承 stdio 会让 MuseDesk 拿到工具的输出管道，脚本回显被挂住（不是 WebView2 的事；首跑它在调用存活时是通过的）。
+- 调用结束后激活：**9 次失败**（本轮 10:28–11:35，`m4_act.mjs` / `act_long.mjs` / `hb.mjs` / `gs.mjs` / `m4r57_p2.mjs`）——6 次主线程卡死在 WebView2 环境创建里（`activate_account` 30–240 s 不返回，`get_state` 这种同步命令也超时；但渲染进程 `1+1` 照常返回 2，`hibernate_account` 仍能过），3 次直接 `0x80080005`（53 ms / 57 ms / 复跑那次没记 ms）。两种表现是同一件事的两种时序。
+- 这也解释了「启动时的那个窗口正常」：启动时建窗口发生在发起调用还没结束的那 1–2 s 内（推断；「调用存活时激活 13/13 成功」支持这个解释）。
+
+**排除项（都测了）**：
+
+- Job 限制：`verify-shell/jobself.py`（`QueryInformationJobObject(NULL, …)`，从会话内部查自身 job）两侧完全一致 —— `LimitFlags=0x2000 KILL_ON_JOB_CLOSE`、`ActiveProcessLimit=0`、`UIRestrictions=0x0`；两侧 `IsProcessInJob=True`（`verify-shell/jobinfo.py` 按 pid 外部查）。外部查询 `QueryInformationJobObject(process)` 一律 `failed 6`（缺 `JOB_OBJECT_QUERY`），所以改成从内部查。
+- 令牌：`tokeninfo.py` 两侧都是 medium（`S-1-16-8192`）、`elevated 0`。
+- 环境变量：`env | sort`（245 行）vs `Get-ChildItem env:`（230 行）按 `key=value` 解析后 diff：两边不同的公共键 12 个（`PATH` / `PATHEXT` / `PSMODULEPATH` / `BAGGAGE` / `BASH_ENV` / `TRACEPARENT` / `SANDBOX_IPC_TRACE_PARENT` / `CODEBUDDY_CONVERSATION_MESSAGE_ID` / `CODEBUDDY_TOOL_CALL_ID` / `CODEBUDDY_SAFE_DELETE_REPORT_PATH` / 每调用随机的 `LSBOX_SHMEM_NAME`、`LSBOX_AUDIT_SHMEM`）；只在 PowerShell 侧 2 个（`WECOM_CLI_ACCESS_TOKEN`、`WECOM_CLI_ADDITIONAL_HEADERS_ENTERPRISE_ID`），只在 Bash 侧 13 个（`BASH_FUNC_rm/rmdir/unlink`、`CODEBUDDY_ARTIFACTS` / `CODEBUDDY_CURRENT_MODEL_ID` / `CODEBUDDY_SERVICE_PROXY_URL`、`EXEPATH` / `HOME` / `MSYSTEM` / `OLDPWD` / `PWD` / `SHLVL` / `_`）；36 个 `WORKBUDDY_*` 与 `CHROME_CRASHPAD_PIPE_NAME` 两侧同值，`SANDBOX_*` 除 `SANDBOX_IPC_TRACE_PARENT`（每调用递增，`ts-msg-1849` / `ts-msg-1854`）外同值 —— 没有一条能翻转让 WebView2 环境创建成败（`trial.ps1` 在同一 shell 里换 5 种启动方式全过）。
+- 标准流：`Start-Process -RedirectStandardInput/-RedirectStandardOutput/-RedirectStandardError` 全重定向到文件，照样失败。
+- 日志：`--enable-logging --log-file=… --v=1`（留档 `C:/Users/sfkj/AppData/Local/Temp/wv2_ps3.txt` / `wv2_ps4.txt`）在调用存活时能看见目标账号 UDF 的 `msedgewebview2` 起来（`acct-1a28888b60a-1` 14 行，从日志首行起约 0.9 s）；调用结束后同样参数（`wv2_ps2.txt`）只有启动账号 `acct-1a28888b5ad-0` 的 14 行，目标账号 **0 行**。
+- 启动方式：`Start-Process` 与 `python subprocess.Popen`（DEVNULL、`close_fds=False` 继承 stdio、`CREATE_NEW_CONSOLE`、`DETACHED_PROCESS`）在调用存活时**全部成功**（`rev57_trial1.out` CFG1–CFG4，548–615 ms；首跑 CFG1–CFG5 亦全过）→ 「Bash 行 PowerShell 不行」是假象，真正的变量是**调用有没有结束**（Bash 那几次都是 `run_in_background: true`，bash 一直挂着）。
+- WebView2 运行时没在更新：`C:\Program Files (x86)\Microsoft\EdgeWebView\Application` 只有 `154.0.4258.48 / .53 / .62`，`.62` 目录时间 2026-10-07，与失败时段无关。
+
+**根因（黑盒归因，未反编译 `tsbx.dll`）**：MuseDesk 进程里加载了工具沙箱注入的 `tsbx.dll`（`D:\Program Files\WorkBuddyAI\versions\5.13.2\resources\app.asar.unpacked\cli\vendor\sandbox\5.13.15\tsbx.dll`，1,419,032 B，`Get-Process MuseDesk | % Modules` 可见，另有 `EmbeddedBrowserWebView.dll`）。一手事实只有三条：模块列表里有 `tsbx.dll`；`LSBOX_SHMEM_NAME` / `LSBOX_AUDIT_SHMEM` 每调用一个随机后缀 / 递增号；同进程 A/B 只随「调用是否还在」翻转。**推断的因果链**：`tsbx.dll` 绑在每次工具调用的会话对象上 → 调用结束、会话对象消失 → 该进程里 `CreateCoreWebView2EnvironmentWithOptions` 拉第二个 WebView2 环境（账号 UDF）时浏览器进程起不来：`CO_E_SERVER_EXEC_FAILURE 0x80080005`，或者 COM 激活一路等下去（主线程卡死）。
+
+**结论与配方**：
+
+- 手点启动的真壳不在任何工具调用里、推断没有 `tsbx.dll` 注入，不受影响；这是**测试夹具**的性质，不是应用缺陷，所以本轮不改代码、不加 `ensure_account_window` 重试（失败是确定性的 57 ms，重试只会把 57 ms 变成 3×57 ms）。
+- 真壳 CDP 验收必须让**发起它的那次工具调用活着**：Bash `run_in_background: true`（bash 挂着，已验）或 PowerShell `run_in_background: true` + `Start-Sleep` 保活（已验）。
+- 复现脚本和留档都在 `verify-shell/`（仓库外）：`launch_env.py`（可控环境启动）、`jobself.py` / `jobinfo.py` / `tokeninfo.py`、`wct.py` / `wct2.py`（等待链，结构没解析对，未用）、`trial.ps1`、`trial2.ps1`、`hb.mjs`、`gs.mjs`、`js.mjs`、`act_long.mjs`、`m4r57_p2.mjs`；留档 `rev57_trial1.out`、`rev57_trial2.out`、`rev57_ab.out`。
+- 复跑踩到的夹具坑：端口文件一出现就去 `invoke` 会撞上页面还没加载完（`Cannot read properties of undefined (reading 'core')`），脚本里改成端口出现后等 4 s。
+
+## 对照实验
+
+- 一组「工具调用生命周期」对照（同进程，留档 `verify-shell/rev57_ab.out` 端口 59805 + 首跑端口 56535，脚本 `hb.mjs` / `m4r57_p2.mjs`）：调用存活时（`run_in_background` + `Start-Sleep 150`）t+70 s `hibernate + activate` **370 ms 成功**（首跑 282 ms）；调用结束后的同一进程 `hibernate` 成功、`activate` **`0x80080005`**（首跑 57 ms）。存活期 25/25 成功（`rev57_trial1.out` 4 + `rev57_trial2.out` 8 + 首跑 13），结束后 9 次失败（6 次主线程卡死、3 次 `0x80080005`）。
+
+### 未验证 / 已知缺口（P8.37 后）
+
+- 本轮没有代码改动，没有新的代码缺口；上一轮 rev56 的挂起项与 NOTE 全部照旧（`video_compose` 缺 ffmpeg、>8 MB 预览无 asset protocol、`firstFrame` / `refImages` 未接、真人手拖 / 触屏 / 高 DPI、rev55 的 2 条 NOTE + rev56 的 4 条 NOTE，见上一节）。
+- `tsbx.dll` 只做了黑盒归因（模块列表 + 会话变量 + A/B 时序），没有反编译它；`0x80080005` 与「卡死」两种表现的内部差异未再细分（都是调用结束后才出现，不影响配方）。

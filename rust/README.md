@@ -1546,10 +1546,17 @@ cooldown; split view,
 separate window, handoff, new tab, force reload, cooldown timers, profile sync and devtools are
 still not ported.
 
-Launch note (this sandbox): the shell must be started from a background shell with
-`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`; under the PowerShell tool's job the
-per-account WebView2 `build()` fails in ~40ms with `0x80080005`. `--enable-logging --v=1` crashes the
-main window's GPU process. Details and evidence in `VERIFICATION.md` («真壳端到端验证»).
+Launch note (this sandbox, settled in P8.37): the shell needs
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-sandbox"` and **the tool call
+that launched it must stay alive** — the WorkBuddy sandbox injects `tsbx.dll` into every child process
+and binds it to that call's session (`LSBOX_SHMEM_NAME` / `LSBOX_AUDIT_SHMEM`); once the call returns,
+`CreateCoreWebView2EnvironmentWithOptions` for the next account UDF fails with `0x80080005` (57ms) or
+wedges the main thread. So: Bash `run_in_background: true`, or PowerShell `run_in_background: true`
+with a `Start-Sleep` keep-alive. While the call is alive, 13/13 activations succeed (561-995ms; the 282ms sample is the t+70s A/B in that same run) with
+`Start-Process` and every `subprocess.Popen` flavour — the old "PowerShell cannot, Bash can" rule was
+an artefact of the call lifetime, not of the shell. Job limits (KILL_ON_JOB_CLOSE only), token
+(medium), env vars and stdio redirection were all ruled out. Details and evidence in
+`VERIFICATION.md` («第四十一轮（P8.37）»).
 
 Thirty-seventh pass (P8.35 — group_chat node, the OpenMausBot mechanism). A new `group_chat`
 node kind (15 of 15 in `NodeKind::ALL`, label `Bot 群聊（圆桌）`, ports in `task` / `context` Text →
@@ -1856,11 +1863,11 @@ restored identical.
   `video_compose` still needs a machine with ffmpeg on PATH; the 12.8 MB real artifact is over
   `MAX_MEDIA_BYTES = 8 MB`, so the `<video>` preview only `alert`s (no asset protocol yet); a full
   page reload between submit and poll loses the bubble baseline.
-- Shell environment: in a running shell `ensure_account_window` fails every new account webview
-  with `HRESULT 0x80080005` (switching account with `activate_account` or creating one both
-  reproduce; only the window built at startup from `settings.activeAccountId` works) — needs its
-  own investigation (candidates: `--no-sandbox`, the RDP session, WebView2 154.0.4258.62 profile
-  reuse).
+- Shell environment (resolved in P8.37, not an app bug): the `HRESULT 0x80080005` on every new
+  account webview is the sandbox's injected `tsbx.dll` losing its per-tool-call session; the window
+  built at startup works only because that call was still alive. Keep the launching call alive
+  (`run_in_background`), see the launch note above. No retry added to `ensure_account_window`: the
+  failure is deterministic (57ms) for the life of that process.
 - `musedesk-app`: tray, global shortcuts, updater, PIN lock, settings window.
 - `musedesk-store`: WebDAV HTTP transport + bundle merge, SQLite FTS5.
 - `musedesk-cli`: headless graph runner for CI.
