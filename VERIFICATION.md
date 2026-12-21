@@ -2854,3 +2854,29 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - `musedesk-child-*.log`（stderr 临时文件）的清理逻辑没有断言（读后 `remove_file`，失败被忽略）；复审时本机实测四条路径后 `%TEMP%` 中 `musedesk-child-*` 计数为 0。
 - 静音电平未断言、多音轨混音未验（与 rev63 相同）；`-af` 若将来进 `-filter_complex` 须移进图里的前提仍未写进代码注释。
 - 其余 rev63 缺口不变（`+faststart` 无断言、断言对 ffmpeg/ffprobe 构建敏感、真壳预览 `v-compose-*.mp4` 未点开、夹具留 `%TEMP%`）。
+
+### P8.45 rev65：`ui_smoke.mjs` 临时目录清理竞态修复（等浏览器退出 + 重试删除；%TEMP% 残留 68 个 / 1.36 GB）（第五十二轮，脚本轮）
+
+**背景**：收尾 rev64 时统计 `%TEMP%` 发现 `musedesk-ui-smoke-*` 68 个（全部含 `profile/`，合计 1,364.3 MB；`%TEMP%` 下 `musedesk-*` 共 8,338 项、1,521.8 MB）。HEAD 版 `rust/scripts/ui_smoke.mjs:1691-1696` 是 `child.kill(); try { rmSync(work, {recursive:true, force:true}); } catch (_) { /* chrome may still hold the profile dir */ }`：Windows 上 `kill()` 是异步 TerminateProcess，Chromium（及 helper）仍持有 `profile\` 下文件的句柄，`rmSync` 删掉 `index.html` / `app.js` / `fake_tauri.js` 后在 `profile\` 上 EBUSY，异常被 catch 吞掉。残留目录顶层条目 68/68 都是 `('profile', 'style.css')`（即「删一半失败」）；最新一个 `12-21 19:49` 正是 rev64 那次 smoke。把 HEAD 版脚本单跑 3 次，leak 2/3（新建 2 个带 `profile/` 的目录，已删）——所以这是**概率性**竞态，不是每次都漏。
+
+**改动**（`rust/scripts/ui_smoke.mjs`，1713 → 1744 行，125,398 B，sha256 `3dbf0205d9236987…`，CRLF 1744 行 / bare LF 0）：
+- `:1646-1650` 注释（说明竞态 + 概率 2/3 + 68 个 = 1.36 GB）；`:1651-1659` `waitChildExit(c, ms)`（`exitCode`/`signalCode` 已非 null 立刻 true，否则 `once("exit")` 或超时）；`:1660-1671` `removeWork(dir)`（最多 8 次 × 250 ms `rmSync` 重试）；`:1672-1677` `stopBrowser()` = `child.kill()` → `if (!(await waitChildExit(child, 3000))) console.error("browser still alive 3 s after kill: pid " + child.pid)` → `if (!(await removeWork(work))) console.error("temp dir left behind: " + work)`。
+- `:1690` `devtools target not found` 早退路径：`child.kill()` → `await stopBrowser()`。
+- `:1694-1727` WebSocket/CDP 段包进 `let res; try { … } finally { await stopBrowser(); }`，成功 / ws 报错 / 页面异常都走同一清理；原代码清理在取到 `res` 之后、错误分支之前，CDP 抛错时直接漏掉清理。
+- 未改 `TEST_SRC`、339 条断言、mock、任何 Rust / UI 代码；成功路径 stdout 不变。
+
+**实跑**（复审后修正一版：注释由「every run」改成「most runs (probe 2/3)」、`waitChildExit` 超时加一行诊断日志；以下全是修正后数字）：
+- `verify-shell/rev65_smoke_run.out` + `rev65_smoke1.out` / `rev65_smoke2.out` / `rev65_smoke3.out`：3 次均 `rc=0`、`339 passed, 0 failed`，`%TEMP%` 的 `musedesk-ui-smoke-*` 计数 3 次都是 `68 → 68`，日志中无 `temp dir left behind` / `browser still alive` 行。
+- 对照实验 `verify-shell/rev65_cf.py`（输出 `rev65_cf_run.out`，备份 `.rev65.bak`，`orig_stat` 取自原文件，finally 还原 + `os.utime`，每轮记录新建的 `musedesk-ui-smoke-*` 并 `rmtree` 清掉）：
+  - CF1 把 `stopBrowser` 的**函数体**换回旧写法 `child.kill(); try { rmSync(work) } catch {}`（调用点仍在 `finally` 内，测的是泄漏不是控制流），最多 6 轮：run1 clean、run2 clean、run3 **LEAK 1 dir（`profile/` in 1）**，rc 全 0 / 339 passed → `leaks 1/3 runs`，「跑完不留新目录」这条断言有鉴别力，但属概率命中。
+  - CF2 只删 `if (!(await waitChildExit(child, 3000))) …` 两行（保留 8×250 ms 重试）：4/4 clean → 重试循环本身也能兜住，等待是第二道保险（两处都留）。
+  - 收尾：`restored identical: True 3dbf0205d9236987 | dirs left: 68`（CF 期间泄漏的目录已删，无 `.rev65.bak` 残留）。
+- 未重建 dist（只改测试脚本，`MuseDesk.exe` 不包含它）；未起真壳。
+
+**仍成立的缺口**：
+- 旧 68 个 `musedesk-ui-smoke-*` 目录（1,364 MB）仍在 `%TEMP%`，等确认后人工清理；另有约 157 MB Rust 测试 `temp_dir()` 目录（`fences-*` 26.6 MB、`p8v-compose-real-*` ≈62.7 MB、`media-reply-*` 8.4 MB，以及 `p3`/`p5`/`p6`/`p7`/`p8`/`ref`/`rev` 等前缀，合计 8,338 项 `musedesk-*`）。
+- `removeWork` 8×250 ms 仍失败、或 3 s 后浏览器仍活着：都只 `console.error`（不改 exit code、不再杀一次），只能从日志看出来。
+- 没有任何**常驻**测试/断言保证「一次干净的 smoke 后 %TEMP% 不新增目录」——只有手动计数（68→68）与本轮 ad-hoc 的 CF 脚本。
+- CF1 概率命中（本轮 1/3，上一版 1/2）；CF2 4/4 干净不能证明 wait 那两行可以删。
+- `devtools target not found` 早退路径的 `await stopBrowser()` 无断言（没有构造出该场景）。
+- `child` 没有 `on("error")` 处理器：`spawn` 本身失败（浏览器路径不对）时不会走到 `stopBrowser()`，目录仍会留（既有问题，本轮未动）。

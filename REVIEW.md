@@ -4,6 +4,7 @@
 <!-- rev: p8.42-video-compose-real-ffmpeg rev1 -->
 <!-- rev: p8.43-video-compose-apad rev1 -->
 <!-- rev: p8.44-video-compose-timeout rev1 -->
+<!-- rev: p8.45-ui-smoke-temp-cleanup rev1 -->
 <!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
@@ -4039,3 +4040,53 @@ if let Some(rv) = &reviewer_id {
 - **NOTE 1–5 → 不改/已记录**：`secs` 语义在 `ChildOutcome::TimedOut` 注释写明是「the cap that fired」；竞态由新 `try_wait` 兜底；`%TEMP%` 清理与 stdout 无依赖已由复审实测核过；孙进程限制写进 DESIGN 与缺口。
 
 **修复后重测**（`verify-shell/`，全部重跑）：`rev64_kill.out` 1 passed / rc=0（5.12 s，`killed at 1.0880498s`）；`rev64_p8v_real.out` 21 passed / rc=0（5.33 s，含 `[real-ffmpeg timeout] killed after 1.0417427s`、`[compose-timeout] killed at 1.0806047s`）；`rev64_p8v_noenv.out` 21 passed / rc=0（5.22 s，带 skipped 行）；`rev64_cargo_ws.out` 222 passed / 14 段 / rc=0；`rev64_smoke.out` **339 passed** / rc=0（+3 条 P8.44 断言）；`rev64_cf.py` 重跑四条全 rc=101（CF1 `:1265`、CF2 `:1285`、CF3 `:1265` `after 0s`、CF4 `video.rs:1111`），`restored identical: True (ef6dcea2…, 8c076b01…)`；release 重建 **1m 29s / exit=0**，dist 三件：exe **8,562,176 B** `2c056005…`、README.txt 2,845 B `57996938…`、zip **2,742,526 B** `4e0c11ab…`（成员解压 sha 与散装全等）。最终源码哈希：`video.rs` 1155 行 `ef6dcea2…`、`executor.rs` 3467 行 `8c076b01…`、`tests/p8_video.rs` 1718 行 `04cae7e6…`、`catalog.rs` `1c7e364a…`、`app.js` `c660f5be…`、`index.html` `28c9f09a…`、`ui_smoke.mjs` `831c7b8f…`、`DESIGN-video.md` `3f07b6e4…`。
+
+## rev65：P8.45 `ui_smoke.mjs` 临时目录清理竞态修复（等浏览器退出 + 重试删除）（第五十二轮，脚本轮）审议
+
+- 审议者：独立只读 sub-agent `agent-e64839d7-ee5e-420d-8601-baad133325ca`（全文留档 `verify-shell/rev65_review.md`）
+- 对象：`rust/scripts/ui_smoke.mjs`（1713 → 1742 行，`4a2dce7b…`，审议时的修复稿）、`VERIFICATION.md` 新节、`rust/README.md` 第 52 轮段、`verify-shell/rev65_*`
+- 结论：**PASS WITH NOTES**（高 0 / 中 1 / 低 7 / NOTE 若干）
+
+### 发现
+
+#### 高
+无
+
+#### 中
+1. `ui_smoke.mjs:1647-1648` 注释「leaked into %TEMP% **on every run** (68 runs = 1.36 GB)」与自身证据矛盾（HEAD 探针 2/3、CF1 1/2、文档写概率约 2/3）；改为「on most runs (a 3-run probe of the old code leaked 2/3; 68 leftover dirs = 1.36 GB by rev64)」。
+
+#### 低
+1. 行数 1742 不是 1743（VERIFICATION 两处、README 一处）。
+2. `VERIFICATION.md` 末尾多一个空行 → `git diff --check` rc=2（`new blank line at EOF`）。
+3. `VERIFICATION.md` 新 `###` 标题前缺空行（其它小节前都有）。
+4. helper 行号区间 `:1646-1674` 应拆成注释 1645-1648 / helper 1649-1674。
+5. `await waitChildExit(child, 3000)` 返回值被丢弃：3 s 后仍活着没有任何日志，与「删除失败」混在同一句 `temp dir left behind`。建议加 `browser still alive 3 s after kill: pid N` 诊断行并登记缺口。
+6. `rev65_cf.py`：`os.utime` 取的是备份文件 stat（应取原文件 `orig_stat`）；`assert` 在 `try` 之外，失败会留 `.rev65.bak`；CF1 只换 `stopBrowser` 函数体（调用点仍在 `finally`），不是 HEAD 的完整控制流，文档应写明；「HEAD 探针 3 次漏 2/3」无落盘日志，smoke / CF 的 rc=0 没写进 `.out`。
+7. 缺口段 157 MB 明细（`fences-*` 26.6、`p8v-compose-real-*` ≈62.7、`media-reply-*` 8.4、p3/p5/p6/p7/p8/ref/rev 等前缀）；另缺两条：无常驻断言保证干净 smoke 不留新目录；`child` 无 `on("error")`（`spawn` 失败跳过清理，既有问题）。
+
+#### NOTE（节选）
+- `waitChildExit` 先查 `exitCode`/`signalCode` 再挂 `once("exit")`，间隙同步不漏事件；超时后的残留监听器只对已 settled 的 promise 再 resolve（无害）。
+- `stopBrowser()` 幂等（死进程 `kill()` 返回 false；`rmSync(force)` 对不存在目录是 no-op）；每进程实际只走一次。
+- `finally` 不会掩盖 CDP 异常（kill / wait / removeWork / sleep / console.error 都不抛）；`try` 内 `ws`/`send`/`pending` 改块级且之后不再引用。
+- 339 条断言路径逐字节未变，成功 stdout 不变（341 行）。
+
+### 核验通过（审议者实查）
+- HEAD `251b80b`；`git status --short` 3 个 ` M` + 无未跟踪；`ui_smoke.mjs` 125,251 B、sha256 `4a2dce7b2a2bb69c63e309557e24df78b92d294ada6888c5158774a1c2ca5327`、CRLF 1742、bare LF 0；HEAD 版 1713 行 / 122,380 B、旧清理在 `:1691-1696`。
+- 行号：`waitChildExit` 1649-1657、`removeWork` 1658-1669、`stopBrowser` 1670-1674、`await stopBrowser()` 1687、`try … finally` 1691-1724。
+- 三份 smoke 日志各 341 行、FAIL 0；`rev65_cf_run.out`：CF1 1/2 泄漏、CF2 0/4，`restored identical: True 4a2dce7b2a2bb69c | dirs left: 68`。
+- `%TEMP%`：ui-smoke 68 个、顶层条目 68/68 `('profile', 'style.css')`、1,364.3 MB；`musedesk-*` 8,338 项 1,521.8 MB；余 157.4 MB；最新 12-21 19:49。
+
+### 审议后修复（rev65）
+
+- **中 #1 → 已改**：注释改为 `on most runs (a 3-run probe of the old code leaked 2/3; 68 leftover dirs = 1.36 GB by rev64)`（`ui_smoke.mjs:1649`）；VERIFICATION 背景段同步写「概率性竞态，不是每次都漏」。
+- **低 #1 → 已改**：最终行数 **1744**（复审后修复又加一行：超时诊断）。VERIFICATION / README 全段用最终值重写：`ui_smoke.mjs` 1713 → 1744 行、125,398 B、sha256 `3dbf0205d9236987…`。
+- **低 #2 → 已改**：`VERIFICATION.md` 删掉末尾空行；重写后 `git diff --check` rc=0（文件 542,158 B、CRLF 2882、bare LF 0）。
+- **低 #3 → 已改**：新 `### P8.45 rev65` 标题前补空行。
+- **低 #4 → 已改**：行号重算为注释 `:1646-1650`、`waitChildExit :1651-1659`、`removeWork :1660-1671`、`stopBrowser :1672-1677`、早退 `await stopBrowser()` `:1690`、`let res; try … finally` `:1694-1727`（VERIFICATION、README、注释、review 注记一致）。
+- **低 #5 → 已修**：`stopBrowser()` 改为
+  `if (!(await waitChildExit(child, 3000))) console.error("browser still alive 3 s after kill: pid " + child.pid);`
+  再 `removeWork`；缺口段登记「3 s 超时只打日志、不再杀一次、不改 exit code」。
+- **低 #6 → 已修 `rev65_cf.py`**：`orig_stat = os.stat(SCRIPT)` 先取；`assert` 移进 `try`（失败也走 finally 还原并删 `.rev65.bak`）；docstring 注明 CF1 只换 `stopBrowser` 函数体、调用点仍在 `finally`；CF2 的 WAIT 变异串改为新的两行 `if (!(await waitChildExit(...))) …`。另新增 `verify-shell/rev65_smoke_run.out` 记录 3 次 smoke 的 `rc=0` 与目录数 `68 -> 68`（补「rc 未落盘」）。HEAD 探针 3 次漏 2/3 一项仍只有对话记录（未补脚本），缺口/审议均写明。
+- **低 #7 → 已改**：缺口段列全 157 MB 明细与前缀，并补两条缺口（无常驻断言、`child` 无 `on("error")`）。
+- **修复后重测（全用最终代码 `3dbf0205d9236987…`）**：`rev65_smoke1/2/3.out` + `rev65_smoke_run.out`：3 次 `rc=0` / `339 passed` / 目录数 68 → 68；`rev65_cf_run.out`：CF1 **1/3**（run 3 LEAK 1 dir，profile/ in 1，rc 0 / 339）、CF2 **0/4**、`restored identical: True 3dbf0205d9236987 | dirs left: 68`、脚本 rc=0；`node --check` 通过；唯一未跑的是 CF 首轮遇到 `WAIT` 串过期导致的 AssertionError（已修变异串，`finally` 正常还原，脚本 sha 未变），重跑后为上述结果。
+- 最终落定：`rust/scripts/ui_smoke.mjs` 1744 行 / 125,398 B / `3dbf0205d9236987…`；`VERIFICATION.md` 542,158 B / `df0d407f6a5f9f10…` / CRLF 2882 / bare LF 0；`rust/README.md` 197,425 B / `85d954812fbf8f47…` / CRLF 2058 / bare LF 0；`git diff --check` rc=0。

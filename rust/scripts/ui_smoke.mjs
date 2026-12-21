@@ -1642,6 +1642,39 @@ const child = spawn(
 );
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// rev65: the browser has to be gone (and its helper processes off `profile\`) before `work`
+// can be removed. On Windows an immediate rmSync right after kill() fails with EBUSY/EPERM, the
+// catch swallowed it and the mkdtemp dir (~20 MB, mostly the Chromium profile) leaked into %TEMP%
+// on most runs (a 3-run probe of the old code leaked 2/3; 68 leftover dirs = 1.36 GB by rev64).
+// Wait for the exit event first, then retry the removal.
+const waitChildExit = (c, ms) =>
+  new Promise((resolve) => {
+    if (c.exitCode !== null || c.signalCode !== null) return resolve(true);
+    const timer = setTimeout(() => resolve(false), ms);
+    c.once("exit", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+const removeWork = async (dir) => {
+  for (let i = 0; i < 8; i++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch (_) {
+      /* browser helpers can still hold files in profile\ for a beat after the main process exits */
+    }
+    await sleep(250);
+  }
+  return false;
+};
+const stopBrowser = async () => {
+  child.kill();
+  if (!(await waitChildExit(child, 3000)))
+    console.error("browser still alive 3 s after kill: pid " + child.pid);
+  if (!(await removeWork(work))) console.error("temp dir left behind: " + work);
+};
 let target = null;
 for (let i = 0; i < 60 && !target; i++) {
   await sleep(250);
@@ -1654,45 +1687,43 @@ for (let i = 0; i < 60 && !target; i++) {
 }
 if (!target) {
   console.error("devtools target not found");
-  child.kill();
+  await stopBrowser();
   process.exit(2);
 }
 
-const ws = new WebSocket(target.webSocketDebuggerUrl);
-let msgId = 0;
-const pending = new Map();
-ws.addEventListener("message", (ev) => {
-  const m = JSON.parse(ev.data);
-  if (m.id && pending.has(m.id)) {
-    pending.get(m.id)(m);
-    pending.delete(m.id);
-  }
-});
-const send = (method, params) =>
-  new Promise((resolve) => {
-    const id = ++msgId;
-    pending.set(id, resolve);
-    ws.send(JSON.stringify({ id, method, params }));
-  });
-
-await new Promise((resolve, reject) => {
-  ws.addEventListener("open", resolve);
-  ws.addEventListener("error", reject);
-});
-await send("Runtime.enable", {});
-await sleep(600);
-
-const res = await send("Runtime.evaluate", {
-  expression: TEST_SRC,
-  awaitPromise: true,
-  returnByValue: true,
-});
-
-child.kill();
+let res;
 try {
-  rmSync(work, { recursive: true, force: true });
-} catch (_) {
-  /* chrome may still hold the profile dir */
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  let msgId = 0;
+  const pending = new Map();
+  ws.addEventListener("message", (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.id && pending.has(m.id)) {
+      pending.get(m.id)(m);
+      pending.delete(m.id);
+    }
+  });
+  const send = (method, params) =>
+    new Promise((resolve) => {
+      const id = ++msgId;
+      pending.set(id, resolve);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve);
+    ws.addEventListener("error", reject);
+  });
+  await send("Runtime.enable", {});
+  await sleep(600);
+
+  res = await send("Runtime.evaluate", {
+    expression: TEST_SRC,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+} finally {
+  await stopBrowser();
 }
 
 if (res.result && res.result.exceptionDetails) {
