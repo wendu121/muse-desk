@@ -5,6 +5,7 @@
 <!-- rev: p8.43-video-compose-apad rev1 -->
 <!-- rev: p8.44-video-compose-timeout rev1 -->
 <!-- rev: p8.45-ui-smoke-temp-cleanup rev1 -->
+<!-- rev: p8.46-round-table-guide rev1 -->
 <!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
@@ -4090,3 +4091,98 @@ if let Some(rv) = &reviewer_id {
 - **低 #7 → 已改**：缺口段列全 157 MB 明细与前缀，并补两条缺口（无常驻断言、`child` 无 `on("error")`）。
 - **修复后重测（全用最终代码 `3dbf0205d9236987…`）**：`rev65_smoke1/2/3.out` + `rev65_smoke_run.out`：3 次 `rc=0` / `339 passed` / 目录数 68 → 68；`rev65_cf_run.out`：CF1 **1/3**（run 3 LEAK 1 dir，profile/ in 1，rc 0 / 339）、CF2 **0/4**、`restored identical: True 3dbf0205d9236987 | dirs left: 68`、脚本 rc=0；`node --check` 通过；唯一未跑的是 CF 首轮遇到 `WAIT` 串过期导致的 AssertionError（已修变异串，`finally` 正常还原，脚本 sha 未变），重跑后为上述结果。
 - 最终落定：`rust/scripts/ui_smoke.mjs` 1744 行 / 125,398 B / `3dbf0205d9236987…`；`VERIFICATION.md` 542,158 B / `df0d407f6a5f9f10…` / CRLF 2882 / bare LF 0；`rust/README.md` 197,425 B / `85d954812fbf8f47…` / CRLF 2058 / bare LF 0；`git diff --check` rc=0。
+
+## rev66：P8.46 圆桌（群聊）搭建教程做进面板（第五十三轮，UI 轮）审议
+
+- 审议者：独立只读 sub-agent `reviewer-rev66`（全文留档 `verify-shell/rev66_review.md`）
+- 对象：工作区 6 个未提交文件（HEAD `2d42d68`）：`index.html` 26,952 B `d11284df…`、`app.js` 84,629 B `d3174fac…`、`style.css` 30,082 B `6ca898a0…`、`ui_smoke.mjs` 129,787 B `20e17efb…`、`VERIFICATION.md`、`rust/README.md`；dist 已是 rev66 第一版（exe 8,565,760 B `5268cadf…`）
+- 结论：**VERDICT: REVISIONS_REQUIRED**（高 0 / 中 4 / 低 5 / NOTE 若干；全为小改：4 处文案 + 2 行 JS + 1 条断言，改完即可 PASS）
+
+# rev66 独立审议 — P8.46 圆桌教程集成进面板（第五十三轮，UI 轮）
+
+- 审议者：独立只读 sub-agent reviewer-rev66
+- 审议时间：2026-12-21
+- 形态：只读（未修改/创建/删除/暂存任何文件，未跑 smoke / cargo；只跑 git status/diff/log/show/check、sha256sum、wc、sed/grep、python 只读解析、tasklist、ls）
+- 审议对象：工作区未提交改动（HEAD `2d42d68`），`git status --short` 仅 6 个 `M`，`git diff --stat` = 6 files, 530 insertions(+), 6 deletions(-)，`git diff --check` rc=0 干净：
+  - `VERIFICATION.md` 553,067 B / 2,934 行 / CRLF 0 bare LF / sha256 `b97d8061d0f068ef…`（+52）
+  - `rust/README.md` 205,091 B / 2,060 行 / CRLF 0 bare LF / sha256 `adb957c7967de0a8…`（+2）
+  - `rust/apps/desktop/ui/index.html` 26,952 B / 434 行 / LF / sha256 `d11284df076e9f41…`（+131）
+  - `rust/apps/desktop/ui/app.js` 84,629 B / 2,465 行 / LF / sha256 `d3174fac57c92b2a…`（+74/-6）
+  - `rust/apps/desktop/ui/style.css` 30,082 B / 1,746 行 / LF / sha256 `6ca898a0169dcdb3…`（+182）
+  - `rust/scripts/ui_smoke.mjs` 129,787 B / 1,833 行 / CRLF 0 bare LF / sha256 `20e17efbc76175ca…`（+89）
+  - 留档 `verify-shell/`：`rev66_smoke.out`、`rev66_cargo_ws.out`、`rev66_cf.py`+`rev66_cf_run.out`、`rev66_dist.py`+`rev66_dist.out`、`rev66_shot.mjs`、`shots-rev66/{wb_header,guide_default,guide_step5,guide_bottom}.png`、`rev66_build.log`、`rev66_cleanup.out`；无 `app.js.rev66.bak` 残留。
+  - dist：`dist/MuseDesk/MuseDesk.exe` 8,565,760 B `5268cadf61eae75f…`（== `rust/target/release/musedesk-desktop.exe`）；`MuseDesk.exe.old-20261221` 8,562,176 B `2c056005…`（在，PID 6264 在跑）；`README.txt` 4,161 B `3ae2b35e2c7fef5a…`；zip 53,880,446 B `ac227d1b0ab1e4fc…`。
+- 结论：**VERDICT: REVISIONS_REQUIRED**（代码、断言、留档、构建产物、dist 全部实测成立；但本轮核心交付「教程文案与实现一致」有 3 处事实错误，另有 1 个侧栏折叠时步骤按钮失效的边角 bug。全部是小改：4 处文案 + 2 行 JS + 1 条断言，改完即可 PASS）
+
+## 发现
+
+高：无。
+
+中：
+1. **第 4 步「每个输入端口只接一条线，重连会替换旧的」与实现不符**（`index.html:357`；`VERIFICATION.md:2894`、`README.md:1889` 同句）
+   - `edgeVerdict`（`app.js:852-879`）只拒绝完全相同的边；`connectPorts`（`app.js:881-893`）直接 `g.edges.push(...)`，不删同一输入口的旧边；后端 `graph::validate`（`graph.rs:101-124`）不限制入度；`resolve_inputs`（`graph.rs:415-441`）按 `graph.edges` 顺序 `map.insert(e.to.port, v)` → 后连的边静默覆盖先连的边，旧边仍留在画布上且可点。
+   - 建议（二选一）：改文案为「同一输入端口可以连多条，但只有最后连的那条生效；要换源先点旧线删除再连」；或在 `connectPorts` 里 push 前 `g.edges = g.edges.filter((e) => !(e.to.node === to.node && e.to.port === to.port))`（这才是「重连替换」）。同步改 README / VERIFICATION。
+2. **第 6 步「暂停 / 取消 在两次发言之间生效」：取消对，暂停不对**（`index.html:385`；`README.md:1889` "pause/cancel land between turns"）
+   - 取消：`run_group_chat` 每轮开头 / 委派前 / 决策前 `poll_cancel()`（`executor.rs:1546、1703、1820`），确实在两次发言之间生效，已发出的派发不打断。
+   - 暂停：`run_group_chat` 里没有任何 pause 检查；暂停是 reducer 输入 `GraphInput::Pause`（`graph.rs:607-616`），只在节点之间 `enqueue_ready` 生效；运行中 `project_pause` 经 `run_project_step` 的 `RunningGuard::try_enter` 直接返回 `STEP_BUSY`（`bot_cmds.rs:1467-1470`），且 UI 在 `wb.busy` 时把暂停按钮置灰（`app.js:1557`）。整场群聊是一个 `RunNode`，暂停要等整场跑完才生效。
+   - 建议文案：「取消在两次发言之间生效；暂停要等当前节点（整场群聊）跑完才生效（运行中暂停按钮是灰的）」。
+3. **第 6 步「右侧「事件」会逐轮打印谁发了言、审核给了什么 VERDICT、有没有打回」与实现不符**（`index.html:379`；README/VERIFICATION 重复）
+   - `run_group_chat` 只记 `node.group_turn`，text 是 `round {N} · done ({n} chars)` / `failed: …`（`executor.rs:1620-1625、1632-1637`）；`bot_id` 在事件 JSON 里但 UI 事件列表只渲染 `ev.type` + `ev.text`（`app.js:1726-1735`）→ 无发言者名字、无 VERDICT、无打回。打回耗尽 / max_turns / treated as pass 的 warning 只在节点 output JSON 的 `warnings`（`executor.rs:1542、1658-1661、1672-1674、1917`），UI 不显示（卡片只显示 `out` 前 220 字，`app.js:1628、1644-1648`）。
+   - VERDICT 实际可见位置：`out` 文本（`render_group_transcript` 给审核条目加 `· VERDICT: {v}`，`executor.rs:3214-3216`）、每轮产物 `{node}-r{r}-t{t}-{botId}-{attempt}.md`（`store.rs:151-168`）、`runs.<node>.output.verdict`（state.json）。
+   - 建议：要么在 executor 补一条带 verdict / rework 的事件（动 Rust），要么改文案为「节点卡片 / 产物里看每轮发言与 VERDICT；打回与 max_turns 的 warning 写在 state.json 的 output.warnings」。
+4. **侧栏折叠时，教程第 0 / 1 步按钮打开的表单不可见**（`app.js:2277-2286` + `2115-2124` + `2178-2187`）
+   - `.sec-body.collapsed { display:none }`（`style.css:1681-1683`），折叠状态持久化在 localStorage（`app.js:1963-1975`）。只有 `.sec-head` 的 click 处理器点到按钮时会先 `toggleSection` 展开（`app.js:1999-2004`）。`toggleBotForm(true)` / `toggleProjectForm(true)` 不展开所在 section → `#bot-form` / `#project-form` 去掉了 `hidden` 但父级 `display:none`，用户点「打开「新建 Bot」并填入示例」看不到任何变化（字段其实已填）。
+   - 建议：在 `toggleBotForm` / `toggleProjectForm` 的 `open` 分支里加 `if (collapsedSections[key]) toggleSection(key)`（bots / projects）；补一条 smoke 断言（先折叠 → `guide-fill-bot` → `#bots-sec-body` 无 `collapsed` 且表单可见）。当前 smoke 恰好在前一块刚把两个 section 展开，没覆盖到。
+
+低：
+1. 第 5 步「最多发言轮次 … 按发言次数算」（`index.html:368`）不精确：`maxTurns` 把委派（`executor.rs:1718` `turns += 1`）和 auto 决策 Bot 那次（`:1835`）也算进去，doc 注释也是 "bounds the whole node"（`:1346`）。建议改「按派发次数算（发言 / 委派 / 决策 Bot 各计 1 次）」。
+2. 第 7 步「`transcript` 端口 = JSON（`verdict` + `rounds` + 每轮发言）」（`index.html:394`）不精确：`extract_port` 取的是 `output["transcript"]`，即逐轮条目数组（每条含 round/botId/name/role/kind/status/text，审核条带 verdict/reason，委派条带 delegatedBy；`executor.rs:1605-1613、1646-1653、1736-1745、1906-1918`）；总 `verdict` / `rounds` / `reworks` / `turns` / `warnings` 是 output 对象的同级 key，不在 transcript 端口值里。
+3. 覆层实际覆盖整个 `#workbench`（header + 画布 + 右侧检查器 / 事件 / 产物），不是「只盖画布」（`index.html:287`；`style.css:1112-1119`；`.workbench{position:absolute;inset:0}` `style.css:683-688`）。左侧 App 侧栏确实可操作（`shots-rev66/guide_default.png` 证实），但第 3/5/6/7 步让用户看的「右侧检查器 / 事件 / 产物」和 `开始` 按钮都在覆层下面，必须先关教程（关闭 / Esc / 头部按钮）。VERIFICATION「只覆盖舞台区、不盖侧栏」若「舞台区」= `#stage` 成立，但「不盖侧栏」对右侧 `.wb-side` 不成立，建议写明；smoke 的 `guide: overlay sits inside #workbench (sidebar stays usable)` 只断言 `parentElement`，没测遮挡 / 可点。
+4. smoke 的 `await sleep(30)`（`ui_smoke.mjs:530`）依赖 `<details>` 的 `toggle` 事件在 30 ms 内派发（异步任务），高负载下有 flaky 可能；建议改为等一次 `toggle` 事件或轮询到 label 变化（上限几百 ms）。
+5. 文档小差：`#wb-guide` 的 div 实际是 `index.html:287-414`（286 是注释、415 空行），文档写 `:286-415`；`style.css` 新段实际 1110-1290（1291 空行），文档写 `:1110-1291`；`rev66_build.log` 写 `Finished release profile ... in 1m 26s`，VERIFICATION/README 写 1m 27s（墙钟差 1 s）。
+
+NOTE（节选）：
+- 第 0 步角色 `reviewer` 只是标签，执行器判定审核身份看的是 `reviewerBotId`（`executor.rs:1457-1460、1574`）；文案本身不矛盾（第 5 步也说了选审核 Bot），可补一句「角色只是标签，真正生效的是第 5 步的审核 Bot」。
+- `real-judge-A 只会答 1 / 2`：仓库内只有 `README.md:1341` run29 记录（judge 原始回复 `1`、scores A→1 B→2）可佐证，属用户工作区的 Bot，无法从仓库进一步核实，作为经验提示可接受。
+- `role="dialog"` + `aria-labelledby` 指向存在的 `#wb-guide-title`；无 `aria-modal`、打开时不移动焦点（非模态可接受，可考虑打开时 focus `#wb-guide-close`）。
+- 打开覆层后 `#wb-guide-btn` 被覆层盖住，真实鼠标路径下只能用 关闭 / Esc 收起；smoke 的 `guide: header button closes the overlay again` 是程序化点击不可达路径（可接受，可注明）。
+- 新 smoke 块留下的状态（b-role=reviewer / b-name=圆桌主编 / b-card=示例）在取消后仍在 DOM，但后面 `create bot` 块显式重设了它断言的所有字段（b-memory 未断言），无污染；两个表单与覆层在块尾都已 hidden。
+- `rev66_cleanup.out`（21:16 删 8338 个 %TEMP% `musedesk-*` 目录）未写进 rev66 节；现在 %TEMP% 又有 116 个 `musedesk-*`，全部 21:44 生成 = rev66 `cargo test` 的 Rust 测试临时目录（rev65 已登记的既有缺口，不是 smoke 泄漏；`rev66_smoke.out` 无 `temp dir left behind`）。
+- 第 0 步「审核 Bot 的回复必须带 VERDICT: 行」与第 6 步「没有 VERDICT 行 → 按通过处理」不矛盾（前者是对 Bot 的要求，后者是运行时兜底）。
+
+## 核验通过（审议者实查）
+- git：`git status --short` 仅 6 个 M；`git log --oneline -3` HEAD `2d42d68`；`git diff --stat` 6 files +530/-6；`git diff --check` rc=0；`git show HEAD:<f> | wc -c`：index 17,247 / app.js 82,434 / style.css 27,061 / ui_smoke 123,654（LF blob + 1,744 行 = CRLF 125,398），与文档 before 数字全部一致。
+- 大小 / 行数 / sha / EOL（python 实测）：见「审议对象」逐项，与 VERIFICATION / README 完全一致。
+- 行号实测：`index.html:159` = wb-guide-btn；`app.js:48/1899/1905/1909/2115/2178/2259/2263/2267/2275/2277/2284/2418` 全部命中文档所述内容；`style.css:1110` 注释、`:1292` P5 段。
+- HTML：HTMLParser 解析 0 错误、无未闭合；132 个 id 无重复；`#wb-guide` 内 9 个 `<details>` / 9 个 `</details>`、仅 1 个 `open`（step 0）、`data-step` 0..8 顺序；位于 `#wb-preview`（:416）之前、`#workbench` 内。
+- 语义对照：
+  - `catalog.rs:39-60 label()`：InputText=任务输入、GroupChat=Bot 群聊（圆桌）、OutputFile=产出文件，与第 2 步三处中文名逐字一致；`default_config(GroupChat)`（:71-81）mode=round_robin / maxReworks=3 / maxTurns=12 / delegateBotIds=[] 与第 5 步一致。
+  - `domain.rs:180/190/207`：InputText out:Text；GroupChat in task:Text/context:Text、out:Text、transcript:Json；OutputFile in content:Any —— 第 4 步两条边、第 7 步 out/transcript 端口都存在且类型相容。
+  - `executor.rs:174/176` MAX_GROUP_REWORKS=4 / MAX_GROUP_TURNS=24；`:1470-1479` `.min(4)` / `.clamp(1,24)`，默认 3/12 —— 第 5 步硬顶/默认一致。
+  - `executor.rs:1509-1522` `round_sequence`：每位成员一次、审核挪轮末；`:1538` 无审核 → `no_reviewer`；`:1461-1469` reworkFrom 默认第一位成员；`:1644-1677` PASS / REWORK / none→treated as pass + warning；`:1657-1661` `reworks > max_reworks` → `rounds_exhausted` + warning；`:1541-1543` `max_turns` + warning；`:1798-1811` `@mention` 优先；`:1799-1803` lead 的 `NEXT:` 仅主持；`:1812-1891` auto 决策 +1 次派发、失败/无选择退回轮转；`:1682-1790` `DELEGATE:` 匹配 id / 名字（忽略大小写）、新会话（只带委派任务，不带群聊记录）、+1 次派发、回复入 transcript；`parse_verdict:3281-3313` 接受 PASS / REWORK / 中文别名，最后一条识别行生效；`parse_delegate:3309-3333`；`group_turn_task:3442-3466` 给审核的 VERDICT 指令与给成员的 @ / DELEGATE 提示。
+  - 派发：每次发言 1 次派发（turn 1 由节点自身派发付，turns>0 走 Fanout extra=1，`executor.rs:1551-1564`）；同账号串行 `account_turn_lock`（`bot_cmds.rs:1042-1080`）。
+  - 第 0 步：`%APPDATA%\com.musedesk.rust\workspace\bots.json` = identifier（`tauri.conf.json:5`）+ `app_data_dir()`（`main.rs:662`）+ `workspace/bots.json`（`bot_cmds.rs:39-41`、`store.rs:47`）；后端有 `update_bot`（`bot_cmds.rs:110-117`）但 UI 只 create / delete（`renderBots` 只有 `delete_bot`）——「面板只能新建/删除」属实。
+  - 第 1 步：`p-max` 默认 24（`index.html:131`）、`DEFAULT_MAX_DISPATCHES=24`（`projects.rs:18`）；brief 每次派发带上（`executor.rs:2728`）；第 3 步 input_text 无专用输入框、只有 `config（JSON 对象）`（`index.html:271`）与 `保存`（:274）；第 7 步产物 `*.md`（`store.rs:144、151-168`；`bot_cmds.rs:199`）。
+- app.js 重构：`toggleBotForm` / `toggleProjectForm` 与旧内联逻辑逐句等价（开/关判定、清 error、开时 fill + focus；函数声明提升，监听调用在点击时发生）；`toggle` 捕获监听可用（不冒泡但走捕获阶段；smoke 手关第 2 步断言通过）；`syncGuideToggleAll`（任一合着→展开全部）无死角；`setGuide(true)` 复位 scrollTop；Escape 顺序 drag→guide→link；新代码无 innerHTML，全 textContent / value，无 XSS；旧 339 条覆盖路径未破坏（362 = 339 + 23 全过）。
+- smoke：`ui_smoke.mjs:492-577` 内 `ok(` 计 23，全文件 `ok(` 计 362；`rev66_smoke.out` 末行 `362 passed, 0 failed, 362 total`，`^PASS guide:` 23 行，`FAIL` 0 行；23 条断言均非恒真（CF1–CF5 各自打红对应断言可证）；新块位于 sections 块之后、`create bot` 之前，结束时表单 / 覆层都 hidden，后续流程无污染。
+- 对照实验：`rev66_cf.py` 5 条变异各只替换一处（`count != 1` 会 BAD SETUP，输出无 BAD SETUP），finally 还原原字节 + `os.utime` + 删 bak + sha 比较；`rev66_cf_run.out`：CF1 360/2、CF2 359/3、CF3 361/1、CF4 361/1、CF5 360/2，全 rc=1、预期断言在 FAIL 里，`restored identical: True d3174fac57c92b2a`（== 当前 app.js sha 前缀），与 VERIFICATION 表逐格一致；verify-shell 无 `app.js.rev66.bak`。
+- cargo / 留档：`rev66_cargo_ws.out` 14 条 `test result:`，通过数合计 222（0+35+35+7+23+13+4+26+13+32+21+13+0+0）；`rev65_smoke_run.out` 三跑 339 passed / dirs 68→68；`shots-rev66/` 4 张 png 存在（wb_header 显示 7 按钮一行；guide_default 显示左侧栏可见 + 覆层盖住 workbench）；`rev66_build.log` 仅 cargo config 弃用 warning，`Finished release profile ... in 1m 26s`。
+- dist：`sha256sum` 实测 `dist/MuseDesk/MuseDesk.exe` == `rust/target/release/musedesk-desktop.exe` = `5268cadf61eae75f…`（8,565,760 B）；`old-20261221` = `2c056005…`（8,562,176 B，仍在）；`README.txt` 4,161 B `3ae2b35e2c7fef5a…`，BOM `ef bb bf`、36 行全 CRLF、0 bare LF，末行 333 B（331 字节 + CRLF）→ 旧 3,828 B 对得上；zip 53,880,446 B `ac227d1b0ab1e4fc…`，5 成员 DEFLATE(8) / level 6、date_time (2026,12,21,21,55,0)、external_attr 0o644、create_system 0、`testzip()` None、成员 sha 与散装全等；tasklist 有 MuseDesk.exe PID 6264 在跑（另有 5 个），旧 exe 删不掉的说法与现状一致。
+- 文档诚实性：已实测 / 未实测标注如实（smoke / cargo / CF / 截图 / 构建实跑；真壳未起、教程真壳外观未看、静态文案不随语义更新、不记展开状态、fill-bot 覆盖表单、`.old` 残留等都写进「仍成立的缺口」）。
+
+
+### 审议后修复（rev66）
+
+- **中 #1（第 4 步「每个输入端口只接一条线，重连会替换旧的」）→ 改文案（不动 `connectPorts` 语义）**：改为「同一输入端口可以连多条线，但只有最后连的那条生效；要换源先点旧线删掉（点线会弹确认）再连。」（`index.html` step 4）；smoke 关键词加 `只有最后连的那条生效`。
+- **中 #2（第 6 步「暂停 / 取消 在两次发言之间生效」）→ 改文案**：「取消在两次发言之间生效（已经发出去的那次派发不会被打断）；暂停只在节点之间生效 —— 整场群聊跑完才停，运行中暂停按钮是灰的。」；smoke 关键词加 `整场群聊跑完才停`。
+- **中 #3（第 6 步「右侧「事件」逐轮打印谁发了言、审核给了什么 VERDICT」）→ 改文案（不动 Rust）**：「右侧「事件」逐轮只打印 `round N · done (X chars)`，不带发言者名和 VERDICT；要看谁发了言、审核给了什么 VERDICT：看节点卡片上的输出预览、右侧「产物」里每轮的 `{节点}-r{轮}-t{次}-{BotId}-{尝试}.md`（委派带 `-del-`、决策带 `-dec-`），或项目目录 `state.json` 里的 `runs.<节点>.output`（verdict / rounds / reworks / warnings）。」；smoke 关键词加 `state.json`、`warnings`。
+- **中 #4（侧栏折叠时第 0 / 1 步按钮打开的表单不可见）→ 改 2 行 JS + 4 条断言**：`toggleBotForm`（`app.js:2120`）`open` 分支加 `if (collapsedSections.bots) toggleSection("bots");`（`:2126`）；`toggleProjectForm`（`:2184`）加 `if (collapsedSections.projects) toggleSection("projects");`（`:2190`）。smoke 加 4 条：折叠 Bot 区 / 折叠项目区两条前置 + 「`guide-fill-bot` 展开折叠的 Bot 区（`#bots-sec-body` 无 `collapsed`、localStorage `bots` 不为 true、`getComputedStyle(#bot-form).display !== "none"`）」+「`guide-fill-project` 展开折叠的项目区且表单可见」（362 → **366**）；`rev66_cf.py` 加 CF6 / CF7 分别打红这两条。
+- **低 #1（第 5 步「按发言次数算」）→ 改文案**：「最多发言轮次 1–24（默认 12，硬顶 24，按派发次数算：发言 / 委派 / 决策 Bot 各计 1 次）」；smoke 关键词加 `按派发次数算`。
+- **低 #2（第 7 步 transcript 端口描述）→ 改文案**：「`transcript` 端口 = JSON 数组，每条是逐轮发言（`round` / `botId` / `name` / `role` / `kind` / `status` / `text`，审核条带 `verdict` / `reason`，委派条带 `delegatedBy`）；总的 `verdict` / `rounds` / `reworks` / `turns` / `warnings` 在 output 对象同级，不在 transcript 里。」
+- **低 #3（覆层实际覆盖整个 `#workbench`）→ 改文档 + 加一句 UI 说明**：VERIFICATION / README 写「覆住整个工作台（头部 + 画布 + 右侧检查器 / 事件 / 产物）……要操作右侧先关教程」；`.guide-intro` 补「教程打开时盖住整个工作台（右侧检查器 / 事件 / 产物和 开始 都在下面）——要操作右侧先点「关闭」或按 Esc，左侧栏仍可点」。
+- **低 #4（`ui_smoke.mjs` 的 `sleep(30)` 可能 flaky）→ 改断言**：`gSteps[2].open = false` 后轮询 `#wb-guide-toggle` 文案到「展开全部」（上限 50×10 ms，`gLabel` 变量），不再固定 30 ms。
+- **低 #5（文档小差）→ 改文档**：`#wb-guide` div 写 `:287-414`（`:286` 注释、`:415` 空行）；`style.css` 段写 `:1110-1290`；第一版构建 `in 1m 26s`（墙钟 87 s）、最终构建 `in 1m 25s`。
+- **NOTE → 顺手做**：第 0 步补「角色选 `reviewer` 只是个标签；真正生效的是第 5 步的「审核 Bot」」；`role="dialog"` 加 `aria-modal="true"`；`setGuide(true)` 时 `$("wb-guide-close").focus()`（`app.js:1905`）。
+- **修复后重测**：`rev66_smoke2.out` **366 passed, 0 failed, 366 total / rc=0**（27 条 `PASS guide:`）；`rev66_cf_run.out` 7 条全 rc=1、预期断言在 FAIL 里（CF1 364/2、CF2 363/3、CF3 365/1、CF4 365/1、CF5 364/2、CF6 365/1、CF7 365/1），`restored identical: True 9da64830c4285baf`；截图 `rev66_shot.mjs` 重拍 4 张（`shots-rev66/`）；`cargo build --release --offline -p musedesk-desktop` **1m 25s / exit=0**（`rev66_build2.log`）；dist：`MuseDesk.exe` **8,566,784 B** `d021e4b446f952c7…`、`README.txt` 4,161 B `19e616137a12b9af…`、zip **53,881,841 B** `2f0163f7af7857ca…`（`rev66_dist.out`，成员 sha 与散装全等）。
+- **复审状态**：本轮未再起第二轮独立只读复审 —— 9 条修复全部照审议者逐条给出的建议原文落地（含它给的文案句子与两行 JS 片段），改完的重测数字见上；如需第三方复核，可对最终哈希另起只读 sub-agent 再审一次。
+- **最终落定哈希**：`index.html` 28,355 B / 434 行 / LF / `652de636500888ae…`；`app.js` 84,936 B / 2,472 行 / LF / `9da64830c4285baf…`；`style.css` 30,082 B / 1,746 行 / LF / `6ca898a0169dcdb3…`；`ui_smoke.mjs` 131,127 B / 1,856 行 / CRLF 0 bare LF / `f0da95976dbc3385…`；`VERIFICATION.md` CRLF 0 bare LF；`rust/README.md` 207,892 B / 2,060 行 / CRLF 0 bare LF。

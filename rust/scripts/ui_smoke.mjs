@@ -488,6 +488,118 @@ const TEST_SRC = String.raw`
   ok("sections: Space key toggles back", !$("projects-sec-body").classList.contains("collapsed"));
 
 
+
+  // ---- P8.46: in-panel round-table tutorial (#wb-guide)
+  ok("guide: overlay hidden at boot", $("wb-guide").classList.contains("hidden"));
+  ok(
+    "guide: overlay sits inside #workbench (sidebar stays usable)",
+    $("wb-guide").parentElement === $("workbench") && $("wb-guide").closest("#workbench") === $("workbench")
+  );
+  ok(
+    "guide: header button exists",
+    !!$("wb-guide-btn") && $("wb-guide-btn").textContent.indexOf("圆桌教程") >= 0,
+    $("wb-guide-btn") && $("wb-guide-btn").textContent
+  );
+  const gSteps = Array.from(document.querySelectorAll("#wb-guide details.guide-step"));
+  ok(
+    "guide: 9 steps numbered 0..8",
+    gSteps.length === 9 && gSteps.every((d, i) => d.dataset.step === String(i)),
+    gSteps.length
+  );
+  ok("guide: step 0 open, the rest closed", gSteps[0].open && gSteps.slice(1).every((d) => !d.open));
+  ok("guide: toggle-all label starts as 展开全部", $("wb-guide-toggle").textContent === "展开全部", $("wb-guide-toggle").textContent);
+  ok(
+    "guide: content covers the round-table rules",
+    ["VERDICT: PASS", "VERDICT: REWORK", "no_reviewer", "NEXT:", "DELEGATE:", "max_turns", "round_robin", "config（JSON 对象）", "只有最后连的那条生效", "按派发次数算", "state.json", "warnings", "整场群聊跑完才停"].every(
+      (k) => $("wb-guide-body").textContent.indexOf(k) >= 0
+    )
+  );
+  ok(
+    "guide: 2 step action buttons (#guide-fill-bot / #guide-fill-project)",
+    document.querySelectorAll("#wb-guide .guide-btn").length === 2 && !!$("guide-fill-bot") && !!$("guide-fill-project")
+  );
+  $("wb-guide-btn").click();
+  ok("guide: header button opens the overlay", !$("wb-guide").classList.contains("hidden"));
+  $("wb-guide-toggle").click();
+  ok(
+    "guide: toggle-all opens all 9 steps",
+    gSteps.every((d) => d.open) && $("wb-guide-toggle").textContent === "收起全部",
+    $("wb-guide-toggle").textContent
+  );
+  gSteps[2].open = false;
+  let gLabel = $("wb-guide-toggle").textContent;
+  for (let i = 0; i < 50 && gLabel !== "展开全部"; i++) {
+    await sleep(10);
+    gLabel = $("wb-guide-toggle").textContent;
+  }
+  ok("guide: closing one step by hand flips the label back", gLabel === "展开全部", gLabel);
+  $("wb-guide-toggle").click();
+  ok(
+    "guide: toggle-all re-opens the hand-closed step",
+    gSteps.every((d) => d.open) && $("wb-guide-toggle").textContent === "收起全部",
+    $("wb-guide-toggle").textContent
+  );
+  $("wb-guide-toggle").click();
+  ok(
+    "guide: toggle-all closes all 9 steps",
+    gSteps.every((d) => !d.open) && $("wb-guide-toggle").textContent === "展开全部",
+    $("wb-guide-toggle").textContent
+  );
+  $("wb-guide-btn").click();
+  ok("guide: header button closes the overlay again", $("wb-guide").classList.contains("hidden"));
+  $("wb-guide-btn").click();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  ok("guide: Escape closes the overlay", $("wb-guide").classList.contains("hidden"));
+
+  // guide step 0 action -> the real Bot form, prefilled with the reviewer sample
+  $("wb-guide-btn").click();
+  $("guide-fill-bot").click();
+  const guideCard = $("guide-reviewer-card").textContent.trim();
+  ok("guide: fill-bot opens the Bot form", !$("bot-form").classList.contains("hidden"));
+  ok(
+    "guide: fill-bot prefills role/name/card from the sample",
+    $("b-role").value === "reviewer" &&
+      $("b-name").value === "圆桌主编" &&
+      $("b-card").value === guideCard &&
+      guideCard.indexOf("VERDICT: PASS") >= 0 &&
+      guideCard.indexOf("VERDICT: REWORK |") >= 0,
+    $("b-role").value + " | " + $("b-name").value + " | " + $("b-card").value
+  );
+  ok("guide: overlay stays open next to the filled sidebar form", !$("wb-guide").classList.contains("hidden"));
+  $("guide-fill-bot").click();
+  ok("guide: fill-bot is force-open, not a toggle", !$("bot-form").classList.contains("hidden"));
+  $("btn-cancel-bot").click();
+  ok("guide: cancel closes the prefilled Bot form", $("bot-form").classList.contains("hidden"));
+  // P8.46: a collapsed sidebar section must expand when a guide button opens its form
+  botsHead.querySelector(".sidebar-title").click();
+  ok("guide: bots section collapsed before the step-0 button", $("bots-sec-body").classList.contains("collapsed"));
+  $("guide-fill-bot").click();
+  ok(
+    "guide: fill-bot expands a collapsed bots section",
+    !$("bots-sec-body").classList.contains("collapsed") && collapsedMap().bots !== true && getComputedStyle($("bot-form")).display !== "none",
+    getComputedStyle($("bot-form")).display
+  );
+  $("btn-cancel-bot").click();
+
+  // guide step 1 action -> the real project form
+  $("guide-fill-project").click();
+  ok("guide: fill-project opens the project form", !$("project-form").classList.contains("hidden"));
+  $("guide-fill-project").click();
+  ok("guide: fill-project is force-open, not a toggle", !$("project-form").classList.contains("hidden"));
+  $("btn-cancel-project").click();
+  projHead.querySelector(".sidebar-title").click();
+  ok("guide: projects section collapsed before the step-1 button", $("projects-sec-body").classList.contains("collapsed"));
+  $("guide-fill-project").click();
+  ok(
+    "guide: fill-project expands a collapsed projects section",
+    !$("projects-sec-body").classList.contains("collapsed") && collapsedMap().projects !== true && getComputedStyle($("project-form")).display !== "none",
+    getComputedStyle($("project-form")).display
+  );
+  $("btn-cancel-project").click();
+  $("wb-guide-close").click();
+  ok("guide: close button hides the overlay", $("wb-guide").classList.contains("hidden"));
+
+
   // ---- create bot
   $("btn-add-bot").click();
   ok("bot form: account select filled", $("b-account").options.length === 1 && $("b-account").options[0].value === "acc-1", $("b-account").options.length);

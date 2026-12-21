@@ -1107,6 +1107,188 @@ body {
   color: var(--ink);
 }
 
+/* ---- P8.46: in-panel round-table (group_chat) tutorial ----------------- */
+
+.guide {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  background: rgba(251, 246, 236, 0.98);
+}
+
+.guide.hidden {
+  display: none;
+}
+
+.guide-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.guide-head-main {
+  min-width: 0;
+}
+
+.guide-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.guide-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--tertiary);
+}
+
+.guide-head-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+
+.guide-head button {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline);
+  background: var(--page);
+  color: var(--secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.guide-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 920px;
+  width: 100%;
+}
+
+.guide-intro {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--secondary);
+}
+
+.guide-step {
+  flex: none;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--page);
+}
+
+.guide-step[open] {
+  border-color: var(--accent);
+}
+
+.guide-step summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+}
+
+.guide-step summary::-webkit-details-marker {
+  display: none;
+}
+
+.guide-step summary::before {
+  content: "▸";
+  font-size: 11px;
+  color: var(--tertiary);
+}
+
+.guide-step[open] summary::before {
+  content: "▾";
+}
+
+.guide-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.guide-step-body {
+  padding: 0 14px 12px 44px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink);
+  user-select: text;
+}
+
+.guide-step-body p {
+  margin: 4px 0;
+}
+
+.guide-step-body ul,
+.guide-step-body ol {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
+.guide-step-body li {
+  margin: 2px 0;
+}
+
+.guide-step-body code {
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--well);
+}
+
+.guide-step-body pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--well);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.guide-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
 /* ---- P5: canvas editing (palette / ports / inspector / edge delete) ----- */
 
 .wb-body {

@@ -2880,3 +2880,75 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - CF1 概率命中（本轮 1/3，上一版 1/2）；CF2 4/4 干净不能证明 wait 那两行可以删。
 - `devtools target not found` 早退路径的 `await stopBrowser()` 无断言（没有构造出该场景）。
 - `child` 没有 `on("error")` 处理器：`spawn` 本身失败（浏览器路径不对）时不会走到 `stopBrowser()`，目录仍会留（既有问题，本轮未动）。
+
+### P8.46 rev66：圆桌（群聊）搭建教程做进面板（工作台头部「圆桌教程」覆层 = 0–8 步 + 两个步骤按钮直开真实表单；+27 条 smoke 断言）（第五十三轮，UI 轮）
+
+**背景**：上一轮在对话里给出「圆桌 0–8 步」教程（建审核 Bot → 建项目 → 摆 3 节点 → 填任务 → 连线 → 配群聊 → 开始 → 验收 → 规则），但工作台没有任何入口：第 0 步的角色卡要照抄聊天记录，第 1 步要凭记忆找左侧表单。本轮把教程做成 `#workbench` 内的覆层（**盖住整个工作台**：头部按钮、画布、右侧检查器 / 事件 / 产物与「开始」都在覆层下面，要操作右侧先点「关闭」或按 Esc；App 左侧栏仍可操作，第 0 / 1 步按钮就在那里打开并预填真实表单）。文案逐条对齐 `executor.rs` 的 `run_group_chat`（:1334-1342 doc、:1509-1522 `round_sequence`、VERDICT / DELEGATE / NEXT 解析）与 `catalog.rs` 的 `default_config(GroupChat)`（mode round_robin、maxReworks 3、maxTurns 12、delegateBotIds）。
+
+**独立审议（rev66，`VERDICT: REVISIONS_REQUIRED`）后的修正**：第一版文案有 3 处与实现不符 —— ①第 4 步「每个输入端口只接一条线，重连会替换旧的」（`connectPorts` 直接 push、同输入口多条边时 `resolve_inputs` 后连覆盖先连，旧边仍在画布上）；②第 6 步「暂停 / 取消 在两次发言之间生效」（只有取消是；暂停只在节点之间生效，整场群聊跑完才停，运行中暂停按钮是灰的）；③第 6 步「右侧「事件」逐轮打印谁发了言、审核给了什么 VERDICT」（事件只有 `round N · done (X chars)` / `failed: …`，UI 只渲染 `ev.type` + `ev.text`）；另有 1 个边角 bug：侧栏折叠时第 0 / 1 步按钮打开的表单在 `display:none` 的 section 里看不见。全部按审议意见处理：改 4 处文案 + 2 行 JS（折叠 section 自动展开）+ 补 4 条 smoke 断言，详见文末「审议后修复（rev66）」。
+
+**改动（UI 3 文件 + smoke 断言；Rust 未动）**：
+- `rust/apps/desktop/ui/index.html` 17,247 → **28,355 B**（434 行，LF，sha256 `652de636500888ae…`）：
+  - `:159` `.wb-actions` 最左新增 `<button id="wb-guide-btn" title="圆桌（群聊）搭建教程：0–8 步">圆桌教程</button>`。
+  - `:286` 注释；`:287-414` 新增 `<div id="wb-guide" class="guide hidden" role="dialog" aria-modal="true" aria-labelledby="wb-guide-title">`（放在 `#wb-preview`（`:416`）前、`#workbench` 内 → 覆住整个工作台）：`.guide-head`（`#wb-guide-title` + `.guide-sub` + `#wb-guide-toggle` 展开全部 / 收起全部 + `#wb-guide-close`）+ `#wb-guide-body`：`.guide-intro`（`:299`，写明「教程打开时盖住整个工作台……左侧栏仍可点」）+ 9 个 `<details class="guide-step" data-step="0".."8">`（第 0 步默认 `open`）。
+  - 步骤内容：0 建审核 Bot（角色 `reviewer`、`<pre id="guide-reviewer-card">`（`:311`）角色卡示例含 `VERDICT: PASS` 与 `VERDICT: REWORK | 具体要改什么`、别拿 `real-judge-A` 当审核、**角色 `reviewer` 只是标签，真正生效的是第 5 步的「审核 Bot」**、改已有 Bot 需改 `%APPDATA%\com.musedesk.rust\workspace\bots.json`）+ `#guide-fill-bot`（`:313`）；1 建项目（brief / 成员 Bot / 派发预算默认 24）+ `#guide-fill-project`（`:325`）；2 摆 3 节点（任务输入 / Bot 群聊（圆桌） / 产出文件）；3 `任务输入` 只能走 `config（JSON 对象）` 填 `{ "text": "…" }`；4 两条连线（`任务输入.out → 圆桌.task`、`圆桌.out → 产出文件.content`；**「同一输入端口可以连多条线，但只有最后连的那条生效；要换源先点旧线删掉（点线会弹确认）再连」**）；5 配群聊（`round_robin` / `lead` 的 `NEXT: 名字` / `auto` 决策 Bot 多花 1 次派发且失败退回轮转、审核 Bot 不选 = `no_reviewer`、打回后从谁重来、0–4 与 1–24 的硬顶、**「最多发言轮次按派发次数算：发言 / 委派 / 决策 Bot 各计 1 次」**、成员按 Bot 列表顺序且审核排末尾、`DELEGATE:` 群外 Bot）；6 开始（**「右侧「事件」逐轮只打印 `round N · done (X chars)`，不带发言者名和 VERDICT；要看谁发了言 / VERDICT 看节点卡片输出预览、右侧「产物」里每轮的 `{节点}-r{轮}-t{次}-{BotId}-{尝试}.md`（委派带 `-del-`、决策带 `-dec-`），或 `state.json` 的 `runs.<节点>.output`（verdict / rounds / reworks / warnings）」**；`VERDICT: PASS` 结束、`REWORK | …` 重来、无 VERDICT 行 treated as pass；**「取消在两次发言之间生效（已发出的派发不打断）；暂停只在节点之间生效 —— 整场群聊跑完才停，运行中暂停按钮是灰的」**）；7 验收（产物 `*.md`；`out` 纯文本、审核条带 ` · 审核` 与 ` · VERDICT: …`；**`transcript` 端口 = JSON 数组，每条是逐轮发言（round / botId / name / role / kind / status / text，审核条带 verdict / reason，委派条带 delegatedBy），总的 verdict / rounds / reworks / turns / warnings 在 output 对象同级**；连了 `产出文件.content` 即落盘内容）；8 规则速查（每次发言 = 1 次派发且同账号串行、`@成员名`、`NEXT:`、`DELEGATE: <Bot 名或 ID> | <任务>`、一轮 = 每人一次、`max_turns` 带警告收尾）。
+  - 未改 `#wb-preview`、画布、检查器、任何 Rust。
+- `rust/apps/desktop/ui/app.js` 82,434 → **84,936 B**（2,472 行，LF，sha256 `9da64830c4285baf…`）：
+  - `wb.guideOpen`（`:48`）；`setGuide(open)`（`:1900`，切 `.hidden`，打开时 `#wb-guide-body.scrollTop = 0` 并 `$("wb-guide-close").focus()`（`:1905`））；`guideSteps()`（`:1909`）；`syncGuideToggleAll()`（`:1913`，任一 `<details>` 合着 → 按钮「展开全部」，否则「收起全部」）。
+  - `toggleBotForm(forceOpen)`（`:2120`）/ `toggleProjectForm(forceOpen)`（`:2184`）：把 `#btn-add-bot` / `#btn-add-project` 的内联 `classList.toggle` 提成函数；`forceOpen === undefined` 保持原切换语义，传 `true` 只开不关（步骤按钮连点两次不会把表单关掉）；`open` 分支里先 `if (collapsedSections.bots) toggleSection("bots")`（`:2126`）/ `if (collapsedSections.projects) toggleSection("projects")`（`:2190`）—— 侧栏折叠时也能看见表单（审议中 #4）。
+  - 监听：`#wb-guide-btn`（`:2266` 开关覆层）、`#wb-guide-close`（`:2270`）、`#wb-guide-toggle`（`:2274` 全开 ↔ 全收）、`#wb-guide-body` 捕获阶段监听 `<details>` 的 `toggle`（不冒泡，`:2282`）、`#guide-fill-bot`（`:2284` → `toggleBotForm(true)` + `b-role="reviewer"` + `b-name="圆桌主编"` + `b-card = $("guide-reviewer-card").textContent.trim()`，角色卡单一来源）、`#guide-fill-project`（`:2291` → `toggleProjectForm(true)`）。
+  - `Escape`（`:2425`）：顺序 拖拽 → 教程覆层 → 连线；教程开着时先关教程。
+- `rust/apps/desktop/ui/style.css` 27,061 → **30,082 B**（1,746 行，LF，sha256 `6ca898a0169dcdb3…`，本轮未再改）：`:1110-1290` 新段 `/* P8.46: in-panel round-table (group_chat) tutorial */`（`:1292` 是原 P5 段）—— `.guide`（`position:absolute; inset:0; z-index:6; rgba(251,246,236,0.98)`）、`.guide-head` / `.guide-body`（`overflow:auto`、`max-width:920px`）、`.guide-step` + `summary::before` ▸/▾（`[open]` 时 ▾ 且边框 `--accent`）、`.guide-num`、`code` / `pre` 用 `--well`、`.guide-btn`。
+- `rust/scripts/ui_smoke.mjs` 125,398 → **131,127 B**（1,856 行，CRLF / bare LF 0，sha256 `f0da95976dbc3385…`）：`TEST_SRC` `:492-600` 新增 27 条断言（339 → **366**）：初始 hidden / 覆层 `parentElement === #workbench` / 头部按钮文案 / 9 个 `details` 编号 0..8 / 第 0 步默认 `open` 其余关 / 按钮初始「展开全部」/ 正文含 13 个关键词（`VERDICT: PASS`、`VERDICT: REWORK`、`no_reviewer`、`NEXT:`、`DELEGATE:`、`max_turns`、`round_robin`、`config（JSON 对象）`、`只有最后连的那条生效`、`按派发次数算`、`state.json`、`warnings`、`整场群聊跑完才停`）/ 2 个 `.guide-btn`；然后点头部按钮开 / 点 toggle 全开 9 个且文案「收起全部」/ 手关第 2 步后轮询 label 到「展开全部」（上限 50×10 ms，不再固定 `sleep(30)`）/ toggle 再全开 / 再全收 / 再点头部按钮关 / 再开 + `Escape` 关；`guide-fill-bot` 开表单 + 预填 `reviewer` / `圆桌主编` / 与 `<pre>` 的 `trim()` 全等（含两种 VERDICT 前缀）+ 覆层仍开 + 再点一次仍开（force-open）+ 取消关表单；**折叠 Bot 区 → `guide-fill-bot` → `#bots-sec-body` 无 `collapsed`、localStorage 里 `bots` 不为 true、`getComputedStyle(#bot-form).display !== "none"`** + 取消；`guide-fill-project` 开项目表单 + 再点仍开 + 取消；**折叠项目区 → `guide-fill-project` → `#projects-sec-body` 无 `collapsed` 且表单可见** + 取消；`#wb-guide-close` 收覆层。
+
+**实跑（`verify-shell/`）**：
+- `rev66_smoke2.out`：`node rust/scripts/ui_smoke.mjs` → **366 passed, 0 failed, 366 total / rc=0**；27 条 `guide:` 断言全 PASS。
+- `rev66_cargo_ws.out`：`cargo test --workspace --offline` → **222 passed / 14 段 / rc=0**（与 rev64 相同：35 graph_flow + 35 desktop + 7 runtime + 23 p2_parity + 13 p3 + 4 p5 + 26 p6 + 13 p7 + 32 p8_group_chat + 21 p8_video + 13 runtime_flow；本轮未动 Rust，未重跑）。
+- 截图 `verify-shell/rev66_shot.mjs`（headless Chrome + `ui_smoke.mjs` 里同一份 `FAKE_TAURI`，1280×820）修正后重拍 → `verify-shell/shots-rev66/{wb_header,guide_default,guide_step5,guide_bottom}.png`：头部 7 个按钮一行放得下（圆桌教程 / ＋ 节点 / 重排 / 开始 / 暂停 / 继续 / 取消）；覆层打开时左侧 Bot / 项目区仍可见（App 侧栏可点）、右侧整块被覆层盖住；第 0 步新增的「角色只是标签」句与 intro 的遮挡说明排版正常。
+
+**对照实验（`verify-shell/rev66_cf.py` → `rev66_cf_run.out`；备份 `app.js.rev66.bak`，finally 还原 + `os.utime`；每条跑真实 `node rust/scripts/ui_smoke.mjs`）**
+
+| 变异 | 回退内容 | 红的断言（断言名） | rc / 计数 |
+|---|---|---|---|
+| CF1 | 删 `#wb-guide-btn` 的 click 监听 | `guide: header button opens the overlay`（连带 `guide: overlay stays open next to the filled sidebar form`） | rc=1 / 364 passed 2 failed |
+| CF2 | `#wb-guide-toggle` 只留 `syncGuideToggleAll()`（删 `const openAll…` + `for … d.open = openAll`） | `guide: toggle-all opens all 9 steps`（连带 `…re-opens the hand-closed step` / `…closes all 9 steps`） | rc=1 / 363 passed 3 failed |
+| CF3 | `#guide-fill-bot` 里 `toggleBotForm(true)` → `toggleBotForm()` | `guide: fill-bot is force-open, not a toggle` | rc=1 / 365 passed 1 failed |
+| CF4 | 删 `$("b-card").value = $("guide-reviewer-card").textContent.trim();` | `guide: fill-bot prefills role/name/card from the sample` | rc=1 / 365 passed 1 failed |
+| CF5 | 删 `Escape` 里的 `if (wb.guideOpen) { setGuide(false); return; }` | `guide: Escape closes the overlay`（连带 `overlay stays open…`） | rc=1 / 364 passed 2 failed |
+| CF6 | 删 `if (collapsedSections.bots) toggleSection("bots");` | `guide: fill-bot expands a collapsed bots section` | rc=1 / 365 passed 1 failed |
+| CF7 | 删 `if (collapsedSections.projects) toggleSection("projects");` | `guide: fill-project expands a collapsed projects section` | rc=1 / 365 passed 1 failed |
+
+七条全 rc=1 且预期断言名在 FAIL 里；收尾 `restored identical: True 9da64830c4285baf`（无 `.rev66.bak` 残留）。
+
+**dist 重建（UI 打进二进制 → 审议修正后重建）**：`cargo build --release --offline -p musedesk-desktop` **1m 25s / exit=0**（`verify-shell/rev66_build2.log`，仅 cargo config 弃用 warning；第一版构建 `rev66_build.log` 是 `in 1m 26s`）。
+- `dist/MuseDesk/MuseDesk.exe` **8,566,784 B** sha256 `d021e4b446f952c7…`（第一版 8,565,760 B `5268cadf…`；+1,024 B 来自修正后的 UI 文案与 2 行 JS）。
+- 换 exe：本轮 `shutil.copyfile` 一次成功（`exe replaced in place`；PID 6264 运行的是上一轮改名后的旧件，不再锁 `MuseDesk.exe` 路径）。
+- `dist/MuseDesk/README.txt` 4,161 B sha256 `19e616137a12b9af…`（UTF-8 BOM + CRLF，仅把 exe 字节数改成 8,566,784；「圆桌教程」那行上一轮已加）。
+- `dist/MuseDesk-0.1.0-win-x64.zip` **53,881,841 B** sha256 `2f0163f7af7857ca…`（5 成员 `MuseDesk/*`，DEFLATE level 6，ZipInfo date_time `(2026,12,21,22,15,0)`、`external_attr 0o644<<16`、`create_system 0`；`testzip()` None；成员 sha 与散装全等）。
+- `dist/MuseDesk/MuseDesk.exe.old-20261221`（8,562,176 B `2c056005…`，rev64 那件）仍删不掉：PID 6264 还映射着它，`os.remove` 被 safe-delete 拦住；`.zip` 不含它，等应用退出后手动删。
+- 未起真壳（本轮只动 UI 静态文件 + smoke，已在 headless Chrome 里跑同一份 index.html / app.js 并截图）；真壳外观待用户下一次启动看。
+
+**仍成立的缺口**：
+- 真壳（WebView2）里的教程外观没实机看过（只 headless Chrome 截图）；字体 / 滚动条可能略有差别。
+- 教程文案是静态 HTML：`executor.rs` 的群聊语义以后若变（新关键词、改硬顶），教程不会自动跟，只能靠断言里的 13 个关键词兜底。
+- 教程不随项目状态变化：第 5 步说的检查器字段只有选中 `group_chat` 节点才出现，教程里没有「定位字段」联动；第 3 步也没有把示例任务填进 `input_text` 的按钮（只有选中该节点后才能写 `ins-config`）。
+- 覆层打开后 `#wb-guide-btn` 被自己盖住，真实鼠标路径只能用「关闭」/ Esc 收起（smoke 的 `header button closes` 是程序化点击）。
+- `guide-fill-bot` 会覆盖 Bot 表单里已填的内容（未做「表单非空先确认」）。
+- 不记上次展开到哪一步 / 覆层是否开着（每次打开都回到第 0 步展开）。
+- 两个 `.guide-btn` 只覆盖第 0 / 1 步；第 2 / 4 / 5 步仍要用户自己在画布 / 检查器里点。
+- 第 6 步只能靠「产物 / 节点卡片输出预览 / state.json」看 VERDICT 与 warnings（事件流不带这些字段 —— 要改得动 Rust `run_group_chat` 的事件文本，本轮按审议建议只改文案）。
+- dist 里残留 `MuseDesk.exe.old-20261221`（等 PID 6264 退出后才能删）。
+- 其余既有缺口不变（rev64 / rev65 列的那些）。
+
+**审议后修复（rev66，逐条）**：
+- **中 #1 → 改文案**（选「改文案」而非改 `connectPorts` 语义，避免动连线行为）：第 4 步改为「同一输入端口可以连多条线，但只有最后连的那条生效；要换源先点旧线删掉（点线会弹确认）再连。」（`index.html` step 4）；smoke 关键词加 `只有最后连的那条生效`。
+- **中 #2 → 改文案**：第 6 步改为「取消在两次发言之间生效（已经发出去的那次派发不会被打断）；暂停只在节点之间生效 —— 整场群聊跑完才停，运行中暂停按钮是灰的。」；smoke 关键词加 `整场群聊跑完才停`。
+- **中 #3 → 改文案**：第 6 步改为「右侧「事件」逐轮只打印 `round N · done (X chars)`，不带发言者名和 VERDICT；要看谁发了言、审核给了什么 VERDICT：看节点卡片上的输出预览、右侧「产物」里每轮的 `{节点}-r{轮}-t{次}-{BotId}-{尝试}.md`（委派带 `-del-`、决策带 `-dec-`），或项目目录 `state.json` 里的 `runs.<节点>.output`（verdict / rounds / reworks / warnings）。」；smoke 关键词加 `state.json`、`warnings`。
+- **中 #4 → 改 2 行 JS + 4 条断言**：`toggleBotForm` / `toggleProjectForm` 的 `open` 分支加 `if (collapsedSections.bots) toggleSection("bots");` / `if (collapsedSections.projects) toggleSection("projects");`；smoke 加「折叠 Bot 区 → `guide-fill-bot` 展开且表单可见」「折叠项目区 → `guide-fill-project` 展开且表单可见」及两条前置折叠断言（+4 → 366）；CF6 / CF7 各打红对应断言。
+- **低 #1 → 改文案**：第 5 步「最多发言轮次 1–24（默认 12，硬顶 24，按派发次数算：发言 / 委派 / 决策 Bot 各计 1 次）」。
+- **低 #2 → 改文案**：第 7 步 transcript 端口改为「JSON 数组，每条是逐轮发言（round / botId / name / role / kind / status / text，审核条带 verdict / reason，委派条带 delegatedBy）；总的 verdict / rounds / reworks / turns / warnings 在 output 对象同级，不在 transcript 里」。
+- **低 #3 → 改文档 + 加一句 UI 说明**：VERIFICATION / README 改为「覆住整个工作台（头部 + 画布 + 右侧检查器 / 事件 / 产物）」；`.guide-intro` 补「教程打开时盖住整个工作台（右侧检查器 / 事件 / 产物和 开始 都在下面）——要操作右侧先点「关闭」或按 Esc，左侧栏仍可点」。
+- **低 #4 → 改断言**：`gSteps[2].open = false` 后的 `await sleep(30)` 换成轮询 label 到「展开全部」（上限 50×10 ms，`gLabel` 变量）。
+- **低 #5 → 改文档**：`#wb-guide` div 写 `:287-414`（286 注释、415 空行）、`style.css` 段写 `:1110-1290`、第一版构建时间写 `in 1m 26s`（墙钟 87 s）、最终构建 `in 1m 25s`。
+- **NOTE → 顺手做**：第 0 步补「角色选 `reviewer` 只是个标签；真正生效的是第 5 步的「审核 Bot」」；`role="dialog"` 加 `aria-modal="true"`；`setGuide(true)` 时 `$("wb-guide-close").focus()`。
+- **修复后重测**：`rev66_smoke2.out` 366 passed / rc=0（27 条 `guide:`）；`rev66_cf_run.out` 7 条全 rc=1、预期断言命中、`restored identical: True 9da64830c4285baf`；截图重拍 4 张；release 重建 1m 25s；dist 三件见上。最终哈希：`index.html` 28,355 B `652de636500888ae…`、`app.js` 84,936 B `9da64830c4285baf…`、`style.css` 30,082 B `6ca898a0169dcdb3…`、`ui_smoke.mjs` 131,127 B `f0da95976dbc3385…`。

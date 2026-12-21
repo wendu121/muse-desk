@@ -156,6 +156,7 @@
               <div id="wb-sub" class="wb-sub">在左侧新建或选择一个项目</div>
             </div>
             <div class="wb-actions">
+              <button id="wb-guide-btn" title="圆桌（群聊）搭建教程：0–8 步">圆桌教程</button>
               <button id="wb-add-node" title="往画布里加一个节点">＋ 节点</button>
               <button id="wb-relayout" title="清掉手动拖的位置，按最长路径重新分层">重排</button>
               <button id="wb-start" class="primary" disabled>开始</button>
@@ -280,6 +281,136 @@
               <div class="wb-side-title">产物</div>
               <ul id="wb-artifacts" class="artifact-list"></ul>
             </aside>
+          </div>
+
+          <!-- P8.46: in-panel round-table (group_chat) tutorial, steps 0-8 -->
+          <div id="wb-guide" class="guide hidden" role="dialog" aria-modal="true" aria-labelledby="wb-guide-title">
+            <div class="guide-head">
+              <div class="guide-head-main">
+                <div id="wb-guide-title" class="guide-title">圆桌（群聊 · GroupChat）搭建教程 · 0–8 步</div>
+                <div class="guide-sub">建审核 Bot → 建项目 → 摆 3 个节点 → 填任务 → 连线 → 配群聊 → 开始 → 验收 → 规则</div>
+              </div>
+              <div class="guide-head-actions">
+                <button id="wb-guide-toggle" title="展开 / 收起全部步骤">展开全部</button>
+                <button id="wb-guide-close" title="关闭教程（Esc）">关闭</button>
+              </div>
+            </div>
+            <div id="wb-guide-body" class="guide-body">
+              <p class="guide-intro">圆桌 = 画布上的「Bot 群聊（圆桌）」节点：多个 Bot 在同一节点里轮流发言，审核 Bot 逐轮判 <code>PASS</code> / <code>REWORK</code>。每次发言 = 一次真实站点派发（计入项目派发预算）。教程打开时盖住整个工作台（右侧检查器 / 事件 / 产物和 <code>开始</code> 都在下面）——要操作右侧先点「关闭」或按 Esc，左侧栏仍可点。</p>
+
+              <details class="guide-step" data-step="0" open>
+                <summary><span class="guide-num">0</span>建一个审核 Bot（只需一次）</summary>
+                <div class="guide-step-body">
+                  <p>左侧「Bot」区点 <code>＋</code>，按下表填：</p>
+                  <ul>
+                    <li>名称：<code>圆桌主编</code></li>
+                    <li>绑定账号：<code>muse-A</code>（或 <code>muse-B</code>）</li>
+                    <li>角色：<code>reviewer</code></li>
+                    <li>角色卡：用下面的示例（审核 Bot 的回复必须带 <code>VERDICT:</code> 行）</li>
+                  </ul>
+                  <pre id="guide-reviewer-card">你是圆桌主编。逐条检查上一位成员的发言是否满足任务要求：满足就在最后一行只写 VERDICT: PASS；不满足就在最后一行写 VERDICT: REWORK | 具体要改什么。除此之外不要写别的内容。</pre>
+                  <p>别拿 <code>real-judge-A</code> 这种只会答 1 / 2 的 Bot 当审核 —— 它给不出 <code>VERDICT:</code> 行。角色选 <code>reviewer</code> 只是个标签；真正生效的是第 5 步的「审核 Bot」。面板目前只能新建 / 删除 Bot，想改已有 Bot 就改 <code>%APPDATA%\com.musedesk.rust\workspace\bots.json</code>。</p>
+                  <p><button id="guide-fill-bot" class="guide-btn">打开「新建 Bot」并填入示例</button></p>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="1">
+                <summary><span class="guide-num">1</span>建项目</summary>
+                <div class="guide-step-body">
+                  <ul>
+                    <li>左侧「项目」区点 <code>＋</code>：项目名称、brief（每次派发都会带上）、目标（可选）。</li>
+                    <li>成员 Bot：先选一个主力（其余成员在第 5 步的「群聊成员」里勾）。</li>
+                    <li>派发预算：默认 24，够 3 个成员转两三轮；不够就调大。</li>
+                  </ul>
+                  <p><button id="guide-fill-project" class="guide-btn">打开「新建项目」表单</button></p>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="2">
+                <summary><span class="guide-num">2</span>摆 3 个节点</summary>
+                <div class="guide-step-body">
+                  <p>选中项目后点画布上方 <code>＋ 节点</code>，依次放：</p>
+                  <ol>
+                    <li><code>任务输入</code>（input_text）— 圆桌要讨论的任务文本</li>
+                    <li><code>Bot 群聊（圆桌）</code>（group_chat）— 多个 Bot 轮流发言</li>
+                    <li><code>产出文件</code>（output_file）— 把圆桌结果落盘成产物</li>
+                  </ol>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="3">
+                <summary><span class="guide-num">3</span>填任务文本</summary>
+                <div class="guide-step-body">
+                  <p>点 <code>任务输入</code> 节点 → 右侧检查器最下面的 <code>config（JSON 对象）</code> 框里写：</p>
+                  <pre>{ "text": "给这个项目写一份 README 草稿，包含安装、用法、限制三节。" }</pre>
+                  <p>再点 <code>保存</code>。这个节点没有单独的输入框，只能走 <code>config</code>。</p>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="4">
+                <summary><span class="guide-num">4</span>连线（2 条）</summary>
+                <div class="guide-step-body">
+                  <ul>
+                    <li><code>任务输入.out</code> → <code>圆桌.task</code></li>
+                    <li><code>圆桌.out</code> → <code>产出文件.content</code></li>
+                  </ul>
+                  <p>先点一个输出端口，再点目标输入端口即可连上；也可以按住端口拖过去。同一输入端口可以连多条线，但只有最后连的那条生效；要换源先点旧线删掉（点线会弹确认）再连。</p>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="5">
+                <summary><span class="guide-num">5</span>配群聊（选中圆桌节点，看右侧检查器）</summary>
+                <div class="guide-step-body">
+                  <ul>
+                    <li><b>群聊模式</b>：<code>round_robin</code> 顺序轮转（默认）/ <code>lead</code> 主持点名（主持在回复里写 <code>NEXT: 名字</code>）/ <code>auto</code> 让决策 Bot 点名（多花 1 次派发，失败退回轮转）。</li>
+                    <li><b>审核 Bot</b>：选第 0 步的 <code>圆桌主编</code>；不选 = 没有审核，一圈就结束（<code>no_reviewer</code>）。</li>
+                    <li><b>打回后从谁重来</b>：不选 = 第一位成员。</li>
+                    <li><b>最多打回轮数</b> 0–4（默认 3，硬顶 4）；<b>最多发言轮次</b> 1–24（默认 12，硬顶 24，按派发次数算：发言 / 委派 / 决策 Bot 各计 1 次）。</li>
+                    <li><b>群聊成员</b>：勾选上台的 Bot（按左侧 Bot 列表顺序发言，审核 Bot 自动排到最后）。</li>
+                    <li><b>可委派的群外 Bot</b>：不选 = 任意启用的 Bot 都能被 <code>DELEGATE</code> 叫来。</li>
+                  </ul>
+                  <p>改完点检查器下面的 <code>保存</code>（就是写回节点 config）。</p>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="6">
+                <summary><span class="guide-num">6</span>开始</summary>
+                <div class="guide-step-body">
+                  <p>画布右上角 <code>开始</code>。右侧「事件」逐轮只打印 <code>round N · done (X chars)</code>，不带发言者名和 VERDICT；要看谁发了言、审核给了什么 VERDICT：看节点卡片上的输出预览、右侧「产物」里每轮的 <code>{节点}-r{轮}-t{次}-{BotId}-{尝试}.md</code>（委派带 <code>-del-</code>、决策带 <code>-dec-</code>），或项目目录 <code>state.json</code> 里的 <code>runs.&lt;节点&gt;.output</code>（<code>verdict</code> / <code>rounds</code> / <code>reworks</code> / <code>warnings</code>）。</p>
+                  <ul>
+                    <li>审核回复里有 <code>VERDICT: PASS</code> → 圆桌结束。</li>
+                    <li>审核回复里有 <code>VERDICT: REWORK | …</code> → 从「打回后从谁重来」重跑一轮（超过最多打回轮数会带警告收尾）。</li>
+                    <li>审核回复里没有 VERDICT 行 → 按通过处理（<code>treated as pass</code>）。</li>
+                  </ul>
+                  <p><code>取消</code> 在两次发言之间生效（已经发出去的那次派发不会被打断）；<code>暂停</code> 只在节点之间生效 —— 整场群聊跑完才停，运行中暂停按钮是灰的。</p>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="7">
+                <summary><span class="guide-num">7</span>验收</summary>
+                <div class="guide-step-body">
+                  <ul>
+                    <li>右侧「产物」列表里点 <code>*.md</code> 预览落盘文件。</li>
+                    <li>圆桌节点 <code>out</code> 端口 = 带标签的发言记录（纯文本，审核条带 <code> · 审核</code> 与 <code> · VERDICT: …</code>）；<code>transcript</code> 端口 = JSON 数组，每条是逐轮发言（<code>round</code> / <code>botId</code> / <code>name</code> / <code>role</code> / <code>kind</code> / <code>status</code> / <code>text</code>，审核条带 <code>verdict</code> / <code>reason</code>，委派条带 <code>delegatedBy</code>）；总的 <code>verdict</code> / <code>rounds</code> / <code>reworks</code> / <code>turns</code> / <code>warnings</code> 在 output 对象同级，不在 transcript 里。</li>
+                    <li>连了 <code>产出文件.content</code> 的，圆桌 <code>out</code> 的文本就是最终写进文件的内容。</li>
+                  </ul>
+                </div>
+              </details>
+
+              <details class="guide-step" data-step="8">
+                <summary><span class="guide-num">8</span>规则速查</summary>
+                <div class="guide-step-body">
+                  <ul>
+                    <li>每次发言 = 一次真实站点派发，计入派发预算 <code>maxDispatches</code>；同一个账号的 WebView 串行，所以绑同一账号的 Bot 会自动排队。</li>
+                    <li>成员回复里写 <code>@成员名</code> → 下一位直接换成它。</li>
+                    <li><code>lead</code> 模式：主持写 <code>NEXT: 名字</code> 点名下一位。</li>
+                    <li>成员写 <code>DELEGATE: &lt;Bot 名或 ID&gt; | &lt;任务&gt;</code> → 群外 Bot 开新会话接活，回复落回群聊记录（多花 1 次派发）。</li>
+                    <li>一轮 = 每位成员各发一次；审核 Bot 那一手挪到轮末。</li>
+                    <li>到「最多发言轮次」上限 → 以 <code>max_turns</code> 结束并带一条警告。</li>
+                  </ul>
+                </div>
+              </details>
+            </div>
           </div>
 
           <div id="wb-preview" class="preview hidden">

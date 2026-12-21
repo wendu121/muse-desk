@@ -44,6 +44,8 @@ let wb = {
   drag: null,
   portClickMuted: false,
   previewUrl: null,
+  /* P8.46: in-panel round-table tutorial overlay (header 「圆桌教程」) */
+  guideOpen: false,
 };
 
 function isHibernated(id) {
@@ -1891,6 +1893,28 @@ function closePreview() {
   }
 }
 
+/* P8.46: in-panel round-table (group_chat) tutorial. The overlay lives inside `#workbench`, so
+   it covers the whole workbench (header + canvas + right inspector/events/artifacts) while the
+   app sidebar stays usable — the step 0/1 buttons open the real Bot / project forms in place
+   instead of making the user close the tutorial. */
+function setGuide(open) {
+  wb.guideOpen = !!open;
+  $("wb-guide").classList.toggle("hidden", !wb.guideOpen);
+  if (wb.guideOpen) {
+    $("wb-guide-body").scrollTop = 0;
+    $("wb-guide-close").focus();
+  }
+}
+
+function guideSteps() {
+  return Array.from(document.querySelectorAll("#wb-guide details.guide-step"));
+}
+
+function syncGuideToggleAll() {
+  const anyClosed = guideSteps().some((d) => !d.open);
+  $("wb-guide-toggle").textContent = anyClosed ? "展开全部" : "收起全部";
+}
+
 /* ---- workbench: run one executor step ---------------------------------- */
 
 async function runStep(cmd, args) {
@@ -2091,13 +2115,22 @@ function fillAccountSelect() {
   }
 }
 
-$("btn-add-bot").addEventListener("click", () => {
-  $("bot-form").classList.toggle("hidden");
+/* P8.46: `forceOpen` lets the guide's step buttons open the form without toggling it shut;
+   opening also expands a collapsed sidebar section, otherwise the form stays display:none. */
+function toggleBotForm(forceOpen) {
+  const form = $("bot-form");
+  const open = forceOpen === undefined ? form.classList.contains("hidden") : !!forceOpen;
+  form.classList.toggle("hidden", !open);
   $("bot-error").textContent = "";
-  if (!$("bot-form").classList.contains("hidden")) {
+  if (open) {
+    if (collapsedSections.bots) toggleSection("bots");
     fillAccountSelect();
     $("b-name").focus();
   }
+}
+
+$("btn-add-bot").addEventListener("click", () => {
+  toggleBotForm();
 });
 
 $("btn-cancel-bot").addEventListener("click", () => {
@@ -2145,13 +2178,20 @@ function fillBotSelect() {
 }
 
 $("btn-add-project").addEventListener("click", () => {
-  $("project-form").classList.toggle("hidden");
+  toggleProjectForm();
+});
+
+function toggleProjectForm(forceOpen) {
+  const form = $("project-form");
+  const open = forceOpen === undefined ? form.classList.contains("hidden") : !!forceOpen;
+  form.classList.toggle("hidden", !open);
   $("project-error").textContent = "";
-  if (!$("project-form").classList.contains("hidden")) {
+  if (open) {
+    if (collapsedSections.projects) toggleSection("projects");
     fillBotSelect();
     $("p-name").focus();
   }
-});
+}
 
 $("btn-cancel-project").addEventListener("click", () => {
   $("project-form").classList.add("hidden");
@@ -2219,6 +2259,37 @@ $("wb-cancel").addEventListener("click", async () => {
 
 $("wb-preview-close").addEventListener("click", () => {
   closePreview();
+});
+
+/* ---- P8.46: in-panel round-table tutorial ------------------------------- */
+
+$("wb-guide-btn").addEventListener("click", () => {
+  setGuide(!wb.guideOpen);
+});
+
+$("wb-guide-close").addEventListener("click", () => {
+  setGuide(false);
+});
+
+$("wb-guide-toggle").addEventListener("click", () => {
+  const steps = guideSteps();
+  const openAll = steps.some((d) => !d.open);
+  for (const d of steps) d.open = openAll;
+  syncGuideToggleAll();
+});
+
+/* `toggle` on <details> does not bubble; a capture listener on the body still sees it */
+$("wb-guide-body").addEventListener("toggle", syncGuideToggleAll, true);
+
+$("guide-fill-bot").addEventListener("click", () => {
+  toggleBotForm(true);
+  $("b-role").value = "reviewer";
+  $("b-name").value = "圆桌主编";
+  $("b-card").value = $("guide-reviewer-card").textContent.trim();
+});
+
+$("guide-fill-project").addEventListener("click", () => {
+  toggleProjectForm(true);
 });
 
 /* ---- P5: canvas editing controls --------------------------------------- */
@@ -2349,6 +2420,10 @@ window.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     if (wb.drag) {
       onDragCancel();
+      return;
+    }
+    if (wb.guideOpen) {
+      setGuide(false);
       return;
     }
     if (wb.linkFrom) {
