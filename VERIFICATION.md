@@ -2926,10 +2926,21 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - `dist/MuseDesk/README.txt` 4,161 B sha256 `19e616137a12b9af…`（UTF-8 BOM + CRLF，仅把 exe 字节数改成 8,566,784；「圆桌教程」那行上一轮已加）。
 - `dist/MuseDesk-0.1.0-win-x64.zip` **53,881,841 B** sha256 `2f0163f7af7857ca…`（5 成员 `MuseDesk/*`，DEFLATE level 6，ZipInfo date_time `(2026,12,21,22,15,0)`、`external_attr 0o644<<16`、`create_system 0`；`testzip()` None；成员 sha 与散装全等）。
 - `dist/MuseDesk/MuseDesk.exe.old-20261221`（8,562,176 B `2c056005…`，rev64 那件）仍删不掉：PID 6264 还映射着它，`os.remove` 被 safe-delete 拦住；`.zip` 不含它，等应用退出后手动删。
-- 未起真壳（本轮只动 UI 静态文件 + smoke，已在 headless Chrome 里跑同一份 index.html / app.js 并截图）；真壳外观待用户下一次启动看。
+- 真壳验收见下一节（WebView2 里 28 条断言全过）。
+
+**真壳验收（WebView2，dist 构建 `d021e4b4…`，22:12–22:13，`verify-shell/rev66_real.mjs` → `rev66_real.out`）**：
+- 先优雅关闭旧实例 PID 6264（21:21 启动的上一版 dist exe；`taskkill /PID 6264`，非 /F；D 盘 Electron 版 5 个进程未动），随后 `os.remove(dist/MuseDesk/MuseDesk.exe.old-20261221)` 成功 —— `dist/MuseDesk/` 现为 5 件套（README.txt / MuseDesk.cmd / MuseDesk.exe / ffmpeg.exe / ffprobe.exe），与 zip 成员一致。
+- 以 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9444 --no-sandbox"` 启动 `dist/MuseDesk/MuseDesk.exe`（新实例 PID 60168），CDP 接 `http://tauri.localhost/` 主 webview，在真实 DOM 里走一遍：**28 条断言 ALL PASS / rc=0**（只读：未点保存 / 未新建任何 Bot 或项目）。
+  - 头部：`圆桌教程` 按钮在，`.wb-actions` 7 个按钮；静止时覆层 hidden，`role=dialog` + `aria-modal=true` + 父节点 `#workbench`；9 个 `details` 只有第 0 步 open；toggle 文案「展开全部」。
+  - 点头部按钮：覆层可见、`#wb-guide-close` 拿到焦点、`scrollTop=0`、覆层尺寸 == `#workbench`（990×750）、左侧栏仍有布局；截图 `shots-rev66/real_wb_header.png`、`real_guide_default.png`。
+  - toggle：全开 9 步（`收起全部`，bodyH=1915）→ 手关第 2 步轮询回「展开全部」→ 再全开 → 全收 → 再全开；截图 `real_guide_all.png`。
+  - `guide-fill-bot`：Bot 表单 `display:flex` 可见、`reviewer` / `圆桌主编` / 角色卡与 `<pre>` 全等（101 字，含两种 VERDICT 前缀）、账号下拉 2 项、无 error、覆层仍开；再点仍开（force-open）；取消后表单关、Bot 列表 3 → 3（未提交、未新建）；截图 `real_guide_fill_bot.png`。
+  - `Escape` 关覆层；头部按钮再开；`关闭` 按钮关。
+  - 真实 DOM 里 9 句修正后文案全在（`只有最后连的那条生效`、`整场群聊跑完才停`、`round N · done (X chars)`、`按派发次数算`、`state.json`、`warnings`、`delegatedBy`、`角色选 reviewer 只是个标签`、`教程打开时盖住整个工作台`）。
+- 收尾：`taskkill /PID 60168` 优雅关闭（进程 rc=0）；`%APPDATA%/com.musedesk.rust` 4 个文件 sha 与启动前快照全等（accounts.json `7d89500d…`、bots.json `568cf189…`、proj-1a298cafbfe-0 的 events.jsonl `4246c07a…` / project.json `ba21fd93…`），`%TEMP%` 的 119 个 `musedesk-*` 全是 21:44 cargo test 的旧件（本轮 smoke / CF / 真壳均未新增）；D 盘 Electron 版 5 个进程未动。
 
 **仍成立的缺口**：
-- 真壳（WebView2）里的教程外观没实机看过（只 headless Chrome 截图）；字体 / 滚动条可能略有差别。
+- 真壳验收只跑了 1280×820 窗口（990×750 工作台）；其它缩放（125% / 150%）与系统深色主题下的外观没看。
 - 教程文案是静态 HTML：`executor.rs` 的群聊语义以后若变（新关键词、改硬顶），教程不会自动跟，只能靠断言里的 13 个关键词兜底。
 - 教程不随项目状态变化：第 5 步说的检查器字段只有选中 `group_chat` 节点才出现，教程里没有「定位字段」联动；第 3 步也没有把示例任务填进 `input_text` 的按钮（只有选中该节点后才能写 `ins-config`）。
 - 覆层打开后 `#wb-guide-btn` 被自己盖住，真实鼠标路径只能用「关闭」/ Esc 收起（smoke 的 `header button closes` 是程序化点击）。
@@ -2937,7 +2948,7 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 不记上次展开到哪一步 / 覆层是否开着（每次打开都回到第 0 步展开）。
 - 两个 `.guide-btn` 只覆盖第 0 / 1 步；第 2 / 4 / 5 步仍要用户自己在画布 / 检查器里点。
 - 第 6 步只能靠「产物 / 节点卡片输出预览 / state.json」看 VERDICT 与 warnings（事件流不带这些字段 —— 要改得动 Rust `run_group_chat` 的事件文本，本轮按审议建议只改文案）。
-- dist 里残留 `MuseDesk.exe.old-20261221`（等 PID 6264 退出后才能删）。
+- ~~dist 里残留 `MuseDesk.exe.old-20261221`~~ → 已删（PID 6264 优雅退出后 `os.remove` 成功；dist/MuseDesk 现为 5 件套）。
 - 其余既有缺口不变（rev64 / rev65 列的那些）。
 
 **审议后修复（rev66，逐条）**：
