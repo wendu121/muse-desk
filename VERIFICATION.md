@@ -2450,7 +2450,7 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 本轮无代码改动，无新增代码缺口；rev58 三处行为在真站得到确认：`HAS_PROMPT_SCRIPT` 真站 `true`、`cancel_script(null)` → `not_running`、生成阶段（`Processing` + `remoteId=null`）取消后项目进 `cancelled` 且 `stop` 1→0（Cancel 调用本身无回显，按代码路径 + DOM 采样推断，见上）。
 - 站点行为观测（不是应用缺陷，记录备查）：应用判超时（8 s）后约 1.5 分钟，线程仍多出 2 个视频气泡（`bubbles` 2 → 4，`p838_m4_after.out` 05:24:51）—— 三次提交（1 取消 + 2 超时）对 2 个新气泡，没有逐个对应关系（推断两次超时各一个；取消那次 05:22:26 到 05:26:17 未见气泡）；站点机制未判定，不写成「stop 停不掉已入队生成」。应用侧 `cancelled` / `failed` 的任务不认领这些后到的气泡（下一次 `video_generate` 的基线会把它们算作旧气泡）。
 - 仍缺：`CloseLightbox` 在灯箱开着时走 `video_eval_raw` 的真站行为未观测；submit 阶段（`stop=0`）不 Cancel 的真站场景未构造；真站 `completed` → 下载 → 关灯箱的成功路径仍只有 rev56 那一次。
-- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（第四十四轮已落地）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制、`video_eval_raw` 仍 `activate_window` 抢焦点。
+- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、>8 MB 预览无 asset protocol（第四十四轮已落地）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制（**第四十六轮已修**：按 deadline 钳制）、`video_eval_raw` 仍 `activate_window` 抢焦点。
 
 ### 第四十四轮（P8.39）：>8 MB 预览走 Tauri asset protocol
 
@@ -2487,7 +2487,7 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 真壳只验到协议层（200 / 206 / 403、字节数、`<video src>` 形态、`wb.previewUrl === null`、关预览清零）；**画面解码没验**（测试文件是补零假 mp4，`videoError: 4`）—— 真站 `video_generate` 出一次 > 8 MB 的片再点预览才算闭环（本机也没有 ffmpeg 可造真视频）。（**第四十五轮已补验**：真站成片 17,007,472 B，`videoWidth 1280×720` / `readyState 4` / 静音 `play()` 2.46 s，见第四十五轮。）
 - 非 Windows 平台没跑：`convertFileSrc` 在 macOS / Linux 是 `asset://localhost/...`，`$APPDATA` 解析到各自 app data 目录；代码没做平台分支（都交给 tauri），scope 文案在单测里只钉了字符串本身。
 - scope 只覆盖 `projects/*/artifacts/*`（`video_generate` / `video_compose` 产物都落这里）；以后产物换目录要同步改 scope，届时 `asset_protocol_config_covers_media_previews` 会红。
-- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制、`video_eval_raw` 仍 `activate_window` 抢焦点、真站灯箱开着时的 `CloseLightbox` 未观测、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造。
+- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制（**第四十六轮已修**：按 deadline 钳制）、`video_eval_raw` 仍 `activate_window` 抢焦点、真站灯箱开着时的 `CloseLightbox` 未观测、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造。
 
 ### 第四十五轮（P8.39 rev59）：M4 真壳 / 真站复验 —— 真站 17 MB 成片走 asset 协议播放（无代码改动）
 
@@ -2521,4 +2521,26 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 站点侧观察（记录备查，不是应用缺陷）：请求 `aspect 9:16`，站点回来 1280×720（16:9），任务行 `width/height` 也是 1280/720；请求 `durationSec 5`，片子 `duration: 10`（`durationMs 0`）；应用按真实宽高设 `stageAspect`。
 - 归因留白：`lb` 两次翻转（t+100.4 s false→true / t+112.8→116.8 s true→false）与 `video_download` 轮询开灯箱读 player、收尾发 `CloseLightbox` 的代码路径一致，但无 eval 返回值留档；`video_eval_raw` 的 `activate_window` 抢焦点未采样。
 - 非 Windows 平台没跑（`convertFileSrc` 的 `asset://localhost/...` 形态 / `$APPDATA` 各自目录解析）。
-- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造。
+- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、download 重试 sleep 未钳制（**第四十六轮已修**：按 deadline 钳制）、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造。
+
+### 第四十六轮（P8.40 rev60）：`video_download` 的 Io 重试 sleep 按 deadline 钳制（有代码改动）
+
+补 rev58 审议 NOTE「download 的重试 sleep 仍未按 deadline 钳制（`executor.rs:2308`，`Io` 重试时 `sleep(poll_ms)`）」：`run_video` 的 download 重试分支原先裸睡 `poll_ms`（上限 60 s，两次重试最多 120 s），现在与 submit busy / poll sleep 共用同一个 `deadline`（`timeoutSec` 从 submit 起算）做 `min(remaining)` 钳制。
+
+**改动**（`rust/crates/musedesk-runtime/src/executor.rs:2308-2312`）：
+- `let remaining = deadline.saturating_duration_since(Instant::now()); std::thread::sleep(Duration::from_millis(cfg.poll_ms).min(remaining));`（原为 `std::thread::sleep(Duration::from_millis(cfg.poll_ms));`）；`dl_left` / warning `download failed: … (retry)` / 重试次数（`DOWNLOAD_RETRIES = 2`）不变；剩余预算为 0 时 `min` 为 0 → 立即重试。
+
+**测试**：`rust/crates/musedesk-runtime/tests/p8_video.rs:852` `video_generate_download_retry_sleep_is_clamped_by_the_deadline`（`timeoutSec 1` + `pollMs 5000` + `Completed` 快照 + 两次 `VideoError::Io` → 第三次下载成功；断言 `elapsed < 3 s`、`NodeState::Done`、`download` 调 3 次、`warnings` 含 2 条 `download failed`）。`p8_video` 18 → 19；`cargo test --offline --workspace` 全绿 `0/35/28/6/23/13/4/26/13/32/19/13`（`verify-shell/rev60_cargo_ws.out`，rc=0）；`cargo test --offline -p musedesk-runtime --test p8_video` 19 passed（`verify-shell/rev60_p8_video.out`）。
+
+## 对照实验
+
+（脚本 `verify-shell/rev60_cf.py`，备份 `verify-shell/executor.rs.rev60.bak`（sha256 `028d858c20f59e8d…`），两轮后恢复并逐字节核对 `restored identical: True`。）
+
+- **G1（回退 rev60：`sleep(poll_ms)` 裸睡）** → `video_generate_download_retry_sleep_is_clamped_by_the_deadline` 红：`panicked at crates\musedesk-runtime\tests\p8_video.rs:882:5: download retry sleep overshot the 1s deadline: 10.0493839s`（`rev60_cf_G1.out`，rc 101，finished in 10.07s）。
+- **G2（改成固定 4 s 上限而不是 deadline 钳制）** → 同断言红：`… 8.0471794s`（`rev60_cf_G2.out`，rc 101，finished in 8.06s）—— 说明断言区分的是「按 remaining 钳制」，不是「换个更小的常量」。
+- 恢复后重跑：`p8_video` 19 passed（`rev60_p8_video.out`）；workspace 全绿（`rev60_cargo_ws.out`）。
+
+### 未验证 / 已知缺口（P8.40 后）
+
+- 真站没再跑（纯 runtime 逻辑 + 离线 mock 驱动；真站 download 的 Io 重试路径在第四十五轮真站跑里没触发过 —— 那次下载一次成功）；桌面侧 `video_download` 自己的 120 s 超时不在本轮改动内。
+- 仍挂起（未动）：本机无 ffmpeg（`video_compose` 真跑未验）、`firstFrame` / `refImages` 未接站点脚本、真人手拖 / 触屏 / 高 DPI、`video_eval_raw` 仍 `activate_window` 抢焦点、submit 阶段 `stop=0` 超时不 Cancel 的真站场景未构造、非 Windows 平台没跑。

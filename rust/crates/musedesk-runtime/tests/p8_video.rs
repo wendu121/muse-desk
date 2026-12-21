@@ -848,6 +848,56 @@ fn video_generate_download_io_error_is_retried_twice() {
     );
 }
 
+#[test]
+fn video_generate_download_retry_sleep_is_clamped_by_the_deadline() {
+    // rev60 (rev58 NOTE): the download Io retry sleep used to be a bare `sleep(poll_ms)` — with
+    // a 5 s pollMs under a 1 s budget the two retries slept ~10 s before the third download.
+    // Clamped by the generation deadline like the submit / poll sleeps, the retries stay inside
+    // the 1 s budget instead of oversleeping it.
+    let (store, project, bot) = setup("dl-deadline");
+    let runner = VideoRunner::new();
+    runner
+        .snap(VideoStatus::Completed, 100, Some("https://cdn.example/v.mp4"))
+        .download_ok(fake_mp4(1080, 1920));
+    runner
+        .download_fail
+        .borrow_mut()
+        .push_back(VideoError::Io("connection reset".into()));
+    runner
+        .download_fail
+        .borrow_mut()
+        .push_back(VideoError::Io("connection reset".into()));
+    let mut cfg = video_cfg(&bot);
+    cfg["timeoutSec"] = json!(1);
+    cfg["pollMs"] = json!(5000);
+    let started = std::time::Instant::now();
+    let exec = run(
+        &store,
+        &project,
+        single(NodeKind::VideoGenerate, cfg),
+        &runner,
+        3_000,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "download retry sleep overshot the 1s deadline: {elapsed:?}"
+    );
+    assert_eq!(exec.state.runs["v"].state, NodeState::Done);
+    assert_eq!(runner.count("download"), 3, "{:?}", runner.actions());
+    let row = &tasks(&store, &project.id)[0];
+    assert_eq!(row.status, VideoStatus::Completed);
+    assert_eq!(
+        row.warnings
+            .iter()
+            .filter(|w| w.contains("download failed"))
+            .count(),
+        2,
+        "{:?}",
+        row.warnings
+    );
+}
+
 // ---------------------------------------------------------------------------
 // video_generate: config errors + caching
 // ---------------------------------------------------------------------------

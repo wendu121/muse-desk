@@ -401,8 +401,8 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 ## 13. rev58 修订（P8.38：闭合 rev55 / rev56 的 6 条 NOTE）
 
 - **poll sleep 受 deadline 钳制**：poll 循环的 busy 分支与循环尾都是 `sleep(poll_ms.min(remaining))`（`executor.rs:2275` / `:2282`）；`pollMs` 上限 60 s 时不再超期一个轮询间隔才超时。
-- **取消只看任务是否已启动**：`video_started`（`executor.rs:2411`）= `remote_id.is_some()` 或已过 `Submitting` / `Queued` —— v2 聊天流的 submit 不回 remoteId，生成阶段 `remote_id` 为 `None`，但仍要能取消；`cancel_remote_if_started`（`:2418`）只在 `video_started` 时发 `VideoAction::Cancel`，submit 循环 / poll 循环的取消路径 / `video_timeout` 共用（submit 阶段不发，生成中无 remoteId 仍发）。
-- **超时与失败路径关灯箱**：`VideoAction::CloseLightbox { account_id }`（`video.rs:250`，label `close_lightbox`）；`video_timeout`（`executor.rs:2444`）与 `fail_video`（`executor.rs:2380`，多一个 `runner` 参数）都经 `dismiss_video_lightbox`（`:2432`，也以 `video_started` 门控 —— submit 阶段失败没开过灯箱就不发）各发一次；desktop 侧走 `video_eval_raw` + `CLOSE_LIGHTBOX_SCRIPT`（`bot_cmds.rs:1101`）。
+- **取消只看任务是否已启动**：`video_started`（`executor.rs:2415`）= `remote_id.is_some()` 或已过 `Submitting` / `Queued` —— v2 聊天流的 submit 不回 remoteId，生成阶段 `remote_id` 为 `None`，但仍要能取消；`cancel_remote_if_started`（`:2422`）只在 `video_started` 时发 `VideoAction::Cancel`，submit 循环 / poll 循环的取消路径 / `video_timeout` 共用（submit 阶段不发，生成中无 remoteId 仍发）。
+- **超时与失败路径关灯箱**：`VideoAction::CloseLightbox { account_id }`（`video.rs:250`，label `close_lightbox`）；`video_timeout`（`executor.rs:2448`）与 `fail_video`（`executor.rs:2384`，多一个 `runner` 参数）都经 `dismiss_video_lightbox`（`:2436`，也以 `video_started` 门控 —— submit 阶段失败没开过灯箱就不发）各发一次；desktop 侧走 `video_eval_raw` + `CLOSE_LIGHTBOX_SCRIPT`（`bot_cmds.rs:1101`）。
 - **关灯箱不 ensure 页面**：`video_eval` 拆为 `video_eval_with(..., ensure_page: bool)`（`bot_cmds.rs:1148`），`video_eval_raw`（`:1139`）不跑 `ensure_video_page`；`video_download` 收尾（`:1204`）与 `CloseLightbox` 动作走它（不会在读 bytes 后重载聊天页、清掉线程与基线）。
 - **`HAS_PROMPT_SCRIPT` 只认 composer**：`textarea[data-hatch-composer-prehydration-input]`（`video_site.rs:54`），不回退任意 `textarea`。
 - **`cancel_script` 无 stop 回 `not_running`**（`video_site.rs:192`）；desktop 的 Cancel 分支见 `not_running` 回 `VideoError::Config("cancel: no stop button on the page (nothing is generating)")`（`bot_cmds.rs:1094`），不冒充已取消。
@@ -416,3 +416,9 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 - **前端**：`const convertFileSrc = window.__TAURI__.core.convertFileSrc;`（`app.js` 顶部，`withGlobalTauri`）；`openVideoArtifact`（`:1828`）见 `media.assetPath` 就回收旧 blob（如有）并 `src = convertFileSrc(media.assetPath)`，不建 Blob URL（`wb.previewUrl` 保持 `null`）。
 - **范围**：scope 只放行 `projects/*/artifacts/*`；真壳里对 `C:\Windows\win.ini` 的 asset 请求回 403（`verify-shell/p839_shell.out`）。
 - 测试：desktop 26 → 28（`media_preview_switches_to_an_asset_path_above_eight_megabytes`、`asset_protocol_config_covers_media_previews`）；ui_smoke 331 → 336；对照 G1–G7（`verify-shell/p839_cf.py`；G1–G3 单测红、G5 / G6 smoke 红、G4 / G7 在 tauri-build 构建期就红）。
+
+## 15. rev60 修订（P8.40：download 重试 sleep 按 deadline 钳制）
+
+- **download 的 Io 重试 sleep 不再裸睡 `poll_ms`**：`run_video` 的 download 重试分支改成 `let remaining = deadline.saturating_duration_since(Instant::now()); sleep(Duration::from_millis(cfg.poll_ms).min(remaining));`（`executor.rs:2308-2312`），与已有的 submit busy（P8.36 rev55）/ rev58 的 poll sleep 用同一个 deadline（`timeoutSec` 从 submit 起算）。
+- **为什么**：`pollMs` 上限 60 s（`MAX_VIDEO_POLL_MS`），旧代码在 download 失败两次时会先睡满 `2 × poll_ms`（最多 120 s）才重试，超期一个数量级；钳制后剩余预算为 0 就立即重试（最多 2 次），不把整个节点挂住。
+- 测试：`p8_video` 18 → 19（`video_generate_download_retry_sleep_is_clamped_by_the_deadline`：`timeoutSec 1` + `pollMs 5000` + 两次 `Io` 失败 → 第三次成功，`elapsed < 3 s`，download 调 3 次、`warnings` 里 2 条 `download failed`）；对照 G1（回退成裸 `sleep(poll_ms)`）红 10.05 s、G2（改成固定 4 s 上限而非 deadline）红 8.05 s（`verify-shell/rev60_cf.py` / `rev60_cf_G1.out` / `rev60_cf_G2.out`）。

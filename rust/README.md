@@ -1828,6 +1828,26 @@ user at 15:34 and were not touched; `accounts.json` restored byte-for-byte (902 
 `6d7fcd6c4528783c…`), throwaway project deleted (`workspace/projects` empty). No cargo / smoke
 re-run (no code change). `VERIFICATION.md` round 45.
 
+Forty-sixth pass (P8.40 rev60 — the `video_download` Io retry sleep is clamped by the
+deadline; code change). `run_video`'s download retry branch used to sleep a bare
+`Duration::from_millis(cfg.poll_ms)` (`executor.rs:2308`, `pollMs` up to 60 s -> two retries up
+to 120 s), oversleeping the generation budget; it now takes the same `deadline` the submit-busy
+and poll sleeps use: `let remaining = deadline.saturating_duration_since(Instant::now());
+sleep(Duration::from_millis(cfg.poll_ms).min(remaining));` (`executor.rs:2308-2312`; with zero
+budget left `min` is 0, so the retry fires immediately; `DOWNLOAD_RETRIES = 2`, the
+`download failed: ... (retry)` warning and `dl_left` are unchanged). New test
+`video_generate_download_retry_sleep_is_clamped_by_the_deadline` (`tests/p8_video.rs:852`:
+`timeoutSec 1` + `pollMs 5000` + a `Completed` snapshot + two `VideoError::Io` failures -> the
+third download succeeds; asserts `elapsed < 3 s`, `NodeState::Done`, 3 download calls, 2
+`download failed` warnings). `p8_video` 18 -> 19; `cargo test --offline --workspace` green
+`0/35/28/6/23/13/4/26/13/32/19/13` (`verify-shell/rev60_cargo_ws.out`, rc 0). Counterfactual
+(`verify-shell/rev60_cf.py`, backup `executor.rs.rev60.bak` sha256 `028d858c20f59e8d...`,
+restored identical): G1 revert to the bare `sleep(poll_ms)` -> the test fails at
+`tests/p8_video.rs:882:5` with `download retry sleep overshot the 1s deadline: 10.0493839s`
+(`rev60_cf_G1.out`); G2 a fixed 4 s cap instead of the deadline -> fails with `8.0471794s`
+(`rev60_cf_G2.out`). Not re-run on the live site (runtime-only logic; the live run never hit a
+download Io retry). `DESIGN-video.md` section 15, `VERIFICATION.md` round 46.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site

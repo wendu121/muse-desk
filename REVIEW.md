@@ -1,4 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
+<!-- rev: p8.40-video-download-backoff rev1 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
@@ -3593,3 +3594,60 @@ if let Some(rv) = &reviewer_id {
 - 低 3（无留档来源）：sha256 `b2b9b633…` 标注「删项目前现场算的，脚本不落 sha、目录已删，无留档可复核（字节数有留档）」；pid 3500 标注「取自现场 `Get-CimInstance Win32_Process` 输出、未落盘留档」；README 同步（`taken ad hoc … not in the archive` / `not archived`）。
 - 低 4（灯箱措辞）：t+100.4 s 的 `lb=true` 改成「成因没采 eval 回显，与 `video_download` 轮询读站点 player 的代码路径一致，属推断」；归因留白段两处翻转都标「代码路径 + 两次 DOM 采样的合并推断」。
 - NOTE 保留并已落字：端口 61685 / 54753 不在 `p839_real_*` 留档（已注明可从两个 `DevToolsActivePort` 首行核到一致，mjs 命令行未落盘）；倍数改为「约 8 MiB 的 2.03 倍 / 2.03× the 8 MiB cap」并补记站点侧 `duration: 10`（请求 `durationSec 5`）偏差（正文 + 缺口 bullet + README）；`VERIFICATION.md` 句尾改为「本轮独立审议先落 `verify-shell/rev59_m4_review.md`，随后回填 `REVIEW.md`（见本轮『审议后修复（rev59 M4）』）」，本节即为回填。
+
+## rev60：P8.40 `video_download` 重试 sleep 按 deadline 钳制（第四十六轮）审议
+
+独立审议者：general-purpose sub-agent（只读，未改仓库任何文件；留档 `verify-shell/rev60_review.md`）。审议对象：工作区未提交 diff（5 文件：`executor.rs` / `tests/p8_video.rs` / `VERIFICATION.md` / `rust/README.md` / `DESIGN-video.md`）。
+
+范围：HEAD `9e0646f`；`git status --porcelain` → ` M DESIGN-video.md` / ` M VERIFICATION.md` / ` M rust/README.md` / ` M rust/crates/musedesk-runtime/src/executor.rs` / ` M rust/crates/musedesk-runtime/tests/p8_video.rs`（仅 5 个文件，无未跟踪文件）；`git diff --stat` → `5 files changed, 106 insertions(+), 4 deletions(-)`（DESIGN-video.md +6、VERIFICATION.md 28、rust/README.md +20、executor.rs +5/-1、tests/p8_video.rs +50）；`git diff --check` → 退出码 0（无空白错误，仅 core.autocrlf 的 LF→CRLF 提示）；`Cargo.toml` / `Cargo.lock`（含 `apps/desktop/Cargo.toml`）无改动。审查方式：只读静态核 + 留档互核（未复跑 cargo，避免写入 `target/`）。
+
+| # | 严重度（高/中/低/NOTE） | 位置 | 发现 | 证据 |
+|---|---|---|---|---|
+| 1 | 低 | `DESIGN-video.md:403-405`（§13） | rev60 在 `executor.rs:2308` 处净增 4 行，§13 引用的 5 个位于 2304 行之后的函数行号全部下移 4 行、未同步：§13 写 `fail_video` `executor.rs:2380` → 实际 2384；`video_started` `:2411` → 2415；`cancel_remote_if_started` `:2418` → 2422；`dismiss_video_lightbox` `:2432` → 2436；`video_timeout` `:2444` → 2448（全部 = 现值 −4，正是 rev60 的增行数）。§13 里 2304 行之上的 `:2275` / `:2282`（poll sleep）未漂移，仍准确 | `grep -n "fn fail_video\|fn video_started\|fn cancel_remote_if_started\|fn dismiss_video_lightbox\|fn video_timeout" rust/crates/musedesk-runtime/src/executor.rs` → `2384 / 2415 / 2422 / 2436 / 2448`；`git diff` hunk `@@ -2305,7 +2305,11 @@`（+4 行）。历史记录里的同型引用（如 `VERIFICATION.md:2390` 的 `:2411` / `:2418`）按「当轮快照」可接受，但 §13 是活文档，需 +4 |
+| 2 | 低 | `DESIGN-video.md:422`（§15） | 「与 rev58 的 submit busy / poll sleep 用同一个 deadline」把 submit busy 退避钳制归到 rev58；该钳制在 P8.36 rev55 已落地，rev58 只新增了两处 poll sleep 钳制。`VERIFICATION.md:2528` 的写法（「与 submit busy / poll sleep 共用」）没有这个归属错误，仅 §15 有 | `VERIFICATION.md:2260`（「busy 分支 `sleep(min(backoff, remaining))`」在 rev55 表第 3 项）；`verify-shell/rev58_review.md:8`（「submit busy 退避 clamping（`:2155-2175`）上一轮已有」） |
+| 3 | NOTE | `rust/crates/musedesk-runtime/tests/p8_video.rs:881-885` | 新测试阈值余量评估：新代码首轮重试会睡满 `remaining`（≈1 s），实测 `elapsed` ≈ 1.0 s，对 `elapsed < 3 s` 余量约 2 s；正常机器/空闲 CI 不可能红，但 debug 构建在极端卡顿（>2 s 调度停顿）下理论上存在偶发红。反向（旧代码误过）余量 7 s（10.05 s 对 3 s），判别性本身无懈可击 | G1 `10.0493839s`（2×5 s + 0.049 s 抖动，说明本机 sleep 精度 ~50 ms）；G2 `8.0471794s`；`rev60_p8_video.out` 全套 19 条 finished in 2.53 s（含本测试 ~1 s）。可接受，若想加余量可把断言改成 `< 2.5 s` 或把 `timeoutSec` 保持 1 即可，不阻塞 |
+| 4 | NOTE | `VERIFICATION.md:2538` | 「两轮后恢复并逐字节核对 `restored identical: True`」是 `rev60_cf.py` 的 stdout，未单独落盘；声明本身已由本次独立复核证实（bak 与现行文件 sha256 完整相同），仅缺 transcript | `sha256sum executor.rs.rev60.bak .../executor.rs` → 两者均为 `028d858c20f59e8d1b117a7ea462404547fa7e28d70133ecf66830a0cebdedb4` |
+| 5 | NOTE | `VERIFICATION.md:2453 / 2490 / 2524` | 三条历史「仍挂起（未动）」bullet 里仍保留已修项「download 重试 sleep 未钳制（**第四十六轮已修**：按 deadline 钳制）」，「未动」与「已修」字面张力；与仓库既有写法一致（如 `:2453` 的「>8 MB 预览无 asset protocol（第四十四轮已落地）」），不算缺陷，仅提示读感 | `git diff VERIFICATION.md` 三处 `-` / `+` 行；历史同类写法见 `:2453` |
+
+## 核查通过（要点）
+
+**1. 代码改动正确性（executor.rs:2304-2314）**
+- `deadline` 定义在 `run_video`（`executor.rs:2023` 起，止于 `:2378`）的 `:2122`：`let deadline = Instant::now() + Duration::from_secs(cfg.timeout_sec);`，submit 循环（`:2139` / `:2155`）、poll 循环（`:2240` / `:2275` / `:2282`）与 download 重试分支（`:2311`）用的是同一个变量，中间无 shadow（`grep -n "deadline" executor.rs` 仅 2122/2139/2155/2240/2275/2282/2311 七处，全为同一 fn 作用域；`Instant` 是 `Copy`，不涉 move）。
+- `remaining = deadline.saturating_duration_since(Instant::now())` 在预算已过时返回 `Duration::ZERO`；`Duration::from_millis(5000).min(ZERO) = ZERO`，`std::thread::sleep(ZERO)` 立即返回 → 立即重试。不会 panic（`saturating_*` 不 panic）。
+- 无热转：download 重试受 `dl_left` 约束（`:2290` `let mut dl_left = crate::video::DOWNLOAD_RETRIES;`，`video.rs:44` `DOWNLOAD_RETRIES: u32 = 2`），`sleep(0)` 后最多再循环 2 次必落到 `Ok(Bytes)` / `Err(e) => fail_video`（`:2315`）。
+- 语义未变：diff 只替换 `std::thread::sleep(Duration::from_millis(cfg.poll_ms));` 一行并加 3 行注释；`dl_left -= 1`、`warnings.push(format!("download failed: {} (retry)", e.message()))`、重试计数、非 `Io` 错误直落 `fail_video` 均未动（`git diff` executor.rs 段）。
+- 无裸 sleep 残留：`grep -n "sleep(" rust/crates/musedesk-runtime/src/executor.rs` 仅 4 处真实调用 —— `:2175`（`backoff.min(remaining)`）、`:2276`、`:2283`、`:2312`（均 `cfg.poll_ms.min(remaining)`），另 `:2310` 是注释里的「`sleep(poll_ms)`」。全部钳制。
+- 正常构建无编译 warning（`grep warning: verify-shell/rev60_p8_video.out verify-shell/rev60_cargo_ws.out` 除 cargo `config` deprecation 外为空；G2 里的 `unused variable: remaining` 只在 G2 变异体中出现，属预期）。
+
+**2. 新测试的鉴别力（tests/p8_video.rs:851-899）**
+- 流程实测推演（对照 mock 源码）：`MockVideoDriver::submit` 回 `Processing` + `remote-1`（`video.rs:408-417`）；`VideoRunner::snap` 只 `push_poll` 一次（`p8_video.rs:194-199`），`MockVideoDriver::poll` 在 `q.len()==1` 时克隆队首（`video.rs:419-430`）→ 首次 poll 即 `Completed`；`absorb_video` 把它推进终态，`if !task.status.is_terminal()`（`executor.rs:2281`）为假 → **poll 阶段一次也不睡**，循环顶 `:2196` 直接 break。因此进入 download 时 `deadline` 剩余 ≈ 1 s（`timeoutSec=1`，`MIN_VIDEO_TIMEOUT_SEC = 1`，`video.rs:32` 合法；`pollMs=5000` 在 `1..=60_000` 内）。`timeoutSec=1` 与 download 自洽：download 分支本轮没有 deadline 检查，只有 sleep 钳制——第一次重试睡 `min(5000ms, ≈1s)` = ≈1 s（把预算耗尽），第二次重试 `remaining = 0` → `sleep(0)`，第三次 `Ok`，`elapsed ≈ 1.0 s < 3 s`；`timeoutSec` 到点不会中断 download（符合设计，不改语义）。
+- 失败注入顺序正确：`download_fail` 的队列在 `VideoRunner::video` 的 Download 臂先于 driver 消费（`p8_video.rs:258-264`），故 3 次下载依次为 `Err(Io)` / `Err(Io)` / `Ok(fake_mp4)`，`runner.count("download") == 3`、warnings 2 条 `download failed`。
+- 旧代码必然红：裸 `sleep(5000ms)` ×2 = 10.0 s > 3 s（G1 实测 `10.0493839s`，panic 在 `p8_video.rs:882:5`）。新代码必然绿（≈1.0 s）。G2（固定 4 s 上限）4+4 = 8 s 仍红（实测 `8.0471794s`）→ 断言区分的是「按 deadline 的 remaining 钳制」，不是「换一个更小的常量」。flaky 仅剩「新代码侧 >2 s 调度停顿」一种理论风险（见发现 3）。
+
+**3. 留档与行号一致性**
+- `verify-shell/rev60_cargo_ws.out`：12 组计数逐行 `0 / 35 / 28 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 19 / 13`（行 11/52/86/98/127/146/156/188/207/245/270/289，doc-tests 两个 0 在行 295/301），行 264 `test video_generate_download_retry_sleep_is_clamped_by_the_deadline ... ok`，行 303 `rc=0`。与 doc `0/35/28/6/23/13/4/26/13/32/19/13`、rc=0 逐项吻合。
+- `verify-shell/rev60_p8_video.out`：行 23 新测试 `ok`，`test result: ok. 19 passed; 0 failed; ... finished in 2.53s`；与 doc「19 passed」一致。
+- `verify-shell/rev60_cf_G1.out`：`10.0493839s`、`panicked at crates\musedesk-runtime\tests\p8_video.rs:882:5`、`18 filtered out`、`# rc=101`、`finished in 10.07s`；与 `VERIFICATION.md:2539` / `rust/README.md` 逐字吻合。
+- `verify-shell/rev60_cf_G2.out`：`8.0471794s`、同 panic 位置、`# rc=101`、`finished in 8.06s`；与 `VERIFICATION.md:2540`「8.0471794s（… finished in 8.06s）」吻合。
+- 备份：`verify-shell/executor.rs.rev60.bak` 与工作区 `rust/crates/musedesk-runtime/src/executor.rs` 的 sha256 完整相同 = `028d858c20f59e8d1b117a7ea462404547fa7e28d70133ecf66830a0cebdedb4`，doc 引用的前缀 `028d858c20f59e8d…` 正确，且现行文件未被对照实验残留改动（逐字节一致）。
+- 时间戳链一致：bak 16:02 → G1 16:03 → G2 16:04 → p8_video 16:06 → cargo_ws 16:13。
+- 行号引用：`executor.rs:2308-2312` = 注释 2308-2310 + `remaining` 2311 + `sleep` 2312（`nl -ba` 实测）；doc 中「原为 `executor.rs:2308`」指 HEAD 版本裸 sleep，HEAD 版本该行确为 `std::thread::sleep(Duration::from_millis(cfg.poll_ms));`（diff `-` 行）；`tests/p8_video.rs:852` = `fn video_generate_download_retry_sleep_is_clamped_by_the_deadline()`（`#[test]` 在 851）；`p8_video.rs:882:5` = `assert!` 宏列 5。全部命中。
+- 数量声明：HEAD `git show HEAD:rust/crates/musedesk-runtime/tests/p8_video.rs | grep -c "#\[test\]"` = 18，工作区 = 19 → 「`p8_video` 18 → 19」属实；`p8_video` 19 与两份 .out 吻合。
+
+**4. 文档措辞**
+- 引用来源属实：`verify-shell/rev58_review.md:42` 原文「**download 的重试 sleep 仍未按 deadline 钳制**（`executor.rs:2308`，`Io` 重试时 `sleep(poll_ms)`）」，`VERIFICATION.md:2528` 引号内逐字一致（rev58 审议把它记为「顺手提一下，不算新问题」，本轮按 NOTE 补掉，无夸大）。
+- 数字均有留档支撑且核对无误：120 s = `2 × MAX_VIDEO_POLL_MS`（`video.rs:36` `60_000`）✓；120 s 超时属 desktop `video_download` 本轮未动 ✓（`VERIFICATION.md:2217`）；「第四十五轮真站跑里没触发 download Io 重试”有 `VERIFICATION.md:2501` `warnings:[]` 佐证 ✓；「真站没再跑」明写为未验证，未把推测写成实测 ✓（第四十六轮段只引 G1/G2 留档数值与单测，不含真站实测声称）。
+- DESIGN §13 与 §15 无冲突：§13 说的是 poll 循环两处 sleep（`executor.rs:2275` / `:2282`，均在本轮插入点 2304 之上、行号未漂移），§15 说的是 download 重试分支 sleep（`2308-2312`），互补两类路径。唯一瑕疵是 §13 的 5 个下游函数行号漂移（发现 1）与 §15 的 rev58 归属（发现 2）。
+
+**5. 越界改动**
+- `git status --porcelain` 仅 5 个文件，与任务声明的允许集合同构；无 `Cargo.toml` / `Cargo.lock` 改动；`git diff --check` 退出 0；无新文件、无删除。
+
+修复建议：把 `DESIGN-video.md:403-405`（§13）的 5 个 executor 行号各 +4（`2384` / `2415` / `2422` / `2436` / `2448`），并把 §15 的「rev58 的 submit busy」改成「已有的 submit busy（P8.36 rev55）/ rev58 的 poll sleep」；其余无需改。
+
+结论：PASS WITH NOTES
+
+### 审议后修复（rev60）
+
+- 低 1（`DESIGN-video.md` §13 行号漂移）：rev60 在 `executor.rs:2308` 净增 4 行，§13 引用的 5 个下游函数行号各 +4 改正：`fail_video` `:2380`→`:2384`、`video_started` `:2411`→`:2415`、`cancel_remote_if_started` `:2418`→`:2422`、`dismiss_video_lightbox` `:2432`→`:2436`、`video_timeout` `:2444`→`:2448`（已 `grep -n "fn fail_video|fn video_started|fn cancel_remote_if_started|fn dismiss_video_lightbox|fn video_timeout"` 核对）。
+- 低 2（`DESIGN-video.md` §15 归属）：改为「与已有的 submit busy（P8.36 rev55）/ rev58 的 poll sleep 用同一个 deadline」。
+- NOTE 保留：新测试新代码侧 elapsed ≈ 1.0 s 对 3 s 阈值余量约 2 s（旧代码 10.05 s / G2 8.05 s 判别无问题）；`restored identical: True` 为脚本 stdout 未落盘，但本次独立复核 bak 与现行 `executor.rs` sha256 同为 `028d858c20f59e8d1b117a7ea462404547fa7e28d70133ecf66830a0cebdedb4`；三条历史「仍挂起」bullet 保留已修项并括注「第四十六轮已修」，与仓库既有写法一致。

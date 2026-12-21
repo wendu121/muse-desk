@@ -2305,7 +2305,11 @@ impl Executor {
                     dl_left -= 1;
                     task.warnings
                         .push(format!("download failed: {} (retry)", e.message()));
-                    std::thread::sleep(Duration::from_millis(cfg.poll_ms));
+                    // rev60 (rev58 NOTE): clamp the download retry sleep by the generation
+                    // deadline, like the submit / poll sleeps — pollMs can be 60 s, so the old
+                    // bare `sleep(poll_ms)` overslept two retries by up to 120 s past the budget.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(Duration::from_millis(cfg.poll_ms).min(remaining));
                     continue;
                 }
                 Err(e) => return Err(self.fail_video(runner, node_id, &mut task, e, &bot_id)),
