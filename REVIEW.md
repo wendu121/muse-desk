@@ -1,5 +1,5 @@
 <!-- reviewed-by: independent-subagent -->
-<!-- rev: p8.38-video rev2 -->
+<!-- rev: p8.39-media-asset rev1 -->
 <!-- rev: p8.34-menu-toggles -->
 <!-- rev: p8.33-account-context-menu -->
 <!-- rev: p8.32-sidebar-filter-reorder -->
@@ -3519,3 +3519,40 @@ if let Some(rv) = &reviewer_id {
 - 低 1（因果措辞强于留档）：A / B 的结论改为「按 `video_started`（`executor.rs:2411`）此时会发 `VideoAction::Cancel`，desktop 的 Cancel 臂（`bot_cmds.rs:1085-1099`）走 `cancel_script`；本轮无 Cancel 返回值留档，属代码路径 + DOM 采样的合并推断」；attempt 2 的 `not_running` / `Config` 标为「该次未直读，`cancel_script(null)` 只在 A 的空闲页直接 eval 过」；`rust/README.md` 同步。
 - 低 2（`git diff --stat` 写成三文件）：改为「源码与 `Cargo.toml` 未动；文档改动 `VERIFICATION.md` / `rust/README.md`，`REVIEW.md` 另追加本轮审议记录」。
 - NOTE 保留：`MuseDesk pid 23808` 只在启动回显、未落盘留档；`p838_m4_after.out` 采样间隔 12–13 s（写「约每 12 s」可接受）；`DESIGN-video.md` 不改（与 rev57 文档轮惯例一致）；两份文档全文 CRLF、`git diff --check` 退出 0；清理现状与文档一致（无 MuseDesk 进程、`accounts.json` 902 B sha256 `6d7fcd6c4528783c…` 与备份逐字节相同且 active=muse-B、`workspace/projects` 空）。
+
+## rev59：P8.39 >8 MB 预览走 Tauri asset protocol（第四十四轮）审议
+
+独立审议者：general-purpose sub-agent（只读，未改仓库任何文件；留档 `verify-shell/rev59_review.md`）。审议对象：`E:/第二电脑/Muse desk/muse-desk` 工作区未提交 diff（9 文件：`DESIGN-video.md`、`VERIFICATION.md`、`rust/Cargo.lock`、`rust/README.md`、`rust/apps/desktop/Cargo.toml`、`rust/apps/desktop/src/bot_cmds.rs`、`rust/apps/desktop/tauri.conf.json`、`rust/apps/desktop/ui/app.js`、`rust/scripts/ui_smoke.mjs`）；交叉核对留档 `verify-shell/p839_cf.py`、`p839_cf_G1..G7.out`、`*.p839.bak`、`p839_cargo_test.out`、`p839_smoke.out`、`p839_shell.out`、`p839_asset_shell.mjs`、`run_p839_launch.sh`、`p839_accounts.backup.json` 与 `dist/` 实物。
+
+### 审议全文
+
+- 范围：`E:/第二电脑/Muse desk/muse-desk`，分支 `main`，HEAD `d5043aa`；`git status --short` 仅 9 个已声明文件（`M DESIGN-video.md / VERIFICATION.md / rust/Cargo.lock / rust/README.md / rust/apps/desktop/Cargo.toml / src/bot_cmds.rs / tauri.conf.json / ui/app.js / rust/scripts/ui_smoke.mjs`），无未跟踪文件；`git diff --check` 退出 0。
+- 证据：`verify-shell/p839_cf.py`、`p839_cf_G1..G7.out`、`*.p839.bak`、`p839_cargo_test.out`、`p839_smoke.out`、`p839_shell.out`、`p839_asset_shell.mjs`、`run_p839_launch.sh`、`p839_accounts.backup.json`、`dist/*`、tauri 2.13.1 源码。全程只读，仅写本文件。
+
+## 发现
+
+| # | 严重度 | 位置 | 发现 | 证据 |
+|---|---|---|---|---|
+| 1 | 低 | `VERIFICATION.md:2472` | README.txt 末行引文与实物不一致：文档写「（≤ 8 MB 内嵌播放」，实物是「（≤8 MB 内嵌播放」（`≤` 后无空格），且引文截去了末行前半句 | `dist/MuseDesk/README.txt` 末行 repr：`...每条连线可点击删除；mp4 产物点开可在工作台内直接预览（≤8 MB 内嵌播放；更大的文件走 Tauri asset 协议流式加载）。`（文件 2,193 B ✓） |
+| 2 | 低 | `VERIFICATION.md:2459` | 命令本体行号标 `bot_cmds.rs:297`，实际 `pub fn project_artifact_media(` 在 `:298`，`:297` 是 `#[tauri::command]` 属性行；同段其余行号引用均准确 | `grep -n`：`298:pub fn project_artifact_media(`；`:275` `fn media_reply`、`:269` `MAX_MEDIA_BYTES`、`:1980`/`:2019` 两个新测试、`bot_cmds.rs:39` `fn workspace`、`app.js:1828` `openVideoArtifact` 逐一命中 |
+| 3 | NOTE | `VERIFICATION.md:2476` / `:2480` / `:2483` | 对照组 `restored identical: True` 与 G4/G7 的 `rc 101` 只由 `p839_cf.py` 打到 console，未归档进 `p839_cf_G*.out`（.out 只有 cargo stdout+stderr）；恢复可由现行文件与备份 sha256 全等反证 | 现行文件 sha256 = 备份：`bot_cmds.rs` `eb6b235fe9aa1bf9…`（97,616 B）、`tauri.conf.json` `9d627f15abbadc2f…`（725 B）、`Cargo.toml` `972341e4b10b2955…`（755 B）、`app.js` `7c60ae92bb711ad1…`（82,193 B），`diff -q` 全部相同，与文档所引前缀一致 |
+| 4 | NOTE | `VERIFICATION.md:2472` | dist 旧值（exe 8,342,016 / zip 2,661,406 / 2m17s 构建耗时）已被覆盖，无法复核；新值全部可复核 | exe 8,502,272 B sha256 `95117b2b630ff576b9feae99bb86a0ecd24b232953cc070a9cea09f6157974a8`；README 2,193 B；zip 2,721,139 B sha256 `41d03985b801b137dceb29a92eb6947b637915a4055b180032913d2c7936e487`，内含 `MuseDesk/MuseDesk.exe` 8,502,272（内层 sha256 同 exe）+ `MuseDesk/README.txt` 2,193 |
+| 5 | NOTE | `VERIFICATION.md:2470` 及缺口节 | 真壳只验到协议层，未验画面解码/播放；文档如实标注，无夸大 | `p839_shell.out`：`readyState:0, networkState:3, videoError:4`；`full{status:200,ct:"video/mp4",len:"13400000",bytes:13400000}`；`range{status:206,cr:"bytes 0-99/13400000",len:"100",bytes:100}`；`outside{status:403,bytes:0}`；`closed{hidden:true,src:null,previewUrl:null}`；net 序列 `bytes=0-`→206 `bytes 0-1023999/13400000`、200、206、403 与文档一致 |
+
+## 核查通过（要点）
+
+- **数字**：`p839_cargo_test.out` 12 组结果 `0/35/28/6/23/13/4/26/13/32/18/13` 与文档一致；desktop 测试数 HEAD 26（16+1+9）→ 28（18+1+9），新测试 `media_preview_switches_to_an_asset_path_above_eight_megabytes`（`:1980`）与 `asset_protocol_config_covers_media_previews`（`:2019`）均绿；`p839_smoke.out` `336 passed, 0 failed, 336 total`，`ok(` 计数 HEAD 331 → 336（+5 条 P8.39 断言）；cargo 输出除 `~/.cargo/config` 弃用提示外无 warning/unused。
+- **G1–G7**：G1 1 passed/1 failed（`bot_cmds.rs:2000:68` `unwrap()` on `Err "artifact too large: 8388609 bytes (max 8388608)"`，2000 是 G1 变异后行号，与去 feature 无关）；G2 0/1（`:2032:9` left `$APPDATA/com.musedesk.rust/projects/*/artifacts/*` vs right `$APPDATA/workspace/projects/*/artifacts/*`）；G3 1/1（`:1998:9` `at_cap` 断言）；G4/G7 为 `tauri-build` build script exit code 1（G4 "…or add the `protocol-asset` feature."，G7 "…or remove the `protocol-asset` feature."），断言未跑到；G5/G6 各 `335 passed, 1 failed` 且都红在同一条 `P8.39: the <video> loads through the asset protocol URL and creates no blob URL`，extra 串（`blob:file:///… / blob:file:///…` 与 `file:///C:/Users/smoke/...v-big-1.mp4 / null`）与文档一致；`p839_cf.py` 的 7 处变异与文档描述逐一对应。
+- **代码正确性**：`media_reply`（`:275`）边界 `len > MAX_MEDIA_BYTES`（`<=` 走 base64、`== cap` 仍 inline），>8 MiB 分支不调用 `fs::read`（G1/G3 实证测试钉得住上限与边界）；`project_artifact_media`（`:298`）只做 `artifact_path` + `metadata().len()`；`openVideoArtifact` asset 分支先 `revokeObjectURL` 并置 `wb.previewUrl = null` 再 `src = convertFileSrc(...)`，不建 Blob；回退到 base64 分支时按老路径建 Blob；`closePreview` 清 `src`/`pause`/`load`、仅在有 `previewUrl` 时 revoke。测试在行为回退时会红（G1–G3、G5/G6 实测红）；`asset_protocol_config_covers_media_previews` 钉死 `Cargo.toml` 含 `"protocol-asset"`、`enable == true`、scope 精确串。
+- **安全/范围**：`tauri.conf.json` `assetProtocol.scope` 恰为 `["$APPDATA/workspace/projects/*/artifacts/*"]`，未加宽；tauri 2.13.1 `src/protocol/asset.rs` 先 `SafePathBuf`（拒 `ParentDir`/`..`）再 `scope.is_allowed`，`scope/fs.rs` `match_options.require_literal_separator: true`（`*` 不跨目录）且 `is_allowed` 先 canonicalize + 解 symlink；真壳 `C:\Windows\win.ini` 403 实证 scope 与 `$APPDATA` 解析（200 命中 `...\com.musedesk.rust\workspace\projects\proj-.../artifacts\v-big-1.mp4`）；`capabilities/default.json` 未加 `asset:default`（tauri 2.13.1 无此权限目录），核心协议不查 capability。
+- **真实壳证据自洽**：`p839_shell.out` 的 pid `proj-1a2977ee18b-0` 与 `p839_shell_state.json` 一致；artifact 13,400,000 B（脚本写 12 字节 `ftypisom` 头 + `ftruncate`，与文档一致）；`DevToolsActivePort` = 57023 与文档一致；`run_p839_launch.sh` 在档。
+- **残留**：`C:/Users/sfkj/AppData/Roaming/com.musedesk.rust/accounts.json` 902 B sha256 `6d7fcd6c4528783cadea9e14eabb0a62dfe33d31aa86b27096a8967f9093fed9` 与 `verify-shell/p839_accounts.backup.json` 逐字节相同；`.../workspace/projects` 为空目录；`tasklist` 无 MuseDesk 进程。
+- **无越界改动**：`DESIGN-video.md` 仅 §4.7（:282）、§10（:366）、§3 命令回包行（:146）与新增 `## 14`（:411）；`rust/README.md` 仅新增 `Forty-fourth pass`；`Cargo.lock` 新增 `http-range 0.1.6` 包块 + `tauri` 依赖一行（`git diff --stat -- rust/Cargo.lock` = 7 行，与文档一致）；`tauri = "2"` 实际版本锁在 2.13.1。
+
+结论：PASS WITH NOTES
+
+### 审议后修复（rev59）
+
+- 低 1（`VERIFICATION.md:2472` README.txt 末行引文与实物不一致）：改为实物全文「每条连线可点击删除；mp4 产物点开可在工作台内直接预览（≤8 MB 内嵌播放；更大的文件走 Tauri asset 协议流式加载）。」（`≤8` 无空格、补回末行前半句）。
+- 低 2（`VERIFICATION.md:2459` 命令本体行号）：`bot_cmds.rs:297` → `:298`，并注明 `:297` 是 `#[tauri::command]` 属性行。
+- NOTE 保留：`restored identical: True` 与 G4/G7 `rc 101` 只在 console 回显、未归档进 `p839_cf_G*.out`（现行文件与 `.p839.bak` sha256 全等可反证已恢复）；dist 旧值被覆盖无法复核（新值 exe 8,502,272 B / zip 2,721,139 B 已复核）；真壳只验到协议层（`readyState:0` / `videoError:4`）文档已如实标注。

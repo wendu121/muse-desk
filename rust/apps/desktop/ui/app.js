@@ -1,6 +1,9 @@
 /* MuseDesk Rust shell (P4) — vanilla JS over window.__TAURI__ (withGlobalTauri). */
 const invoke = window.__TAURI__.core.invoke;
 const listen = window.__TAURI__.event.listen;
+/* P8.39: artifacts above `MAX_MEDIA_BYTES` come back as an `assetPath` and load through the
+   Tauri asset protocol (`http://asset.localhost/<encoded path>` on Windows) instead of a Blob. */
+const convertFileSrc = window.__TAURI__.core.convertFileSrc;
 
 const $ = (id) => document.getElementById(id);
 
@@ -1817,22 +1820,36 @@ async function openArtifact(name) {
   }
 }
 
-/* P8.36: video preview. The mp4 bytes come from `project_artifact_media` (base64, <= 8 MB) and
-   are shown through a Blob URL; the stage takes the clip's own aspect ratio and the element is
-   `object-fit: contain`, so the frame is never stretched. */
+/* P8.36: video preview. Up to 8 MB the mp4 bytes come from `project_artifact_media` (base64) and
+   are shown through a Blob URL; above that the command returns an `assetPath` and the page loads
+   it through the Tauri asset protocol (`convertFileSrc`, P8.39). Either way the stage takes the
+   clip's own aspect ratio and the element is `object-fit: contain`, so the frame is never
+   stretched. */
 async function openVideoArtifact(name, fallbackMime) {
   try {
     const media = await invoke("project_artifact_media", {
       projectId: wb.projectId,
       name,
     });
-    const b64 = (media && media.base64) || "";
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const blob = new Blob([bytes], { type: (media && media.mime) || fallbackMime });
-    if (wb.previewUrl) URL.revokeObjectURL(wb.previewUrl);
-    wb.previewUrl = URL.createObjectURL(blob);
+    let src;
+    if (media && media.assetPath) {
+      // P8.39: > 8 MB — the asset protocol streams the file (range requests included), so the
+      // bytes never pass through base64 / IPC. No Blob URL to revoke afterwards.
+      if (wb.previewUrl) {
+        URL.revokeObjectURL(wb.previewUrl);
+        wb.previewUrl = null;
+      }
+      src = convertFileSrc(media.assetPath);
+    } else {
+      const b64 = (media && media.base64) || "";
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: (media && media.mime) || fallbackMime });
+      if (wb.previewUrl) URL.revokeObjectURL(wb.previewUrl);
+      wb.previewUrl = URL.createObjectURL(blob);
+      src = wb.previewUrl;
+    }
     const stage = $("wb-preview-stage");
     const v = $("wb-preview-video");
     stage.style.aspectRatio = "";
@@ -1840,7 +1857,7 @@ async function openVideoArtifact(name, fallbackMime) {
     $("wb-preview-text").classList.add("hidden");
     $("wb-preview-text").textContent = "";
     $("wb-preview-name").textContent = name;
-    v.src = wb.previewUrl;
+    v.src = src;
     v.onloadedmetadata = () => {
       if (v.videoWidth && v.videoHeight) {
         stage.style.aspectRatio = v.videoWidth + " / " + v.videoHeight;

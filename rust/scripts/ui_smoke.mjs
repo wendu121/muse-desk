@@ -55,9 +55,10 @@ const FAKE_TAURI = String.raw`
     }],
     hibernated: [],
     activeAccountId: null,
-    bots: [], projects: [], state: {}, events: {}, artifacts: {}, artifactText: {}, artifactMedia: {},
+    bots: [], projects: [], state: {}, events: {}, artifacts: {}, artifactText: {}, artifactMedia: {}, bigMedia: {},
   };
   let seq = 0;
+  window.__db = db;
 
   function graphOf(botId) {
     return {
@@ -303,8 +304,12 @@ const FAKE_TAURI = String.raw`
     project_artifacts: (a) => db.artifacts[a.projectId] || [],
     project_artifact_text: (a) => (db.artifactText[a.projectId] || {})[a.name] || "",
     project_artifact_media: (a) => {
-      const out = { name: a.name, mime: "video/mp4", bytes: 14, base64: btoa("fake-mp4-bytes") };
+      const big = db.bigMedia[a.name];
+      const out = big
+        ? { name: a.name, mime: "video/mp4", bytes: big, assetPath: "C:\\Users\\smoke\\AppData\\Roaming\\com.musedesk.rust\\workspace\\projects\\" + a.projectId + "\\artifacts\\" + a.name }
+        : { name: a.name, mime: "video/mp4", bytes: 14, base64: btoa("fake-mp4-bytes") };
       (db.artifactMedia[a.projectId] = db.artifactMedia[a.projectId] || {})[a.name] = out;
+      window.__lastMedia = out;
       return out;
     },
     project_start: (a) => startProject(a.projectId),
@@ -411,6 +416,9 @@ const FAKE_TAURI = String.raw`
         } catch (e) {
           return Promise.reject(e);
         }
+      },
+      convertFileSrc: function (p, protocol) {
+        return "http://" + (protocol || "asset") + ".localhost/" + encodeURIComponent(p);
       },
     },
     event: {
@@ -1308,6 +1316,24 @@ const TEST_SRC = String.raw`
   ok("P8.36: a .md artifact still previews as text (stage hidden)", !$("wb-preview").classList.contains("hidden") && $("wb-preview-stage").classList.contains("hidden") && !$("wb-preview-text").classList.contains("hidden") && $("wb-preview-name").textContent === "notes.md", $("wb-preview-stage").className + " / " + $("wb-preview-name").textContent);
   $("wb-preview-close").click();
   await sleep(30);
+
+  // ---- P8.39: artifacts above MAX_MEDIA_BYTES come back as assetPath and load through convertFileSrc
+  window.__db.bigMedia["v-big-1.mp4"] = 13400000;
+  wb.artifacts.push({ name: "v-big-1.mp4", bytes: 13400000, modifiedMs: 4 });
+  renderProject();
+  await sleep(20);
+  const bigLi = artLi("v-big-1.mp4");
+  ok("P8.39: an oversized mp4 artifact is listed", !!bigLi, document.querySelector("#wb-artifacts").textContent);
+  bigLi.click();
+  await sleep(180);
+  const bigCall = window.__calls.filter((c) => c.cmd === "project_artifact_media").pop();
+  const bigOut = window.__lastMedia || {};
+  ok("P8.39: the oversized mp4 is fetched by name and the backend answers with an assetPath (no base64)", !!bigCall && bigCall.args.projectId === vpId && bigCall.args.name === "v-big-1.mp4" && typeof bigOut.assetPath === "string" && !bigOut.base64 && bigOut.bytes === 13400000, JSON.stringify(bigOut));
+  ok("P8.39: the <video> loads through the asset protocol URL and creates no blob URL", String(vEl.src).indexOf("http://asset.localhost/") === 0 && decodeURIComponent(vEl.src).indexOf("v-big-1.mp4") > 0 && wb.previewUrl === null, vEl.src + " / " + wb.previewUrl);
+  ok("P8.39: the oversized preview keeps the name and object-fit: contain", $("wb-preview-name").textContent === "v-big-1.mp4" && getComputedStyle(vEl).objectFit === "contain", $("wb-preview-name").textContent + " / " + getComputedStyle(vEl).objectFit);
+  $("wb-preview-close").click();
+  await sleep(40);
+  ok("P8.39: closing the oversized preview unloads the video and leaves previewUrl null", $("wb-preview").classList.contains("hidden") && $("wb-preview-stage").classList.contains("hidden") && !vEl.getAttribute("src") && wb.previewUrl === null, String(vEl.getAttribute("src")) + " / " + wb.previewUrl);
 
   // ---- back to accounts tab
   document.querySelector('.tab[data-tab="accounts"]').click();

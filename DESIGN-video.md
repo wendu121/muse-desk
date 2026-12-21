@@ -143,7 +143,7 @@ queued ──▶ submitting ──▶ processing ──▶ downloading ──▶
 - `read_artifact_bytes(project_id, name) -> io::Result<Vec<u8>>`
 - `artifact_path(project_id, name) -> Option<PathBuf>`（bare name，禁 `/ \ .. :`）
 - `project_artifacts`（`bot_cmds.rs:200`）本来就列 `artifacts/` 全部文件，mp4 自动出现，不改。
-- `project_artifact_text`（`bot_cmds.rs:234`）只读 UTF-8，二进制会报错 → 新增命令 `project_artifact_media(projectId, name) -> { mime, base64 }`（≤ 8 MB 走 IPC）。
+- `project_artifact_text`（`bot_cmds.rs:234`）只读 UTF-8，二进制会报错 → 新增命令 `project_artifact_media(projectId, name) -> { name, mime, bytes, base64 | assetPath }`（≤ 8 MB 走 base64 IPC；> 8 MB 回 `assetPath`，见 §4.7 / §14）。
 
 ---
 
@@ -279,7 +279,7 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 
 - inspector：`video_generate` 表单（bot 选择、时长 5/6/8/10、画幅 9:16/16:9、prompt 兜底、超时、重试）；运行中进度条取 `node.video_task` 事件。
 - 产物列表：mp4 条目加 `▶` 与时长；点击打开预览面板：`<video controls playsinline>`，容器 `aspect-ratio: width / height`（9:16 → `9 / 16`，16:9 → `16 / 9`），`object-fit: contain` —— **不拉伸**（「不变形」的第二层含义）。
-- 媒体加载：≤ 8 MB 走 `project_artifact_media`（base64 → Blob URL）；> 8 MB 走 Tauri asset protocol（`tauri.conf.json` 加 `app.security.assetProtocol: { enable: true, scope: ["$APPDATA/com.musedesk.rust/projects/*/artifacts/*"] }` + `capabilities/default.json` 加 `asset:default`，前端 `convertFileSrc`）；两条都失败再退回 `project_artifact_bytes(offset,length)` 分段拼 Blob。
+- 媒体加载：≤ 8 MB 走 `project_artifact_media`（base64 → Blob URL）；> 8 MB 同一命令回 `assetPath`（不带 base64），前端 `convertFileSrc(assetPath)` 走 Tauri asset protocol（`tauri.conf.json` 的 `app.security.assetProtocol: { enable: true, scope: ["$APPDATA/workspace/projects/*/artifacts/*"] }` + `Cargo.toml` 的 `tauri` feature `protocol-asset`；不需要 `capabilities` 的 `asset:default`，tauri 2.13.1 没有该权限目录 —— 实际落地偏差见 §14）；`project_artifact_bytes(offset,length)` 分段拼 Blob 的兜底仍未实现。
 
 ---
 
@@ -363,7 +363,7 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 - `video_compose` 没有 `transitionSec`：`filter_complex` 里逐段 fit 后直接 `concat=n=N:v=1:a=0`，单段用 `[v0]null[vout]`；音频只做 `-map {i}:a? -c:a aac -shortest`。
 - 站点选择器落在 `apps/desktop/src/video_site.rs`（不是 `upstream/`），脚本一律同步 IIFE 返回普通对象（`eval_value` 走 `JSON.stringify`，Promise 会变 `{}`），`SITE_SCRIPT_VERSION = 1`（M4 之后是 2，见 §12；P8.38 后为 3，见 §13）；`task_from` 只在快照**没有 `status` 字段**时把 `{error:kind}` 当驱动错误。
 - 产物名 `artifacts/<safe(nodeId)>-<safe(taskId)>-<attempt>.mp4`（`Store::write_artifact_bytes`）。
-- 预览走 `project_artifact_media`（base64，`MAX_MEDIA_BYTES = 8 MB`）+ Blob URL；超过 8 MB 只 `alert`，设计里提到的 asset protocol 兜底尚未实现。
+- 预览走 `project_artifact_media`：≤ 8 MB base64（`MAX_MEDIA_BYTES = 8 MiB`）+ Blob URL；> 8 MB 回 `assetPath` + `convertFileSrc` 走 asset protocol（P8.39 落地，见 §14；旧行为是超过 8 MB 只 `alert`）。`project_artifact_bytes` 兜底仍未实现。
 - `compose_clips` 额外接受**裸字符串**（`InputText` / `file` 端口直接接进来的单个 clip 名）；以 `[` / `{` 开头且能 `serde_json::from_str` 的仍按 JSON 递归。
 
 ## 11. rev55 修订（rev54 的 7 条 NOTE）
@@ -407,3 +407,12 @@ wb.drag = null; // { from:{node,port,dir,ty}, x, y, pointerId, moved, hover:{nod
 - **`HAS_PROMPT_SCRIPT` 只认 composer**：`textarea[data-hatch-composer-prehydration-input]`（`video_site.rs:54`），不回退任意 `textarea`。
 - **`cancel_script` 无 stop 回 `not_running`**（`video_site.rs:192`）；desktop 的 Cancel 分支见 `not_running` 回 `VideoError::Config("cancel: no stop button on the page (nothing is generating)")`（`bot_cmds.rs:1094`），不冒充已取消。
 - `SITE_SCRIPT_VERSION` 2 → 3（`video_site.rs:37`）。测试：desktop 25 → 26（`video_site::tests` 9）、`p8_video` 15 → 18（新 `video_generate_poll_sleep_never_overshoots_the_deadline`、`video_generate_cancel_still_sent_while_generating_without_remote_id`、`video_generate_failure_closes_the_lightbox`）；对照 G1–G7（`verify-shell/p836_cf_rev58.py`，1 / 1 / 1 / 1 / 1 / 2 / 3 红）。
+
+## 14. rev59 修订（P8.39：> 8 MB 预览走 Tauri asset protocol）
+
+- **回包分两种形状**：`media_reply(name, path, len)`（`bot_cmds.rs:275`）：`len <= MAX_MEDIA_BYTES`（`:269`，8 MiB）照旧 `{name, mime, bytes, base64}`；`len > MAX_MEDIA_BYTES` 只回 `{name, mime, bytes, assetPath}`，不读文件、不走 IPC。
+- **asset 协议怎么开**：`rust/apps/desktop/Cargo.toml` 的 `tauri` 加 feature `protocol-asset`（tauri 2.13.1 该 feature 拉 `http-range 0.1.6`，`Cargo.lock` 新增一条）；`tauri.conf.json` 的 `app.security.assetProtocol = { enable: true, scope: ["$APPDATA/workspace/projects/*/artifacts/*"] }`。`$APPDATA` 在 tauri 2.13.1 就是 `app_data_dir()`，workspace root 是 `app_data_dir/workspace`（`bot_cmds.rs:39`），所以 scope 的路径是 `$APPDATA/workspace/projects/*/artifacts/*` —— §4.7 原稿的 `$APPDATA/com.musedesk.rust/projects/*/artifacts/*` 少了一层 `workspace` 且多写了一层应用目录名，会匹配不到真路径；`capabilities` 也不需要 `asset:default`（tauri 2.13.1 没有 `asset` 权限目录，核心协议不查 capability）。
+- **tauri-build 自己会拦配置**：`assetProtocol.enable` 与 `protocol-asset` feature 不一致时编译期报错（`enable: false` + feature 在 → "remove the `protocol-asset` feature"；feature 去掉 + `enable: true` → "add the `protocol-asset` feature"），所以两半不可能只改一半上线；`asset_protocol_config_covers_media_previews` 再把 scope 文案钉死。
+- **前端**：`const convertFileSrc = window.__TAURI__.core.convertFileSrc;`（`app.js` 顶部，`withGlobalTauri`）；`openVideoArtifact`（`:1828`）见 `media.assetPath` 就回收旧 blob（如有）并 `src = convertFileSrc(media.assetPath)`，不建 Blob URL（`wb.previewUrl` 保持 `null`）。
+- **范围**：scope 只放行 `projects/*/artifacts/*`；真壳里对 `C:\Windows\win.ini` 的 asset 请求回 403（`verify-shell/p839_shell.out`）。
+- 测试：desktop 26 → 28（`media_preview_switches_to_an_asset_path_above_eight_megabytes`、`asset_protocol_config_covers_media_previews`）；ui_smoke 331 → 336；对照 G1–G7（`verify-shell/p839_cf.py`；G1–G3 单测红、G5 / G6 smoke 红、G4 / G7 在 tauri-build 构建期就红）。

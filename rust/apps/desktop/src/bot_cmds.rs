@@ -260,36 +260,52 @@ pub fn project_artifact_text(
 }
 
 // ---------------------------------------------------------------------------
-// P8.36: binary artifacts for the <video> preview
+// P8.36: binary artifacts for the <video> preview (P8.39: > 8 MB via the asset protocol)
 // ---------------------------------------------------------------------------
 
-/// One binary artifact (mp4 / webm / mov / m4a) as base64 so the UI can play it from a Blob URL.
-/// Capped at 8 MB: a bigger clip is refused with a message rather than pushed through the IPC
-/// bridge in one piece.
+/// Artifacts up to this size come back inline as base64 (Blob URL); anything bigger is returned
+/// as an absolute `assetPath` that the page loads through the Tauri asset protocol
+/// (`app.security.assetProtocol.scope` in `tauri.conf.json` — one directory wildcard per project).
+const MAX_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
+
+/// P8.39: shape of the `project_artifact_media` reply. Up to `MAX_MEDIA_BYTES` the bytes travel in
+/// `base64` (`bytes` = what was read); above it only `assetPath` is present, so a 12.8 MB clip is
+/// never read into memory or pushed through the IPC bridge. Kept free of Tauri state so the
+/// boundary is unit-testable.
+fn media_reply(name: &str, path: &std::path::Path, len: u64) -> Result<serde_json::Value, String> {
+    let mime = musedesk_runtime::video::artifact_mime(name);
+    if len > MAX_MEDIA_BYTES {
+        return Ok(serde_json::json!({
+            "name": name,
+            "mime": mime,
+            "bytes": len,
+            "assetPath": path.to_string_lossy(),
+        }));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "name": name,
+        "mime": mime,
+        "bytes": bytes.len(),
+        "base64": musedesk_runtime::video::b64_encode(&bytes),
+    }))
+}
+
+/// One binary artifact (mp4 / webm / mov / m4a) for the `<video>` preview: base64 up to
+/// `MAX_MEDIA_BYTES`, otherwise an `assetPath` for `convertFileSrc` (P8.39 — the old hard cap used
+/// to refuse the 12.8 MB live clip with an `alert`).
 #[tauri::command]
 pub fn project_artifact_media(
     state: State<'_, AppState>,
     project_id: String,
     name: String,
 ) -> Result<serde_json::Value, String> {
-    const MAX_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
     let store = workspace(&state);
     let path = store
         .artifact_path(&project_id, &name)
         .ok_or_else(|| format!("artifact not found: {name}"))?;
     let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-    if len > MAX_MEDIA_BYTES {
-        return Err(format!(
-            "artifact {name} is {len} bytes; the preview bridge caps at {MAX_MEDIA_BYTES} bytes"
-        ));
-    }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "name": name,
-        "mime": musedesk_runtime::video::artifact_mime(&name),
-        "bytes": bytes.len(),
-        "base64": musedesk_runtime::video::b64_encode(&bytes),
-    }))
+    media_reply(&name, &path, len)
 }
 
 // ---------------------------------------------------------------------------
@@ -1958,6 +1974,66 @@ mod tests {
         )).unwrap();
         let i_timeout = src.find(concat!("if candidate.is_empty() {\n        let mut suffix = String::new();")).unwrap();
         assert!(i_tail_set < i_restore && i_restore < i_timeout, "the restore sits right before the timeout branch");
+    }
+
+    #[test]
+    fn media_preview_switches_to_an_asset_path_above_eight_megabytes() {
+        // P8.39: <= 8 MB stays inline base64 (Blob URL), > 8 MB is handed out as an absolute
+        // path for convertFileSrc — the 12.8 MB live clip used to be refused here.
+        let dir = std::env::temp_dir().join(format!("musedesk-media-reply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small = dir.join("v-vt-1-1.mp4");
+        std::fs::write(&small, b"mp4").unwrap();
+        let len = std::fs::metadata(&small).unwrap().len();
+        let small_reply = media_reply("v-vt-1-1.mp4", &small, len).unwrap();
+        assert_eq!(small_reply["mime"], "video/mp4");
+        assert_eq!(small_reply["bytes"], 3);
+        assert_eq!(small_reply["base64"].as_str().map(|s| s.is_empty()), Some(false));
+        assert!(small_reply.get("assetPath").is_none(), "a small clip must not need the asset protocol");
+
+        // exactly at the cap is still inline; only one byte over switches to the asset path
+        let at_cap = media_reply("v-vt-1-1.mp4", &small, MAX_MEDIA_BYTES).unwrap();
+        assert!(at_cap.get("base64").is_some() && at_cap.get("assetPath").is_none());
+
+        let big = dir.join("v-vt-2-1.mp4");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_MEDIA_BYTES + 1).unwrap();
+        drop(f);
+        let big_len = std::fs::metadata(&big).unwrap().len();
+        let big_reply = media_reply("v-vt-2-1.mp4", &big, big_len).unwrap();
+        assert_eq!(big_reply["name"], "v-vt-2-1.mp4");
+        assert_eq!(big_reply["mime"], "video/mp4");
+        assert_eq!(big_reply["bytes"], MAX_MEDIA_BYTES + 1);
+        assert_eq!(big_reply["assetPath"], big.to_string_lossy().as_ref());
+        assert!(
+            big_reply.get("base64").is_none(),
+            "a clip above the cap must not be read into base64 / IPC"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_protocol_config_covers_media_previews() {
+        // P8.39: the asset protocol only serves files inside the configured scope, so both halves
+        // are pinned: the tauri `protocol-asset` feature (Cargo.toml) and the scope that lets the
+        // webview read `<app data>/workspace/projects/<id>/artifacts/<name>`.
+        let cargo = include_str!("../Cargo.toml");
+        assert!(
+            cargo.contains("\"protocol-asset\""),
+            "tauri needs the `protocol-asset` feature or the `asset` scheme is never registered"
+        );
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let asset = &conf["app"]["security"]["assetProtocol"];
+        assert_eq!(asset["enable"], true);
+        assert_eq!(
+            asset["scope"],
+            serde_json::json!(["$APPDATA/workspace/projects/*/artifacts/*"]),
+            "the scope must cover the workspace artifacts directory and nothing wider"
+        );
     }
 
 }

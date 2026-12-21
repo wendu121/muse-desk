@@ -9,7 +9,9 @@ description = "MuseDesk Tauri 2 shell (P1): frameless main window + isolated per
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# `protocol-asset` registers the `asset` custom protocol on every webview (P8.39): artifacts
+# above `MAX_MEDIA_BYTES` are previewed through `convertFileSrc(assetPath)` instead of base64.
+tauri = { version = "2", features = ["protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 musedesk-core = { path = "../../crates/musedesk-core" }

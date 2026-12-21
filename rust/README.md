@@ -1759,6 +1759,40 @@ never changed. Not observed this round: `CloseLightbox` /
 timeout on the real site, and the full success path on the live site (still only the rev56 116 s
 run). `VERIFICATION.md` round 43.
 
+Forty-fourth pass (P8.39 — > 8 MB preview through the Tauri asset protocol).
+`project_artifact_media` no longer errors above 8 MiB: `media_reply(name, path, len)`
+(`bot_cmds.rs:275`) keeps the `{name, mime, bytes, base64}` reply up to `MAX_MEDIA_BYTES`
+(`:269`, 8 MiB) and returns `{name, mime, bytes, assetPath}` above it without reading the file;
+the page (`app.js:1828` `openVideoArtifact`) turns `assetPath` into `convertFileSrc(assetPath)`
+(`http://asset.localhost/<percent-encoded path>` on Windows) and creates no Blob URL
+(`wb.previewUrl` stays `null`). The asset scheme is enabled by the `tauri` `protocol-asset`
+feature (`apps/desktop/Cargo.toml`; pulls `http-range 0.1.6`, new in `Cargo.lock`) plus
+`app.security.assetProtocol = { enable: true, scope: ["$APPDATA/workspace/projects/*/artifacts/*"] }`
+in `tauri.conf.json` — `$APPDATA` is `app_data_dir()` and the store root is `app_data_dir/workspace`,
+so the design doc's `$APPDATA/com.musedesk.rust/projects/...` path and the `asset:default`
+capability do not apply (tauri 2.13.1 has no asset permission; core protocols ignore capabilities).
+tauri-build rejects a half-changed config at compile time (enable false + feature on, or feature off
++ enable true). Tests: desktop 26 → 28 (`media_preview_switches_to_an_asset_path_above_eight_megabytes`,
+`asset_protocol_config_covers_media_previews`); ui_smoke 331 → 336 (fake `convertFileSrc` +
+big-media handler + 5 P8.39 assertions); `cargo test --offline --workspace` green at
+`0 / 35 / 28 / 6 / 23 / 13 / 4 / 26 / 13 / 32 / 18 / 13`. Control experiments (`verify-shell/p839_cf.py`,
+backups under `verify-shell/*.p839.bak`, restored identical): G1 (old hard cap) / G2 (old scope path) /
+G3 (`>` → `>=`) red the unit tests; G5 (ignore assetPath) / G6 (raw path as src) red ui_smoke
+(335 passed / 1 failed); G4 (drop the feature) / G7 (`enable: false`) fail in tauri-build before the
+tests run. Real shell (rebuilt `dist/MuseDesk/MuseDesk.exe`, 8,502,272 B sha256 `95117b2b630ff576…`,
+main CDP port 57023, `verify-shell/p839_asset_shell.mjs` → `verify-shell/p839_shell.out`): a synthetic
+13,400,000 B `v-big-1.mp4` in a throwaway project opened through `selectProject` + `openArtifact`;
+`<video src>` = `http://asset.localhost/C%3A%5C...%5Cartifacts%5Cv-big-1.mp4`, `wb.previewUrl === null`;
+in-page `fetch(src)` → 200, `content-type: video/mp4`, `content-length: 13400000`, 13,400,000 bytes;
+`fetch(src, {Range: "bytes=0-99"})` → 206 `bytes 0-99/13400000`, 100 bytes; `<video>` itself sent
+`Range: bytes=0-` and got 206 `bytes 0-1023999/13400000` (tauri's 1000 KiB chunk);
+`convertFileSrc("C:\\Windows\\win.ini")` → 403; closing the preview cleared `src` and left
+`previewUrl` null. Decode was not exercised (`readyState: 0`, `videoError: 4` — the test file is a
+zero-padded fake mp4 and this machine has no real > 8 MB clip / ffmpeg). The launched shell was killed,
+`accounts.json` restored byte-for-byte (902 B sha256 `6d7fcd6c4528783c…`), the throwaway project
+deleted. dist: exe 8,342,016 → 8,502,272 B, README.txt 2,193 B, zip 2,721,139 B
+sha256 `41d03985b801b137…`. Docs: `DESIGN-video.md` §4.7 / §10 / §14, `VERIFICATION.md` round 44.
+
 ### Next (P7+)
 
 - Real muse.ai accounts `muse-A` (wendy) / `muse-B` (haha) are logged in the shell; the real-site
