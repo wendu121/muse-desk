@@ -200,11 +200,13 @@ pub(crate) async fn inject_message(win: &WebviewWindow, text: &str, auto_send: b
     true
 }
 
-/// How long `open_new_side_chat` waits before re-checking when the side-chats panel is visible but
-/// the 「新旁聊」 entry has not rendered yet (`NEW_SIDE_CHAT_SCRIPT` -> `'pending'`).
-const SIDE_CHAT_PENDING_MS: u64 = 200;
-/// Attempt budget of `open_new_side_chat`: trigger click + settle, then a few `'pending'` waits.
-const SIDE_CHAT_MAX_ATTEMPTS: usize = 5;
+/// Total budget for the side-chats panel content to show a clickable entry once the panel is
+/// open — Electron's `SIDE_CHAT_PANEL_WAIT_MS` in `clickPanelNewSideChat` (follow-up #4).
+/// The live site renders the panel asynchronously, so the old fixed 5 x 200 ms attempt loop gave
+/// up while the 「新旁聊」 entry (or the legacy compose button) was still painting.
+const SIDE_CHAT_PANEL_WAIT_MS: u64 = 2_000;
+/// Step between panel content polls — Electron's `SIDE_CHAT_POLL_MS`.
+const SIDE_CHAT_POLL_MS: u64 = 150;
 
 /// True when the account webview already shows an assistant reply — Electron's
 /// `extractLastAssistantReply(wc, 400)` in `clickNewSideChat` (any eval error counts as "no reply").
@@ -224,8 +226,12 @@ async fn has_reply(win: &WebviewWindow) -> bool {
 /// the script alone would answer `'none'` and the old code reported failure.
 ///
 /// Otherwise `NEW_SIDE_CHAT_SCRIPT` returns `compose` (done), `trigger` (panel just opened — wait
-/// `SIDE_CHAT_SETTLE_MS` and retry), `pending` (panel visible, entry not rendered yet — wait
-/// `SIDE_CHAT_PENDING_MS` and retry, the panel stays open) or `none` (no entry point on this page).
+/// `SIDE_CHAT_SETTLE_MS` and retry), `pending` (panel visible, entry not rendered yet — poll every
+/// `SIDE_CHAT_POLL_MS` until `SIDE_CHAT_PANEL_WAIT_MS` runs out, the panel stays open) or `none`
+/// (no entry point on this page).
+///
+/// The panel poll mirrors Electron's `clickPanelNewSideChat` (follow-up #4): one trigger click at
+/// most, then a 2 s deadline at 150 ms steps instead of a fixed number of attempts.
 pub(crate) async fn open_new_side_chat(win: &WebviewWindow) -> bool {
     if matches!(
         eval_value(win, IS_EMPTY_NEW_SIDE_CHAT_SCRIPT, 3_000).await,
@@ -234,19 +240,37 @@ pub(crate) async fn open_new_side_chat(win: &WebviewWindow) -> bool {
     {
         return true;
     }
-    for _ in 0..SIDE_CHAT_MAX_ATTEMPTS {
+    let mut clicked_trigger = false;
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
         match eval_value(win, NEW_SIDE_CHAT_SCRIPT, 3_000).await {
             Ok(Value::String(s)) if s == "compose" => return true,
             Ok(Value::String(s)) if s == "trigger" => {
+                // Electron clicks the switcher once and then only polls the panel; a second
+                // `'trigger'` means the panel closed again, so give up instead of toggling it.
+                if clicked_trigger {
+                    return false;
+                }
+                clicked_trigger = true;
                 tokio::time::sleep(Duration::from_millis(SIDE_CHAT_SETTLE_MS)).await;
+                deadline = Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(SIDE_CHAT_PANEL_WAIT_MS),
+                );
             }
             Ok(Value::String(s)) if s == "pending" => {
-                tokio::time::sleep(Duration::from_millis(SIDE_CHAT_PENDING_MS)).await;
+                let due = *deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(SIDE_CHAT_PANEL_WAIT_MS)
+                });
+                if tokio::time::Instant::now() >= due {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(SIDE_CHAT_POLL_MS)).await;
             }
             _ => return false,
         }
     }
-    false
 }
 
 // ---------------------------------------------------------------------------
@@ -536,10 +560,12 @@ mod tests {
         // 2026-12-22 live DOM: /thread/new is an empty new side chat (新旁聊 header, no trigger /
         // panel / compose left), so open_new_side_chat must answer true from Electron's guard
         // before the script loop; a visible panel whose entry has not rendered returns 'pending'
-        // and is retried after SIDE_CHAT_PENDING_MS (clicking the trigger again would close it).
-        assert_eq!(SIDE_CHAT_PENDING_MS, 200);
-        assert_eq!(SIDE_CHAT_MAX_ATTEMPTS, 5);
+        // and is polled until the deadline (Electron's clickPanelNewSideChat, follow-up #4:
+        // 2 s budget / 150 ms step, at most one trigger click) instead of a fixed attempt count.
+        assert_eq!(SIDE_CHAT_PANEL_WAIT_MS, 2_000);
+        assert_eq!(SIDE_CHAT_POLL_MS, 150);
         let src = include_str!("theater_cmds.rs");
+        assert!(!src.contains(concat!("SIDE_CHAT_MAX_", "ATTEMPTS")));
         let i_fn = src
             .find(concat!("pub(crate) async fn open_new_side_", "chat(win: &WebviewWindow) -> bool {"))
             .unwrap();
@@ -548,7 +574,9 @@ mod tests {
             .find(concat!("eval_value(win, IS_EMPTY_NEW_SIDE_", "CHAT_SCRIPT, 3_000)"))
             .unwrap();
         let i_reply = body.find(concat!("!has_reply(win).", "await")).unwrap();
-        let i_loop = body.find(concat!("for _ in 0..SIDE_CHAT_", "MAX_ATTEMPTS {")).unwrap();
+        let i_loop = body
+            .find(concat!("loop ", "{"))
+            .expect("poll loop");
         let i_compose = body
             .find(concat!("Ok(Value::String(s)) if s == \"compose\" => return ", "true,"))
             .unwrap();
@@ -558,7 +586,12 @@ mod tests {
         let i_pending = body
             .find(concat!("Ok(Value::String(s)) if s == \"pending\" => ", "{"))
             .unwrap();
-        let i_pending_sleep = body.find(concat!("SIDE_CHAT_PENDING_", "MS)).await;")).unwrap();
+        let i_deadline = body
+            .find(concat!("if tokio::time::Instant::now() >= ", "due {"))
+            .expect("pending branch checks the deadline");
+        let i_poll = body
+            .find(concat!("SIDE_CHAT_POLL_", "MS)).await;"))
+            .expect("poll step");
         let i_none = body.find(concat!("_ => return ", "false,")).unwrap();
         assert!(
             i_empty < i_reply
@@ -566,11 +599,33 @@ mod tests {
                 && i_loop < i_compose
                 && i_compose < i_trigger
                 && i_trigger < i_pending
-                && i_pending < i_pending_sleep
-                && i_pending_sleep < i_none,
-            "empty-header guard -> loop -> compose -> trigger -> pending -> none"
+                && i_pending < i_deadline
+                && i_deadline < i_poll
+                && i_poll < i_none,
+            "empty-header guard -> loop -> compose -> trigger -> pending -> deadline -> poll -> none"
         );
         assert!(body[..i_loop].contains(concat!("Ok(Value::Bool(", "true))")));
+        // one trigger click at most, then the settle and the 2 s deadline (Electron: 380 ms
+        // settle, then clickPanelNewSideChat's deadline)
+        let i_once = body
+            .find(concat!("if clicked_trigger ", "{"))
+            .expect("one trigger click guard");
+        let i_set = body
+            .find(concat!("clicked_trigger = ", "true;"))
+            .expect("clicked_trigger flag set");
+        let i_settle = body.find(concat!("SIDE_CHAT_SETTLE_", "MS)).await;")).unwrap();
+        let i_wait = body
+            .find(concat!("SIDE_CHAT_PANEL_", "WAIT_MS),"))
+            .expect("deadline set after the trigger settle");
+        assert!(
+            i_trigger < i_once
+                && i_once < i_set
+                && i_set < i_settle
+                && i_settle < i_wait
+                && i_wait < i_pending,
+            "trigger: clicked_trigger guard -> set -> settle -> deadline -> pending"
+        );
+        assert!(body[i_once..i_set].contains(concat!("return ", "false;")));
         let i_helper = src
             .find(concat!("async fn has_reply(win: &WebviewWindow) -> ", "bool {"))
             .unwrap();

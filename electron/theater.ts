@@ -12,7 +12,7 @@ function buildExtractLastReplyScript(maxLength: number): string {
     // hidden (new side chat opened) Tier 2 used to pick it as the reply; the chip sits in the
     // panel's pointer-events-none top overlay while real bubbles (checked on muse-B) have no
     // such ancestor.
-    const HEADER_CHIP_RE = /^(?:[^\\n]{1,40}\\n)?(空闲中|在线|离线|输入中|正在输入|思考中)$/;
+    const HEADER_CHIP_RE = /^(?:[^\\n]{1,40}\\n)?(空闲中|在线|离线|输入中|正在输入|思考中|正在预热)$/;
 
     const isVisible = (el) => {
       if (!el) return false;

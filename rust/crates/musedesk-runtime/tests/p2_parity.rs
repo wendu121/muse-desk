@@ -49,6 +49,11 @@ fn theater_scripts_keep_electron_selectors() {
     assert!(EXTRACT_LAST_REPLY_TEMPLATE.contains(r"\d{1,2}:\d{2}"));
     assert!(!EXTRACT_LAST_REPLY_TEMPLATE.contains(r"\\d"));
     assert!(EXTRACT_CONVERSATION_TEMPLATE.contains("hatch-chat-groupable-bubble"));
+    // 2026-12-22 live /thread/new (muse-B, Rust shell, follow-up #5): a freshly loaded empty side
+    // chat shows the participant chip with the 「正在预热」 warm-up hint ("haha\n正在预热"). Without
+    // it in HEADER_CHIP_RE the tier-2 extractor returned that chip as an assistant reply, so
+    // open_new_side_chat's !has_reply guard answered false on the very page it exists to accept.
+    assert!(EXTRACT_LAST_REPLY_TEMPLATE.contains("正在预热"));
     // P8.26: the chrome-error probe only looks at Chromium's error document, and identifies it
     // by its own timeOrigin so a reload in flight is not mistaken for a new error page
     assert!(ERROR_PAGE_ORIGIN_SCRIPT.contains("location.protocol === 'chrome-error:'"));
@@ -116,8 +121,9 @@ fn extract_last_reply_script_clamps_and_substitutes() {
     assert!(s.contains("'```' + lang + '\\n' + body + '\\n```'"));
     assert!(s.contains("text.slice(0, at) + fenced + text.slice(origAt + needle.length)"));
     assert_eq!(s.matches("withFences(").count(), 3); // tier 1 (2 returns) + tier 2 return
-    // side-chat panel header chip ("wendy", "wendy\n空闲中") must not be taken as the reply
-    assert!(s.contains("const HEADER_CHIP_RE = /^(?:[^\\n]{1,40}\\n)?(空闲中|在线|离线|输入中|正在输入|思考中)$/;"));
+    // side-chat panel header chip ("wendy", "wendy\n空闲中", "haha\n正在预热") must not be taken as
+    // the reply — the last one is the live /thread/new warm-up hint (follow-up #5)
+    assert!(s.contains("const HEADER_CHIP_RE = /^(?:[^\\n]{1,40}\\n)?(空闲中|在线|离线|输入中|正在输入|思考中|正在预热)$/;"));
     assert_eq!(s.matches("HEADER_CHIP_RE.test(text)").count(), 1); // tier 2 only
     assert!(s.contains(r#"el.closest('[class*="pointer-events-none"]')"#));
     assert_eq!(s.matches("el.closest('[class*=\"pointer-events-none\"]') &&").count(), 1); // both T2 skips are scoped
