@@ -3034,8 +3034,17 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 复审 NOTE（不改，写进下方已知缺口）：成功的 4 s 轮询会把发送 / 导出失败的红横幅一并清掉（`hadError` 含 `actionErr`）；`chatSend` / `chatFill` 在 `await theater_wait_composer` 之前取的 `acc.id` 没有 `sameBinding()` 守卫。
 - 重测：`verify-shell/rev67_smoke4.out` **432 passed, 0 failed, 432 total**（`chat:` 66 条）；`verify-shell/rev67_cf_run3.out` 18 条全 rc=1、预期断言命中、`restored identical: True be52efb70838db9c`；`node --check app.js` / `ui_smoke.mjs` OK；最终哈希：`index.html` 38,726 B `4d6b2c3b41e33e57…`、`app.js` 110,107 B `be52efb70838db9c…`、`style.css` 41,737 B `e1223207ac85bb4a…`、`ui_smoke.mjs` 163,611 B `e48d6d995ac40e64…`、`main.rs` 27,677 B `e0de2efe736c4c43…`。
 
+**真壳验收（WebView2，dist 生产包）**：
+- 环境：`dist/MuseDesk/MuseDesk.exe` 8,587,776 B `e8403c34a7672186…`（rev67 release）；`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9444 --no-sandbox"` 起壳（`verify-shell/run_rev67_launch.sh`，background 任务）；CDP 接 `http://tauri.localhost/` 主 webview，脚本 `verify-shell/rev67_real.mjs` → `verify-shell/rev67_real.out`（只读：不发送、不新建旁聊、不保存）。
+- 起壳前踩坑（留档）：上一轮 rev66 真壳验收留下的 dist 实例（PID 55860）仍占着 `%LOCALAPPDATA%\com.musedesk.rust\EBWebView`，新实例起不来 —— `Failed to setup app: runtime error: failed to create webview: WebView2 error: WindowsError(HRESULT(0x8007139F))`，rc=101（`verify-shell/rev67_real_launch.log`）；`taskkill /PID 55860` 优雅关闭无效 → `taskkill /F /PID 55860` 关掉这个残留 dist 实例 + 删 2 处 `DevToolsActivePort`（主 webview + `accounts/acct-1a28888b5ad-0`）后重启成功。D 盘 Electron 版的 5 个 `MuseDesk.exe` 全程未动。
+- 结果：**23 条断言 ALL PASS / rc=0**。`boot`：3 个 tab（`accounts,workbench,chat`）、`#chat` 静态隐藏、rail 10 按钮 / 资料栏 4 tab、侧栏 2 个真账号；点「聊天」→ 绑到当前 active 账号 `acct-1a28888b60a-1`（名称 `muse-B`）、资料栏「已连接」、`theater_extract_conversation` 真返回 `syncedAt=1797907199609` / `msgs=8` / `err=""`、8 条气泡；刷新后 `syncedAt 1797907199609 → 1797907201026`；search rail 计数「8 条」+ 聚焦 `chat-search` + 无命中「0 / 8」+ 空态 + Escape 清 query / 输入框；5 个 rail 子面板字数 tips 349 / notes 41 / tasks 71 / notify 33 / apps 84；资料栏 4 个 tab 的 `aria-selected` / `aria-labelledby` 跟随；menu 收起 / 恢复资料栏；composer 按钮可用（未点）；离开到工作台 `poll=null`，回来 rail 复位 `chat`、poll 重启、`已连接`、`err=""`。
+- 截图（真壳）：`verify-shell/shots-rev67/real_chat_default.png`（315,461 B）、`real_chat_tips.png`（245,657 B）、`real_chat_fingerprint.png`（303,835 B）、`real_chat_back.png`（308,980 B）。
+- `%APPDATA%\com.musedesk.rust` 前后对比：顶层文件 0 改 0 增 0 删（`accounts.json` 863 B `7d89500d9d4f46c3…`、`workspace/bots.json` 1,231 B `568cf18906e3…` 均原样）；只有 `accounts/*/EBWebView` 缓存变动（159 改 / 48 增）。
+- 关壳：`taskkill /PID 80612`（优雅，进程退出）。
+
 **未验证 / 已知缺口（P8.47）**：
-- 没在真壳（WebView2）里对真账号页面跑过 `theater_*`：smoke 用的是假后端，「隐藏的账号 WebView 里 `eval_with_callback` 能不能稳定跑」这一条没有实测。
+- 真壳里只验了只读路径（`theater_extract_conversation` 拿到 8 条真消息、刷新、轮询重启、rail / side / menu / Escape）；`theater_wait_composer` / `theater_inject_message`（发送、只填）/ `theater_new_side_chat` / 导出 在真壳里**没点过**（`rev67_real.mjs` 刻意只读，不向真账号发消息）；真壳里也没点账号卡片改绑（`show: false` 只在 smoke 的假后端断言过）。
+- 起真壳前要先确认没有残留的 dist 实例占着 `%LOCALAPPDATA%\com.musedesk.rust\EBWebView`（否则新实例 WebView2 `0x8007139F`，rc=101）。
 - 后台项目 / bot 步骤 / `broadcast_prompt` 走 `theater_cmds::activate_window` 仍会 `win.show() + set_focus()` → 跑起来时账号窗口会盖到聊天页签上（聊天页签不会自动再隐藏它）；要彻底解决得改 bot 运行时的窗口策略。
 - 深色主题没做（整包目前只有浅色 token；聊天页沿用共享 token，将来换主题会一起跟着变）。
 - 轮询固定 4 s，没有退避；出错后仍继续轮询（每次失败把 `chat.error` 刷成同一条）。
