@@ -4251,3 +4251,11 @@ NOTE（不改，写进已知缺口）：成功 4 s 轮询会清掉发送 / 导�
 - 第 1 轮 12 条 + NOTE 处置见 `VERIFICATION.md`「审议后修复（rev67 第 1 轮独立审议 12 条 + 1 NOTE）」逐条；第 2 轮 4 条 LOW 处置见同文件「审议后修复（rev67 第 2 轮独立复审：PASS_WITH_NOTES，4 条 LOW 全修）」。
 - 修复后重测：`rev67_smoke4.out` **432 passed, 0 failed, 432 total**（66 条 chat）；`rev67_cf_run3.out` 18 条全 rc=1、预期断言命中、`restored identical: True be52efb70838db9c`；截图重拍 5 张（尺寸与布局数字不变）；`cargo test --workspace --offline` 222/0；`cargo build --release --offline -p musedesk-desktop` 1m 18s → exe 8,587,776 B `e8403c34a7672186…`；`git diff --check` rc=0。
 - 最终落定哈希：`index.html` 38,726 B / 541 行 / LF / `4d6b2c3b41e33e57…`；`app.js` 110,107 B / 3,160 行 / LF / `be52efb70838db9c…`；`style.css` 41,737 B / 2,425 行 / LF / `e1223207ac85bb4a…`；`ui_smoke.mjs` 163,611 B / 2,418 行 / CRLF 0 bare LF / `e48d6d995ac40e64…`；`main.rs` 27,677 B / 745 行 / CRLF / `e0de2efe736c4c43…`；`VERIFICATION.md` 579,842 B / 3,046 行 / CRLF 0 bare LF；`rust/README.md` 213,872 B / 2,062 行 / CRLF 0 bare LF / `7c92616f773ced76…`。
+
+
+## rev67 follow-up：真壳写路径验收（只填 / 发送 / 新旁聊 / 导出）文档回填审议
+
+- 审议者：独立只读 sub-agent `reviewer-rev67w`（第 1 轮 + 第 2 轮增量复核）；全文留档 `verify-shell/rev67w_review.md`
+- 对象：工作区 2 个纯文档文件（HEAD `01a7bc6`，无代码改动 → 免对照实验）：`VERIFICATION.md` 590,441 B / 3,069 行 / CRLF 0 bare LF / sha256 `984b8251eda0013b…`；`rust/README.md` 218,509 B / 2,062 行 / CRLF 0 bare LF / sha256 `b9946fddc57480ad…`
+- 第 1 轮结论：**VERDICT: REVISIONS_REQUIRED**（6 中 / 4 低：真站 DOM 坐标 / 面板文本 / `composeAll=0` 无落盘证据、`_tmp_focus.mjs` 的 before false 无落盘、`面板开→关→开` 未观察、`25 s 窗口` 措辞过头、`NEW_SIDE_CHAT_SCRIPT` 与生成器归因错且漏 `IS_EMPTY_NEW_SIDE_CHAT_SCRIPT`、rc / PID 无落盘产物、顶层 diff 措辞、rev-1 断言属推断、前台假设、README 陈旧 `Not verified` 句）
+- 第 2 轮结论：**VERDICT: PASS**（10 条全修，无新无依据 / 矛盾说法；2 条非阻断小注：`taskkill` rc 与收尾 `tasklist` 属 console-only 观察；`_tmp_focus.mjs` before false 仍叙述但已标未落盘、不作证据）
