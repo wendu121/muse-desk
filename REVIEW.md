@@ -4277,3 +4277,15 @@ NOTE（不改，写进已知缺口）：成功 4 s 轮询会清掉发送 / 导�
 - 其他证据：`rev67w3_cargo_test.out`（224 passed / 0 failed，`7293c7f5a5ff8ee2…`）、`rev67w3_smoke.out`（433 passed，`30dc212a8585c3f4…`）、`rev67w3_electron_entry_test.mjs/.out`（13 条 ALL PASS）、`rev67w3_build.log`（`980193b1b82b976a…`）→ exe 8,600,064 B `77a75457…`、`rev67w3_dist.out`（zip 53,896,884 B `75fba20d…`）、`rev67w3_verify.out`（真壳 12 条 ALL PASS，`0626c552d97e4ff0…`）、`rev67w3_close.out`、`rev67w3_post.out`、`rev67w3_tasklist_after.out`、截图 `shots-rev67/real_write_newside_guard_ok.png` 54,061 B
 - 第 1 轮结论：**VERDICT: PASS**（无阻断项；7 条非阻断 LOW：build rc/elapsed 未落盘、tasklist 无落盘、假 DOM 的 BUTTON 外框为合成坐标、缺口末条漏「新旁聊」、smoke 断言约 2–3% 偶发窗口、`has_reply` trim 差异、CF4/CF5 属整文件回退）
 - 第 2 轮结论：**VERDICT: PASS**（7 条 LOW 已改入文档；新增 `rev67w3_tasklist_after.out` 61 B `30ef4b0ff3e08a68…`；代码哈希未变；仍留 2 条非阻断小注：tasklist 文件是两行摘要而非原始输出、README 的 `rc=0` 未带 caveat）
+
+## rev67 follow-up #4：Electron `clickNewSideChat` 真站修复审议（暂存 Electron 40.9.3 app）
+
+- 审议者：独立只读 sub-agent `rev67w4-reviewer`（3 轮：第 1 轮全文审议 PASS + 第 2 轮文档增量复核 FAIL 1 条 + 第 3 轮归因修正复核 PASS）；全文留档 `verify-shell/rev67w4_review.md`（首行 `VERDICT: PASS` + 独立审议标记）
+- 对象（HEAD `1812fc9` 之上 3 个文件）：`electron/theater.ts` 45,303 B `5a2f2a988f5d7f56…`（`SIDE_CHAT_PANEL_WAIT_MS` / `SIDE_CHAT_POLL_MS` / `SIDE_CHAT_PANEL_VISIBLE_SCRIPT` / `isSideChatPanelOpen` / `clickPanelNewSideChat` + 重写 `clickNewSideChat` 尾部）；`VERIFICATION.md` 613,123 B / CRLF 0 lone-LF / `045429cbbb4ede42…`；`rust/README.md` 227,091 B `6074d1b94b81f09a…`
+- 真站验证（暂存 app，非正式构建）：`rev67w4_run1.out`（12:25:39，4×150 ms 版，ALL PASS，dtA 1259 / 970 ms）、`rev67w4_run2.out`（12:26:43，中间版，5 FAILED：admin A 2,417 ms 命中「主聊天 / 旁聊」切换面板、D 99 ms 立即 false）、`rev67w4_run3.out`（12:28:29，最终版 ALL PASS）、`rev67w4_run4.out`（12:29:14，最终版 1 FAILED：admin B 守卫读异步头部瞬时未命中，页面仍 `/thread/new` 0 气泡）；bundle 12:27:45 重建为最终版，独立 esbuild 重打只差 13 B 路径注释
+- 测试 / 对照实验：`rev67w3_electron_entry_test.mjs` 8,995 B `1878131c0ffd2352…` 静态段重写为 16 条 → `rev67w4_electron_entry_test.out` 1,227 B `98502c336c87dd0d…`（`RESULT ALL PASS 16 passed 0 failed`）；`rev67w4_cf.py` → `rev67w4_cf.out` CF1（整文件回 HEAD）/ CF2（前置判断挪到 trigger 之后）/ CF3（删 compose 检查）/ CF4（2000→600 ms）全 `named_fail=True restored_identical=True`，还原后 45,303 B `5a2f2a988f5d7f56`
+- 其他证据：`rev67w4_check.out`（strip-types rc=0，0 B）、`rev67w4_post.out`（真实 `%APPDATA%/muse-desk` 13,278 文件 627,997,122 B identical；无 electron.exe 残留）、截图 `shots-rev67/electron_newside_{admin_huan1,dwen_haha}_{a_trigger_path,c_panel_open_path,d_wide}.png`
+- 第 1 轮结论：**VERDICT: PASS**（无阻塞；3 条文档层 LOW：漏记 `rev67w4_run2.out`、README 仍留 `is source-only …` 与 #4 句矛盾、469 文件计数无 `.out` 落盘）
+- 第 2 轮结论：**VERDICT: FAIL**（1 条：run2 版本归因「重写前 4×150 ms 版」与 2,417 ms / dwen D 111 ms 矛盾；①②④ 与 CRLF 通过）
+- 第 3 轮结论：**VERDICT: PASS**（run2 归因改为「中间版：2 s deadline 只轮询入口 + 前置判断只看入口」，run1 归为 4×150 ms 版当次全过、run3/run4 为最终版，与 run1–run4.out / probe2.out 一致；另按第 3 轮非阻塞措辞把「三次成功运行」改为「三次运行（run1 / run3 全过，run4 为 1 FAILED）」并标注中间版为推断）
+- 仍保留的诚实缺口：未重打包 Electron 正式构建（仓库无 node_modules）；宽布局头部是角色 chip 故 `IS_EMPTY_NEW_SIDE_CHAT_SCRIPT` 在宽布局恒为 false；run4 的 B 步守卫瞬时命中失败；`electron/theater.ts` 注释仍写 `comes in two shapes`（未改）

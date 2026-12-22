@@ -1033,6 +1033,50 @@ async function getNewSideChatEntryCenter(wc: WebContents): Promise<{ x: number; 
   }
 }
 
+// rev67 follow-up #4 (Electron 40.9.3, live muse.ai): the side-chats panel content renders
+// asynchronously and comes in two shapes — the thread-list view (legacy `hatch-chat-compose`
+// button) or the empty state (the 「新旁聊」 entry). Poll for either for up to 2 s and click
+// whichever becomes clickable first.
+const SIDE_CHAT_PANEL_WAIT_MS = 2000;
+const SIDE_CHAT_POLL_MS = 150;
+
+const SIDE_CHAT_PANEL_VISIBLE_SCRIPT = `(() => {
+  const el = document.querySelector('[data-testid="hatch-side-chats-panel-content"]');
+  if (!el) return false;
+  const st = window.getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+})()`;
+
+async function isSideChatPanelOpen(wc: WebContents): Promise<boolean> {
+  if (wc.isDestroyed()) return false;
+  try {
+    return Boolean(await wc.executeJavaScript(SIDE_CHAT_PANEL_VISIBLE_SCRIPT, true));
+  } catch {
+    return false;
+  }
+}
+
+async function clickPanelNewSideChat(wc: WebContents): Promise<boolean> {
+  const deadline = Date.now() + SIDE_CHAT_PANEL_WAIT_MS;
+  for (;;) {
+    if (wc.isDestroyed()) return false;
+    const compose = await getClickableCenter(wc, '[data-testid="hatch-chat-compose"]');
+    if (compose) {
+      await sendRealClick(wc, compose.x, compose.y);
+      return true;
+    }
+    const entry = await getNewSideChatEntryCenter(wc);
+    if (entry) {
+      await sendRealClick(wc, entry.x, entry.y);
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, SIDE_CHAT_POLL_MS));
+  }
+}
+
 export async function clickNewSideChat(wc: WebContents): Promise<boolean> {
   if (wc.isDestroyed()) return false;
   try {
@@ -1050,12 +1094,11 @@ export async function clickNewSideChat(wc: WebContents): Promise<boolean> {
       if (!existing) return true;
     }
 
-    // Panel already open (e.g. the user left it open): click the 「新旁聊」 entry straight away
-    // instead of clicking the trigger again (which would close the panel).
-    const openEntry = await getNewSideChatEntryCenter(wc);
-    if (openEntry) {
-      await sendRealClick(wc, openEntry.x, openEntry.y);
-      return true;
+    // Panel already open (e.g. the user left it open, or the wide layout docks it): click the
+    // compose button / 「新旁聊」 entry straight away instead of clicking the trigger again (which
+    // would close the panel). The panel is visible but its content may still be rendering.
+    if (await isSideChatPanelOpen(wc)) {
+      return await clickPanelNewSideChat(wc);
     }
 
     let trigger = await getClickableCenter(wc, '[data-testid="hatch-chat-switcher-trigger"]');
@@ -1076,25 +1119,7 @@ export async function clickNewSideChat(wc: WebContents): Promise<boolean> {
     await sendRealClick(wc, trigger.x, trigger.y);
     await new Promise((r) => setTimeout(r, 380));
     if (wc.isDestroyed()) return false;
-
-    const compose = await getClickableCenter(wc, '[data-testid="hatch-chat-compose"]');
-    if (compose) {
-      await sendRealClick(wc, compose.x, compose.y);
-      return true;
-    }
-    // 2026-12-22 live DOM: the trigger opens the side-chats panel; the 「新旁聊」 entry inside it
-    // renders asynchronously, so poll a few times for its centre (the panel stays open until the
-    // entry itself is clicked).
-    for (let i = 0; i < 4; i++) {
-      const entry = await getNewSideChatEntryCenter(wc);
-      if (entry) {
-        await sendRealClick(wc, entry.x, entry.y);
-        return true;
-      }
-      await new Promise((r) => setTimeout(r, 150));
-      if (wc.isDestroyed()) return false;
-    }
-    return false;
+    return await clickPanelNewSideChat(wc);
   } catch {
     return false;
   }
