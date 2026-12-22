@@ -98,6 +98,29 @@ fn new_side_chat_script_finds_the_panel_entry() {
         "panel entry / pending retry must run before the trigger branch"
     );
     assert!(trigger_at < none_at, "the trailing 'none' must come after the trigger branch");
+    // P8.47 follow-up #6 (2026-12-22 live DOM): the trigger sometimes opens the chat switcher
+    // (主聊天 / 旁聊 tabs) instead of the side-chats list, so the script clicks the 「旁聊」 tab
+    // and stays 'pending' — inside the panel branch and again before the trigger branch, so the
+    // caller's 2 s / 150 ms poll picks the list up instead of burning the budget on 'trigger'.
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("主聊天"));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("旁聊"));
+    let tab_helper_at = NEW_SIDE_CHAT_SCRIPT
+        .find("const clickSideTab = () => {")
+        .expect("switcher tab helper");
+    let tab_in_panel_at = NEW_SIDE_CHAT_SCRIPT
+        .find("clickSideTab();")
+        .expect("tab click inside the panel branch");
+    let tab_before_trigger_at = NEW_SIDE_CHAT_SCRIPT
+        .find("if (clickSideTab()) return 'pending';")
+        .expect("tab click before the trigger branch");
+    assert!(
+        tab_helper_at < tab_in_panel_at && tab_in_panel_at < pending_at,
+        "clickSideTab() must sit inside the panel branch before the pending return"
+    );
+    assert!(
+        pending_at < tab_before_trigger_at && tab_before_trigger_at < trigger_at,
+        "the document-wide tab click must sit between the panel branch and the trigger branch"
+    );
 }
 
 #[test]

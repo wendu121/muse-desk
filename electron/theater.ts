@@ -1037,8 +1037,52 @@ async function getNewSideChatEntryCenter(wc: WebContents): Promise<{ x: number; 
 // asynchronously and comes in two shapes — the thread-list view (legacy `hatch-chat-compose`
 // button) or the empty state (the 「新旁聊」 entry). Poll for either for up to 2 s and click
 // whichever becomes clickable first.
+// rev67 follow-up #6 (2026-12-22 live DOM): the trigger sometimes opens the chat switcher
+// (主聊天 / 旁聊 tabs) instead of the side-chats list, so neither shape exists until the
+// 「旁聊」 tab is clicked. That tab is only clicked when the 主聊天 tab is visible too, so a
+// thread literally named 「旁聊」 is never clicked.
 const SIDE_CHAT_PANEL_WAIT_MS = 2000;
 const SIDE_CHAT_POLL_MS = 150;
+
+const SIDE_CHAT_SWITCHER_TAB_SCRIPT = `(() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const tabs = [];
+  for (const el of document.querySelectorAll('button, [role="tab"], [role="button"]')) {
+    if (!isVisible(el)) continue;
+    const t = (el.innerText || '').trim();
+    if (t === '主聊天' || t === '旁聊' || t === 'Main chat' || t === 'Side chat') tabs.push([t, el]);
+  }
+  const hasMain = tabs.some(([t]) => t === '主聊天' || t === 'Main chat');
+  const tab = tabs.find(([t]) => t === '旁聊' || t === 'Side chat');
+  if (!hasMain || !tab) return null;
+  const r = tab[1].getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return null;
+  const topEl = document.elementFromPoint(cx, cy);
+  if (topEl && (tab[1].contains(topEl) || topEl.contains(tab[1]))) return { x: cx, y: cy };
+  return null;
+})()`;
+
+async function getSideChatSwitcherTabCenter(wc: WebContents): Promise<{ x: number; y: number } | null> {
+  if (wc.isDestroyed()) return null;
+  try {
+    return (await wc.executeJavaScript(SIDE_CHAT_SWITCHER_TAB_SCRIPT, true)) as {
+      x: number;
+      y: number;
+    } | null;
+  } catch {
+    return null;
+  }
+}
 
 const SIDE_CHAT_PANEL_VISIBLE_SCRIPT = `(() => {
   const el = document.querySelector('[data-testid="hatch-side-chats-panel-content"]');
@@ -1060,6 +1104,7 @@ async function isSideChatPanelOpen(wc: WebContents): Promise<boolean> {
 
 async function clickPanelNewSideChat(wc: WebContents): Promise<boolean> {
   const deadline = Date.now() + SIDE_CHAT_PANEL_WAIT_MS;
+  let tabClicked = false;
   for (;;) {
     if (wc.isDestroyed()) return false;
     const compose = await getClickableCenter(wc, '[data-testid="hatch-chat-compose"]');
@@ -1071,6 +1116,16 @@ async function clickPanelNewSideChat(wc: WebContents): Promise<boolean> {
     if (entry) {
       await sendRealClick(wc, entry.x, entry.y);
       return true;
+    }
+    // Switcher form: click the 「旁聊」 tab once, then give the list a poll cycle to render.
+    if (!tabClicked) {
+      const tab = await getSideChatSwitcherTabCenter(wc);
+      if (tab) {
+        tabClicked = true;
+        await sendRealClick(wc, tab.x, tab.y);
+        await new Promise((r) => setTimeout(r, SIDE_CHAT_POLL_MS));
+        continue;
+      }
     }
     if (Date.now() >= deadline) return false;
     await new Promise((r) => setTimeout(r, SIDE_CHAT_POLL_MS));

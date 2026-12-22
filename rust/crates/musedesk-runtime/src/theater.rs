@@ -23,6 +23,11 @@ include!("theater_scripts.rs");
 /// `SIDE_CHAT_PANEL_WAIT_MS` runs out — the panel is only closed by clicking the entry, so it
 /// must not click the trigger again), and `'none'` when there is no trigger at all (e.g.
 /// `/thread/new` or a non-chat page).
+///
+/// Follow-up #6 (2026-12-22 live DOM): the trigger sometimes opens the chat switcher (主聊天 /
+/// 旁聊 tabs) instead of the side-chats list, so neither the compose button nor the 「新旁聊」
+/// entry exists until the 「旁聊」 tab is clicked. `clickSideTab()` clicks it (a tab click is
+/// idempotent) and the script answers `'pending'` so the caller's 2 s poll picks the list up.
 pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
   const isVisible = (el) => {
     if (!el) return false;
@@ -30,6 +35,25 @@ pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
     if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
+  };
+  // Only fires when BOTH switcher tabs are visible, so a thread literally named 「旁聊」 in a
+  // side-chats list is never clicked; the list branch below returns 'compose' before this runs.
+  const clickSideTab = () => {
+    const tabs = [];
+    for (const el of document.querySelectorAll('button, [role="tab"], [role="button"]')) {
+      if (!isVisible(el)) continue;
+      const t = (el.innerText || '').trim();
+      if (t === '主聊天' || t === '旁聊' || t === 'Main chat' || t === 'Side chat') tabs.push([t, el]);
+    }
+    const hasMain = tabs.some(([t]) => t === '主聊天' || t === 'Main chat');
+    const tab = tabs.find(([t]) => t === '旁聊' || t === 'Side chat');
+    if (!hasMain || !tab) return false;
+    // One click per tab element (a re-rendered tab loses the marker and is clicked again).
+    if (!(tab[1].dataset && tab[1].dataset.museSideTab === '1')) {
+      if (tab[1].dataset) tab[1].dataset.museSideTab = '1';
+      tab[1].click();
+    }
+    return true;
   };
   const compose = document.querySelector('[data-testid="hatch-chat-compose"]');
   if (compose && isVisible(compose)) {
@@ -50,10 +74,13 @@ pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
       target.click();
       return 'compose';
     }
+    // Switcher form inside the panel: click 「旁聊」 and stay pending so the list can render.
+    clickSideTab();
     // Panel is open but the 「新旁聊」 entry has not rendered yet: stay in the panel and let the
     // caller retry instead of falling through to the trigger (which would close the panel).
     return 'pending';
   }
+  if (clickSideTab()) return 'pending';
   const trigger = document.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
   if (trigger && isVisible(trigger)) {
     trigger.click();
