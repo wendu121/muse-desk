@@ -38,12 +38,18 @@ pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
   };
   // Only fires when BOTH switcher tabs are visible, so a thread literally named 「旁聊」 in a
   // side-chats list is never clicked; the list branch below returns 'compose' before this runs.
+  // 2026-12-22 live side-chats panel (muse.ai): the 「主聊天」 row is a thread row
+  // (DIV[role="button"][data-testid="hatch-thread-row"]) and the 「旁聊」 section header is
+  // H3 > BUTTON — neither is a switcher tab, so skip both (see Electron SIDE_CHAT_SWITCHER_TAB_SCRIPT).
   const clickSideTab = () => {
     const tabs = [];
     for (const el of document.querySelectorAll('button, [role="tab"], [role="button"]')) {
       if (!isVisible(el)) continue;
       const t = (el.innerText || '').trim();
-      if (t === '主聊天' || t === '旁聊' || t === 'Main chat' || t === 'Side chat') tabs.push([t, el]);
+      if (t !== '主聊天' && t !== '旁聊' && t !== 'Main chat' && t !== 'Side chat') continue;
+      if (el.closest('[data-testid="hatch-thread-row"]')) continue;
+      if (el.closest('h1, h2, h3, h4, h5, h6')) continue;
+      tabs.push([t, el]);
     }
     const hasMain = tabs.some(([t]) => t === '主聊天' || t === 'Main chat');
     const tab = tabs.find(([t]) => t === '旁聊' || t === 'Side chat');

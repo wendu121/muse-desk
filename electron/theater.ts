@@ -1058,7 +1058,15 @@ const SIDE_CHAT_SWITCHER_TAB_SCRIPT = `(() => {
   for (const el of document.querySelectorAll('button, [role="tab"], [role="button"]')) {
     if (!isVisible(el)) continue;
     const t = (el.innerText || '').trim();
-    if (t === '主聊天' || t === '旁聊' || t === 'Main chat' || t === 'Side chat') tabs.push([t, el]);
+    if (t !== '主聊天' && t !== '旁聊' && t !== 'Main chat' && t !== 'Side chat') continue;
+    // 2026-12-22 live side-chats panel (muse.ai, Electron 40.9.3): the main chat is a thread
+    // row (DIV[role="button"][data-testid="hatch-thread-row"], innerText 「主聊天」) and the
+    // side-chat section header is H3 > BUTTON (innerText 「旁聊」). Neither is a switcher tab;
+    // skip both so the section header is not clicked while the panel still has no compose /
+    // entry (measured: clicking it expands the 旁聊 list, panelText gains another thread).
+    if (el.closest('[data-testid="hatch-thread-row"]')) continue;
+    if (el.closest('h1, h2, h3, h4, h5, h6')) continue;
+    tabs.push([t, el]);
   }
   const hasMain = tabs.some(([t]) => t === '主聊天' || t === 'Main chat');
   const tab = tabs.find(([t]) => t === '旁聊' || t === 'Side chat');

@@ -121,6 +121,12 @@ fn new_side_chat_script_finds_the_panel_entry() {
         pending_at < tab_before_trigger_at && tab_before_trigger_at < trigger_at,
         "the document-wide tab click must sit between the panel branch and the trigger branch"
     );
+    // rev67w7 (2026-12-22 live side-chats panel, Electron 40.9.3): the 「主聊天」 row is a thread
+    // row (DIV[role="button"][data-testid="hatch-thread-row"]) and the 「旁聊」 section header is
+    // H3 > BUTTON. Neither is a switcher tab, so clickSideTab must skip both (live: the header
+    // was clicked once when the panel had no compose / entry yet).
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains(r#"if (el.closest('[data-testid="hatch-thread-row"]')) continue;"#));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("if (el.closest('h1, h2, h3, h4, h5, h6')) continue;"));
 }
 
 #[test]
