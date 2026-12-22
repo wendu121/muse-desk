@@ -315,6 +315,10 @@ async fn activate_account(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    // P8.47: the chat tab binds an account without putting its webview on stage (the native
+    // chat window covers the stage there) -> `show: Some(false)` creates / positions the
+    // window only, so the page never flashes over the chat panel nor steals focus.
+    show: Option<bool>,
 ) -> Result<StateSnapshot, String> {
     let (account, stage, max_active, live_ids) = {
         let inner = state.inner.lock().map_err(|_| lock_err())?;
@@ -343,8 +347,10 @@ async fn activate_account(
     let win = ensure_account_window(&app, &state.app_data_dir, &account, stage)?;
     apply_rect(&win, screen_rect(&app, stage)?)?;
     hide_other_account_windows(&app, &id);
-    win.show().map_err(|e| e.to_string())?;
-    let _ = win.set_focus();
+    if show.unwrap_or(true) {
+        win.show().map_err(|e| e.to_string())?;
+        let _ = win.set_focus();
+    }
 
     let (snap, victims) = {
         let mut inner = state.inner.lock().map_err(|_| lock_err())?;

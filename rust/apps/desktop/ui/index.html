@@ -23,6 +23,7 @@
         <div class="tabs">
           <button class="tab active" data-tab="accounts">账号</button>
           <button class="tab" data-tab="workbench">工作台</button>
+          <button class="tab" data-tab="chat">聊天</button>
         </div>
 
         <!-- ---------------- accounts pane ---------------- -->
@@ -423,6 +424,112 @@
             </div>
             <pre id="wb-preview-text"></pre>
           </div>
+        </section>
+
+        <!-- ---------------- P8.47 chat window: rail + stream + composer + profile side ---------------- -->
+        <section id="chat" class="chat hidden" aria-label="聊天窗口">
+          <nav id="chat-rail" class="chat-rail" aria-label="聊天工具栏">
+            <button class="rail-btn active" data-rail="chat" title="对话：账号页面里最近的消息" aria-label="对话" aria-pressed="true">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5h12a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H9.5L6 16v-2.5H4a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"/></svg>
+            </button>
+            <button class="rail-btn" data-rail="search" title="搜索当前对话" aria-label="搜索" aria-pressed="false">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="4.8"/><path d="M12.6 12.6L16.2 16.2"/></svg>
+            </button>
+            <button class="rail-btn" data-rail="notes" title="记录：账号备注 / 分组 / 网址" aria-label="记录" aria-pressed="false">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.5h6.4L15 7v9.5H5z"/><path d="M8 10h4M8 12.6h4"/></svg>
+            </button>
+            <button class="rail-btn" data-rail="tips" title="小贴士：这个聊天页怎么用" aria-label="小贴士" aria-pressed="false">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5a4.5 4.5 0 0 0-2.7 8.1V13h5.4v-1.4A4.5 4.5 0 0 0 10 3.5z"/><path d="M8.3 15.5h3.4"/></svg>
+            </button>
+            <button class="rail-btn" data-rail="tasks" title="预定任务：项目列表" aria-label="预定任务" aria-pressed="false">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="12" height="12" rx="2"/><path d="M7 10l2 2 4-4"/></svg>
+            </button>
+            <button class="rail-btn" data-rail="notify" title="事件：当前项目的最近事件" aria-label="事件" aria-pressed="false">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4a3.5 3.5 0 0 0-3.5 3.5v3L5.2 13h9.6l-1.3-2.5v-3A3.5 3.5 0 0 0 10 4z"/><path d="M8.4 15a1.6 1.6 0 0 0 3.2 0"/></svg>
+            </button>
+            <span class="rail-gap" aria-hidden="true"></span>
+            <button class="rail-btn" data-rail="apps" title="视图：切到工作台 / 账号页签" aria-label="视图" aria-pressed="false">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="5" height="5" rx="1"/><rect x="11" y="4" width="5" height="5" rx="1"/><rect x="4" y="11" width="5" height="5" rx="1"/><rect x="11" y="11" width="5" height="5" rx="1"/></svg>
+            </button>
+            <button class="rail-btn" data-rail="newchat" title="新开旁聊（theater_new_side_chat）" aria-label="新旁聊">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 5v10M5 10h10"/></svg>
+            </button>
+            <span class="rail-gap" aria-hidden="true"></span>
+            <button class="rail-btn" data-rail="export" title="导出当前对话到剪贴板" aria-label="导出">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v8M7.2 9.2L10 12l2.8-2.8M5 15.5h10"/></svg>
+            </button>
+            <button class="rail-btn" data-rail="menu" title="收起 / 展开右侧资料栏" aria-label="资料栏" aria-pressed="true">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h11M4.5 10h11M4.5 13h11"/></svg>
+            </button>
+          </nav>
+
+          <div class="chat-main">
+            <header class="chat-head">
+              <div class="chat-head-main">
+                <span class="chat-title">聊天</span>
+                <span id="chat-account-chip" class="chat-chip">未绑定账号</span>
+              </div>
+              <div class="chat-head-actions">
+                <button id="chat-refresh" class="chat-icon-btn" title="刷新对话（从账号页面重新抓取）" aria-label="刷新对话">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 10a5.5 5.5 0 1 1-1.6-3.9"/><path d="M15.5 4v3.2h-3.2"/></svg>
+                </button>
+                <button id="chat-page" class="chat-icon-btn" title="打开账号页面（切到「账号」页签）" aria-label="打开账号页面">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4h2.8l1.7 3.6-1.9 1.2a7.5 7.5 0 0 0 3.1 3.1l1.2-1.9L16 11.7v2.8a1 1 0 0 1-1 1A11 11 0 0 1 4.5 5a1 1 0 0 1 1-1z"/></svg>
+                </button>
+                <button id="chat-new" class="chat-icon-btn" title="新开旁聊（theater_new_side_chat）" aria-label="新开旁聊">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.5v11M4.5 10h11"/></svg>
+                </button>
+              </div>
+            </header>
+
+            <div id="chat-banner" class="chat-banner hidden" role="status"></div>
+
+            <div id="chat-searchbar" class="chat-searchbar hidden">
+              <input id="chat-search" placeholder="在当前对话里搜索…" aria-label="在当前对话里搜索" spellcheck="false" />
+              <span id="chat-search-count" aria-live="polite"></span>
+            </div>
+
+            <div id="chat-stream" class="chat-stream" role="log" aria-live="polite"></div>
+            <div id="chat-sub" class="chat-sub hidden"></div>
+
+            <form id="chat-composer" class="chat-composer" autocomplete="off">
+              <button id="chat-plus" type="button" class="chat-icon-btn" title="只把文本填进账号页面的输入框，不发送" aria-label="只填入不发送">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 5v10M5 10h10"/></svg>
+              </button>
+              <textarea id="chat-input" rows="1" placeholder="消息（Enter 发送，Shift+Enter 换行）" aria-label="消息内容" spellcheck="false"></textarea>
+              <button id="chat-send" type="submit" class="chat-send" title="发送到账号页面" aria-label="发送">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10l12-5-4.5 11-2.2-4.3z"/></svg>
+              </button>
+            </form>
+          </div>
+
+          <aside id="chat-side" class="chat-side" aria-label="资料栏">
+            <div class="chat-side-top">
+              <button id="chat-side-close" class="chat-icon-btn" title="收起资料栏" aria-label="收起资料栏">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9"/></svg>
+              </button>
+            </div>
+            <div class="chat-profile">
+              <div id="chat-avatar" class="chat-avatar">?</div>
+              <div id="chat-name" class="chat-name">未绑定账号</div>
+              <div id="chat-status" class="chat-status">未绑定</div>
+            </div>
+            <div id="chat-side-tabs" class="chat-side-tabs" role="tablist" aria-label="资料栏分区">
+              <button class="chat-side-tab active" id="chat-side-tab-list" data-side="list" role="tab" aria-selected="true" aria-controls="chat-side-body" title="概览：预定任务 + 历史记录" aria-label="概览">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6h1M8 6h7.5M4.5 10h1M8 10h7.5M4.5 14h1M8 14h7.5"/></svg>
+              </button>
+              <button class="chat-side-tab" id="chat-side-tab-shield" data-side="shield" role="tab" aria-selected="false" aria-controls="chat-side-body" title="守护：账号设置（休眠 / 静音 / 置顶）" aria-label="守护">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5l5.5 1.8v4.9c0 3.5-2.6 5.5-5.5 6.3-2.9-.8-5.5-2.8-5.5-6.3V5.3z"/></svg>
+              </button>
+              <button class="chat-side-tab" id="chat-side-tab-fingerprint" data-side="fingerprint" role="tab" aria-selected="false" aria-controls="chat-side-body" title="指纹：UA / 缩放 / 代理 / 分区" aria-label="指纹">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.5a5.5 5.5 0 0 0-5.5 5.5"/><path d="M10 7.5a2.5 2.5 0 0 0-2.5 2.5v3"/><path d="M12.5 10.5v3"/><path d="M10 10v6"/></svg>
+              </button>
+              <button class="chat-side-tab" id="chat-side-tab-mail" data-side="mail" role="tab" aria-selected="false" aria-controls="chat-side-body" title="信：绑定这个账号的 Bot" aria-label="信">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="13" height="10" rx="1.5"/><path d="M4 6l6 4.5L16 6"/></svg>
+              </button>
+            </div>
+            <div id="chat-side-body" class="chat-side-body" role="tabpanel" aria-labelledby="chat-side-tab-list"></div>
+          </aside>
         </section>
       </main>
     </div>

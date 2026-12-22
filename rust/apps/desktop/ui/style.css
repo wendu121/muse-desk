@@ -9,6 +9,9 @@
   --accent: #2f5d46;
   --accent-soft: #d7e3d2;
   --flag: #e5484d;
+  --flag-soft: #f7dfd8;
+  --flag-ink: #7c2d1c;
+  --on-accent: #fff;
 }
 
 * {
@@ -1743,4 +1746,680 @@ body.port-dragging {
   height: 1px;
   margin: 4px 6px;
   background: var(--hairline);
+}
+
+/* ---- P8.47: chat window (rail + stream + composer + profile side) --------
+   Token-driven: every colour comes from the shared :root variables (--page / --well / --hairline
+   / --ink / --secondary / --tertiary / --accent / --accent-soft / --flag / --flag-soft /
+   --flag-ink / --on-accent). Spacing sits on a 4px grid (2 / 4 / 6 / 8 / 10 / 12 / 16 / 24), with
+   14px horizontal padding on the search pill / bubbles / tip cards and 1px 5px on inline code as
+   optical nudges, then 120ms standard curve for state changes. Hover / focus-visible on every control; :active
+   (scale .97 or opacity) and :disabled on the clickable ones (rail buttons, icon buttons, side
+   tabs, links, send). The only shadows are the 4px avatar ring (--well) and the 1px lift under
+   the active side tab, same rgba ink shadow the rest of the sheet uses. */
+
+.chat {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  background: var(--page);
+}
+
+.chat.hidden {
+  display: none;
+}
+
+/* left icon rail */
+
+.chat-rail {
+  width: 56px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 0;
+  border-right: 1px solid var(--hairline);
+  background: var(--page);
+}
+
+.rail-gap {
+  flex: 1;
+  min-height: 8px;
+}
+
+.rail-btn {
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  transition: background 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1),
+    transform 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.rail-btn svg {
+  width: 20px;
+  height: 20px;
+}
+
+.rail-btn:hover {
+  background: var(--well);
+  color: var(--ink);
+}
+
+.rail-btn:active {
+  transform: scale(0.97);
+}
+
+.rail-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.rail-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rail-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  transform: none;
+}
+
+/* centre column */
+
+.chat-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.chat-head-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-title {
+  font-family: Georgia, "Songti SC", serif;
+  font-size: 17px;
+  white-space: nowrap;
+}
+
+.chat-chip {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 9999px;
+  padding: 2px 10px;
+}
+
+.chat-head-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.chat-icon-btn {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  transition: background 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1),
+    transform 120ms cubic-bezier(0.2, 0, 0, 1), opacity 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.chat-icon-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.chat-icon-btn:hover {
+  background: var(--well);
+  color: var(--ink);
+}
+
+.chat-icon-btn:active {
+  transform: scale(0.97);
+}
+
+.chat-icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.chat-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  transform: none;
+}
+
+.chat-banner {
+  margin: 10px 16px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: text;
+}
+
+.chat-banner.hidden {
+  display: none;
+}
+
+.chat-banner.err {
+  background: var(--flag-soft);
+  color: var(--flag-ink);
+}
+
+.chat-banner.ok {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.chat-searchbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px 0;
+}
+
+.chat-searchbar.hidden {
+  display: none;
+}
+
+.chat-searchbar input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline);
+  background: var(--page);
+  padding: 0 14px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.chat-searchbar input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.chat-searchbar span {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--tertiary);
+}
+
+.chat-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-stream.hidden {
+  display: none;
+}
+
+.chat-row {
+  display: flex;
+}
+
+.chat-row.user {
+  justify-content: flex-end;
+}
+
+.chat-msg {
+  max-width: 82%;
+  padding: 10px 14px;
+  border-radius: 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.chat-msg.user {
+  background: var(--accent-soft);
+  color: var(--ink);
+  border-bottom-right-radius: 4px;
+}
+
+.chat-msg.assistant {
+  background: var(--well);
+  color: var(--ink);
+  border-bottom-left-radius: 4px;
+}
+
+.chat-empty {
+  margin: auto;
+  max-width: 320px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--tertiary);
+}
+
+.chat-sub {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.chat-sub.hidden {
+  display: none;
+}
+
+.chat-sub h3 {
+  margin: 0 0 4px;
+  font-family: Georgia, "Songti SC", serif;
+  font-weight: 400;
+  font-size: 17px;
+}
+
+.chat-sub p {
+  margin: 6px 0;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--secondary);
+}
+
+.chat-sub code {
+  background: var(--well);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 12px;
+}
+
+.chat-tip {
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin: 10px 0;
+  background: var(--page);
+}
+
+.chat-tip b {
+  font-size: 13px;
+}
+
+.chat-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-list li {
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--page);
+}
+
+.chat-li-name {
+  font-size: 13px;
+}
+
+.chat-li-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--tertiary);
+  word-break: break-word;
+}
+
+.chat-link {
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chat-link:hover {
+  text-decoration: underline;
+}
+
+.chat-link:active {
+  opacity: 0.7;
+}
+
+.chat-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+.chat-link:disabled {
+  opacity: 0.4;
+  cursor: default;
+  text-decoration: none;
+}
+
+.chat-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 0 16px 16px;
+  padding: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 24px;
+  background: var(--page);
+  transition: border-color 120ms cubic-bezier(0.2, 0, 0, 1), box-shadow 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.chat-composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.chat-composer textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  max-height: 120px;
+  resize: none;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink);
+  padding: 6px 4px;
+  outline: none;
+}
+
+.chat-send {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  cursor: pointer;
+  transition: opacity 120ms cubic-bezier(0.2, 0, 0, 1), transform 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.chat-send svg {
+  width: 18px;
+  height: 18px;
+}
+
+.chat-send:hover {
+  opacity: 0.9;
+}
+
+.chat-send:active {
+  transform: scale(0.97);
+}
+
+.chat-send:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.chat-send:disabled {
+  opacity: 0.4;
+  cursor: default;
+  transform: none;
+}
+
+/* right-hand profile panel */
+
+.chat-side {
+  width: 300px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  border-left: 1px solid var(--hairline);
+  background: var(--page);
+}
+
+.chat.side-off .chat-side {
+  display: none;
+}
+
+.chat-side-top {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 8px 0;
+}
+
+.chat-profile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 0 16px 12px;
+}
+
+.chat-avatar {
+  width: 76px;
+  height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  color: var(--on-accent);
+  font-family: Georgia, "Songti SC", serif;
+  font-size: 28px;
+  box-shadow: 0 0 0 4px var(--well);
+}
+
+.chat-name {
+  font-size: 15px;
+}
+
+.chat-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--tertiary);
+}
+
+.chat-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--tertiary);
+}
+
+.chat-status.on {
+  color: var(--accent);
+}
+
+.chat-status.on::before {
+  background: var(--accent);
+}
+
+.chat-status.err {
+  color: var(--flag);
+}
+
+.chat-status.err::before {
+  background: var(--flag);
+}
+
+.chat-side-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 0 16px;
+  padding: 4px;
+  border-radius: 9999px;
+  background: var(--well);
+}
+
+.chat-side-tab {
+  flex: 1;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  transition: background 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1),
+    transform 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.chat-side-tab svg {
+  width: 16px;
+  height: 16px;
+}
+
+.chat-side-tab:hover {
+  color: var(--ink);
+}
+
+.chat-side-tab:active {
+  transform: scale(0.97);
+}
+
+.chat-side-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.chat-side-tab:disabled {
+  opacity: 0.4;
+  cursor: default;
+  transform: none;
+}
+
+.chat-side-tab.active {
+  background: var(--page);
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgba(35, 37, 29, 0.12);
+}
+
+.chat-side-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 16px 16px;
+}
+
+.chat-side-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+
+.chat-side-title b {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.chat-side-empty {
+  padding: 8px 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--tertiary);
+}
+
+.chat-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 12px;
+}
+
+.chat-kv span:first-child {
+  flex: none;
+  color: var(--tertiary);
+}
+
+.chat-kv span:last-child {
+  text-align: right;
+  word-break: break-all;
+  color: var(--ink);
+  user-select: text;
+}
+
+.chat-hist {
+  display: flex;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.chat-hist-ico {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  background: var(--well);
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.chat-hist-main {
+  min-width: 0;
+}
+
+.chat-hist-text {
+  font-size: 12.5px;
+  word-break: break-word;
+}
+
+.chat-hist-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--tertiary);
 }

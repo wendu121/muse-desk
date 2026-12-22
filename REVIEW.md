@@ -6,6 +6,8 @@
 <!-- rev: p8.44-video-compose-timeout rev1 -->
 <!-- rev: p8.45-ui-smoke-temp-cleanup rev1 -->
 <!-- rev: p8.46-round-table-guide rev1 -->
+<!-- rev: p8.47-chat-window rev1 -->
+<!-- rev: p8.47-chat-window rev2 -->
 <!-- rev: p8.40-video-download-backoff rev2 -->
 <!-- rev: p8.39-media-asset rev2 -->
 <!-- rev: p8.34-menu-toggles -->
@@ -4186,3 +4188,66 @@ NOTE（节选）：
 - **修复后重测**：`rev66_smoke2.out` **366 passed, 0 failed, 366 total / rc=0**（27 条 `PASS guide:`）；`rev66_cf_run.out` 7 条全 rc=1、预期断言在 FAIL 里（CF1 364/2、CF2 363/3、CF3 365/1、CF4 365/1、CF5 364/2、CF6 365/1、CF7 365/1），`restored identical: True 9da64830c4285baf`；截图 `rev66_shot.mjs` 重拍 4 张（`shots-rev66/`）；`cargo build --release --offline -p musedesk-desktop` **1m 25s / exit=0**（`rev66_build2.log`）；dist：`MuseDesk.exe` **8,566,784 B** `d021e4b446f952c7…`、`README.txt` 4,161 B `19e616137a12b9af…`、zip **53,881,841 B** `2f0163f7af7857ca…`（`rev66_dist.out`，成员 sha 与散装全等）。
 - **复审状态**：本轮未再起第二轮独立只读复审 —— 9 条修复全部照审议者逐条给出的建议原文落地（含它给的文案句子与两行 JS 片段），改完的重测数字见上；如需第三方复核，可对最终哈希另起只读 sub-agent 再审一次。
 - **最终落定哈希**：`index.html` 28,355 B / 434 行 / LF / `652de636500888ae…`；`app.js` 84,936 B / 2,472 行 / LF / `9da64830c4285baf…`；`style.css` 30,082 B / 1,746 行 / LF / `6ca898a0169dcdb3…`；`ui_smoke.mjs` 131,127 B / 1,856 行 / CRLF 0 bare LF / `f0da95976dbc3385…`；`VERIFICATION.md` CRLF 0 bare LF；`rust/README.md` 207,892 B / 2,060 行 / CRLF 0 bare LF。
+
+
+## rev67：P8.47 「聊天」页签做进面板（第五十四轮，UI 轮）审议
+
+- 审议者：独立只读 sub-agent `reviewer-rev67`（第 1 轮）、`reviewer-rev67-r2`（第 2 轮复审）、`reviewer-rev67-r3`（第 3 轮复核）；全文留档 `verify-shell/rev67_review.md`
+- 对象：工作区 7 个未提交文件（HEAD `db61f08`）：
+  - `rust/apps/desktop/ui/index.html` 38,726 B / 541 行 / LF / sha256 `4d6b2c3b41e33e57…`
+  - `rust/apps/desktop/ui/app.js` 110,107 B / 3,160 行 / LF / sha256 `be52efb70838db9c…`
+  - `rust/apps/desktop/ui/style.css` 41,737 B / 2,425 行 / LF / sha256 `e1223207ac85bb4a…`
+  - `rust/scripts/ui_smoke.mjs` 163,611 B / 2,418 行 / CRLF 0 bare LF / sha256 `e48d6d995ac40e64…`
+  - `rust/apps/desktop/src/main.rs` 27,677 B / 745 行 / CRLF / sha256 `e0de2efe736c4c43…`
+  - `VERIFICATION.md` 579,842 B / 3,046 行 / CRLF 0 bare LF；`rust/README.md` 213,872 B / 2,062 行 / CRLF 0 bare LF / sha256 `7c92616f773ced76…`
+- 第 1 轮结论：**VERDICT: REVISIONS_REQUIRED**（高 1 / 中 6 / 低 5 + NOTE 1）
+- 第 2 轮复审结论：**VERDICT: PASS_WITH_NOTES**（12/12 修好，无高 / 中回归；4 条 LOW）
+- 第 3 轮复核结论：**VERDICT: PASS**（4 条 LOW 全 yes，新断言非恒真，CF17 / CF18 为单点变异；无新缺陷）
+
+### 第 1 轮发现（12 条 + 1 NOTE，摘要）
+
+1. 高 — `enterChat` / `switchTab` / `activate` 每个 `await` 后不重查 `wb.tab === "chat"`（快速切页签会在错误页签上 `accounts_set_visible(false)` + `chatPollStart()`）。
+2. 中 — `chatSync` 无账号校验 / 序号（改绑后旧回包写到新账号名下）。
+3. 中 — `activate_account` 会 `win.show() + set_focus()`（聊天页绑账号时账号 WebView 闪一下并抢焦点）。
+4. 中 — `renderChat()` 每 4 s 整块重建 stream / sub / side（滚动、选区、焦点、`aria-live` 全丢）。
+5. 中 — `#chat-page` 绕过 `switchTab`（`leaveChat()` 不执行、interval 泄漏、不发 `accounts_set_visible(true)`）。
+6. 中 — 样式硬编码色（`.chat-banner.err` `#f7dfd8` / `#7c2d1c`、`.chat-send` / `.chat-avatar` `#fff`）。
+7. 中 — smoke 断言恒真 / 未判空（`accounts_set_visible(false)` 用 `some`；`pop().args` 未判空）。
+8. 中 — 弱断言（概览 tab 只查静态标题；守护 tab 的「静音」是固定标签）。
+9. 低 — 缺测（离开页签定时器、`#chat-page`、notes / notify rail、零账号、绑定账号被删、extract 抛错、4 s 轮询、草稿 / 搜索框保留；`db.theater.waits / injects / extracts` 只写不读）。
+10. 低 — 文档写截图「1280×820」，实际 PNG 视口 1254×720。
+11. 低 — 样式清单写过头（缺 `:active` / `:disabled`、网格混 2/5/6/10/14px、漏头像 4px 环阴影）。
+12. 低 — 状态 / a11y 残留（`toast` 从不清；导出失败显示成绿色 ok；发送失败让资料栏「同步失败」；Escape 不清 query；rail 跨页签保留；被删账号不重绑；缺 `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-label`）。
+- NOTE — 真壳 `theater_cmds::activate_window` 在 Bot 步骤 / `broadcast_prompt` 时仍 `win.show() + set_focus()`，后台项目一跑会把账号窗口弹到聊天面板上（本轮未改，写进已知缺口）。
+
+### 第 2 轮复审（`reviewer-rev67-r2`）：VERDICT: PASS_WITH_NOTES
+
+逐条 12/12 yes（evidence 见 `verify-shell/rev67_review.md` 第 2 轮全文）；实测 `node rust/scripts/ui_smoke.mjs` 430/0（64 条 chat，跑两次一致）、5 个文件 sha256 / 大小与文档一致、`rev67_cf_run2.out` 16 条全 rc=1 预期命中、`restored identical: True ba1bdd07405312e2`、exe 8,587,776 B `e8403c34a7672186…`、cargo test 222/0、release 1m 18s。
+
+新发现（4 条 LOW，均为小改）：
+
+- 低（`activate()` 的 chat 分支清了 `chat.query` 没清 `#chat-search` 输入框）。
+- 低（`enterChat()` 重新绑定时不清 `chat.messages`：在别的页签时绑定账号被删，回来会挂着旧账号气泡直到新 extract 回来）。
+- 低（文档称 `db.theater.waits / injects / extracts / newSide` 全被断言读取，`waits` / `injects` 仍只写）。
+- 低（`style.css` 段头称纯 4px 网格，实际有 14px / 5px 光学微调）。
+
+NOTE（不改，写进已知缺口）：成功 4 s 轮询会清掉发送 / 导出失败的红横幅；`chatSend` / `chatFill` 在 `await theater_wait_composer` 之前取 `acc.id`，没有 `sameBinding()` 守卫。
+
+### 第 3 轮复核（`reviewer-rev67-r3`）：VERDICT: PASS
+
+| 发现 | 已修 | 证据 |
+|---|---|---|
+| 1 `activate()` 不清 `#chat-search` | yes | `app.js:535-536` `chat.query = ""; $("chat-search").value = "";`（`#chat-search` 是静态 DOM，之前确实保留旧文本） |
+| 2 `enterChat()` 改绑不清 `chat.messages` | yes | `app.js:2520` `const prevBinding = chat.accountId;` 在 `pickChatAccount()`（2521）之前；`2533` `if (chat.accountId !== prevBinding) chat.messages = [];` 在 `renderChat()`（2534）/ `chatSync()`（2551）之前 |
+| 3 `waits` / `injects` 文档过头 | yes | `VERIFICATION.md` 第 9 条改准；`ui_smoke.mjs` 里 `theater.waits` / `.injects` 只在 push 处（348、352）出现 |
+| 4 `style.css` 网格措辞 | yes | `style.css:1750-1756` 写明 14px 横向内边距与 `1px 5px` 行内 code；实际规则 `:1966` / `:2008` / `:2066` / `:2073` |
+
+- 新断言非恒真：`chat: a card re-bind clears the search query + box`（`ui_smoke.mjs:2226-2237`）、`chat: re-entering after the bound account vanished clears the old bubbles before the new extract lands`（`:2255-2271`）；CF17（`rev67_cf.py:132`）只匹配 `activate()` 的 4 空格块（Escape 块是 6 空格），CF18（`:138`）只关那一行。
+- 实测：smoke `432 passed, 0 failed, 432 total`（66 条 `chat:`，`^FAIL` 0）；`rev67_cf_run3.out` 18 条全 rc=1 预期命中、`restored identical: True be52efb70838db9c`；5 个 sha256 / 大小与文档一致；`VERIFICATION.md` 579,842 B / 3,046 行 / CRLF 0 bare LF 无 BOM；`rust/README.md` 213,757 B / 2,062 行 / CRLF 0 bare LF 无 BOM；`git status --short` 7 个 `M` 无未跟踪。
+- 新问题（低，非阻断）：README 对 `style.css` 的摘要未提 14px / 5px 微调（复核后已补：README 213,872 B / `7c92616f773ced76…`）；`activate()` 改绑后 `chat.rail` 留在原 rail（既有行为）；两条新断言依赖时间窗（800 ms / 150×20 ms / 200×10 ms，跑两次均过）。
+
+### 审议后修复（rev67）
+
+- 第 1 轮 12 条 + NOTE 处置见 `VERIFICATION.md`「审议后修复（rev67 第 1 轮独立审议 12 条 + 1 NOTE）」逐条；第 2 轮 4 条 LOW 处置见同文件「审议后修复（rev67 第 2 轮独立复审：PASS_WITH_NOTES，4 条 LOW 全修）」。
+- 修复后重测：`rev67_smoke4.out` **432 passed, 0 failed, 432 total**（66 条 chat）；`rev67_cf_run3.out` 18 条全 rc=1、预期断言命中、`restored identical: True be52efb70838db9c`；截图重拍 5 张（尺寸与布局数字不变）；`cargo test --workspace --offline` 222/0；`cargo build --release --offline -p musedesk-desktop` 1m 18s → exe 8,587,776 B `e8403c34a7672186…`；`git diff --check` rc=0。
+- 最终落定哈希：`index.html` 38,726 B / 541 行 / LF / `4d6b2c3b41e33e57…`；`app.js` 110,107 B / 3,160 行 / LF / `be52efb70838db9c…`；`style.css` 41,737 B / 2,425 行 / LF / `e1223207ac85bb4a…`；`ui_smoke.mjs` 163,611 B / 2,418 行 / CRLF 0 bare LF / `e48d6d995ac40e64…`；`main.rs` 27,677 B / 745 行 / CRLF / `e0de2efe736c4c43…`；`VERIFICATION.md` 579,842 B / 3,046 行 / CRLF 0 bare LF；`rust/README.md` 213,872 B / 2,062 行 / CRLF 0 bare LF / `7c92616f773ced76…`。

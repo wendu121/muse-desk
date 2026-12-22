@@ -48,6 +48,39 @@ let wb = {
   guideOpen: false,
 };
 
+/* P8.47: 「聊天」 tab — native chat window (icon rail + message stream + composer + profile
+   side) driving the bound account's real webview through the existing `theater_*` commands.
+   Nothing is faked: the stream is theater_extract_conversation, the composer is
+   theater_wait_composer + theater_inject_message, the + / new-chat buttons are
+   theater_inject_message(autoSend=false) / theater_new_side_chat. The right-hand panel reads
+   the real account / project / bot records. */
+const CHAT_POLL_MS = 4000;
+const CHAT_AFTER_SEND_MS = 2000;
+const CHAT_MAX_MESSAGES = 30;
+const CHAT_MAX_CHARS = 12000;
+
+let chat = {
+  accountId: null,
+  rail: "chat",
+  side: "list",
+  sideOpen: true,
+  messages: [],
+  query: "",
+  loading: false,
+  sending: false,
+  /* `error` = last theater_extract_conversation failure (drives 「同步失败」 in the profile side);
+     `actionErr` = a failed send / fill / new-chat / export (drives the red banner only). */
+  error: "",
+  actionErr: "",
+  toast: "",
+  syncedAt: 0,
+  poll: null,
+  /* P8.47 review: generation counters so a slow reply from a previous binding / tab visit is
+     dropped instead of being written over the new account's stream */
+  syncSeq: 0,
+  enterSeq: 0,
+};
+
 function isHibernated(id) {
   return state.hibernated.includes(id);
 }
@@ -456,9 +489,14 @@ function render() {
 
 function updateStageVisibility() {
   const accountsTab = wb.tab === "accounts";
-  $("pane-accounts").classList.toggle("hidden", !accountsTab);
-  $("pane-workbench").classList.toggle("hidden", accountsTab);
-  $("workbench").classList.toggle("hidden", accountsTab);
+  const workbenchTab = wb.tab === "workbench";
+  const chatTab = wb.tab === "chat";
+  // P8.47: the sidebar keeps the account list on the chat tab too, so a click picks the
+  // account the chat window is bound to.
+  $("pane-accounts").classList.toggle("hidden", !(accountsTab || chatTab));
+  $("pane-workbench").classList.toggle("hidden", !workbenchTab);
+  $("workbench").classList.toggle("hidden", !workbenchTab);
+  $("chat").classList.toggle("hidden", !chatTab);
   $("stage-placeholder").style.display =
     accountsTab && !state.activeAccountId ? "flex" : "none";
   for (const t of document.querySelectorAll(".tabs .tab")) {
@@ -471,13 +509,52 @@ async function switchTab(tab) {
   wb.tab = tab;
   updateStageVisibility();
   // account webviews are separate OS windows laid over the stage rect -> hide them on the workbench
+  // and on the chat tab (the native chat window covers the stage there)
   invoke("accounts_set_visible", { visible: tab === "accounts" }).catch(console.error);
   if (tab === "workbench") {
     await refreshWorkbench();
   }
+  // P8.47 review: another tab click may have landed while we awaited -> never start / stop the
+  // chat poll for a tab that is no longer current
+  if (wb.tab !== tab) return;
+  if (tab === "chat") {
+    await enterChat();
+  } else {
+    leaveChat();
+  }
 }
 
 async function activate(id) {
+  if (wb.tab === "chat") {
+    // on the chat tab a click on an account card re-binds the chat window instead of leaving
+    chat.accountId = id;
+    chat.messages = [];
+    chat.error = "";
+    chat.actionErr = "";
+    chat.toast = "";
+    chat.query = "";
+    $("chat-search").value = "";
+    chat.loading = false;
+    chat.syncSeq++;
+    const sameBinding = () => wb.tab === "chat" && chat.accountId === id;
+    try {
+      // show: false -> create / position the account webview without putting it on stage
+      // (otherwise it flashes over the chat window and steals focus)
+      state = await invoke("activate_account", { id, show: false });
+    } catch (e) {
+      if (!sameBinding()) return;
+      chat.error = String(e && e.message ? e.message : e);
+      renderChat();
+      return;
+    }
+    if (!sameBinding()) return;
+    render();
+    await invoke("accounts_set_visible", { visible: false }).catch(() => {});
+    if (!sameBinding()) return;
+    renderChat();
+    await chatSync();
+    return;
+  }
   try {
     if (wb.tab !== "accounts") {
       wb.tab = "accounts";
@@ -1940,6 +2017,551 @@ async function runStep(cmd, args) {
   renderProject();
 }
 
+/* ---- P8.47: chat tab (native window over the bound account's webview) -- */
+
+function chatAccount() {
+  return state.accounts.find((a) => a.id === chat.accountId) || null;
+}
+
+function fmtClock(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes());
+}
+
+function chatKv(label, value) {
+  const row = el("div", "chat-kv");
+  row.appendChild(el("span", "", label));
+  row.appendChild(el("span", "", String(value)));
+  return row;
+}
+
+function chatHist(icon, text, sub) {
+  const row = el("div", "chat-hist");
+  row.appendChild(el("div", "chat-hist-ico", icon));
+  const main = el("div", "chat-hist-main");
+  main.appendChild(el("div", "chat-hist-text", text));
+  main.appendChild(el("div", "chat-hist-sub", sub));
+  row.appendChild(main);
+  return row;
+}
+
+function renderChat(opts) {
+  const acc = chatAccount();
+  $("chat").classList.toggle("side-off", !chat.sideOpen);
+  $("chat-account-chip").textContent = acc ? acc.name : "未绑定账号";
+  for (const b of document.querySelectorAll("#chat-rail .rail-btn")) {
+    const id = b.dataset.rail;
+    if (id === "menu") {
+      b.setAttribute("aria-pressed", chat.sideOpen ? "true" : "false");
+      b.classList.remove("active");
+      continue;
+    }
+    const on = id === chat.rail;
+    b.classList.toggle("active", on);
+    if (b.hasAttribute("aria-pressed")) b.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  $("chat-refresh").disabled = !acc || chat.loading;
+  $("chat-page").disabled = !acc;
+  $("chat-new").disabled = !acc;
+  $("chat-send").disabled = !acc || chat.sending;
+  $("chat-plus").disabled = !acc || chat.sending;
+
+  const banner = $("chat-banner");
+  const errText = chat.actionErr || chat.error;
+  const note = errText || chat.toast;
+  banner.textContent = note;
+  banner.className = "chat-banner" + (errText ? " err" : " ok") + (note ? "" : " hidden");
+
+  const searching = chat.rail === "search";
+  $("chat-searchbar").classList.toggle("hidden", !searching);
+  if (searching) {
+    const q = chat.query.trim().toLowerCase();
+    const hits = chat.messages.filter((m) => !q || String(m.text || "").toLowerCase().indexOf(q) >= 0).length;
+    $("chat-search-count").textContent = q ? hits + " / " + chat.messages.length : chat.messages.length + " 条";
+  }
+
+  const subMode = chat.rail !== "chat" && !searching;
+  $("chat-stream").classList.toggle("hidden", subMode);
+  $("chat-sub").classList.toggle("hidden", !subMode);
+  // keepBody: refresh the chrome only (chip / rail / buttons / banner / visibility). The 4 s
+  // poll uses it when the extracted conversation did not change, so the stream is not rebuilt
+  // every tick (scroll position, text selection and aria-live announcements survive).
+  if (opts && opts.keepBody) return;
+  if (subMode) renderChatSub(acc);
+  else renderChatStream(acc);
+  renderChatSide(acc);
+}
+
+function renderChatChrome() {
+  renderChat({ keepBody: true });
+}
+
+function renderChatStream(acc) {
+  const box = $("chat-stream");
+  // P8.47 review: stick to the bottom only when the reader was already at the bottom; someone
+  // who scrolled up to read history keeps their position when a new message arrives
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const prevTop = box.scrollTop;
+  box.textContent = "";
+  if (!acc) {
+    box.appendChild(el("div", "chat-empty", "还没有绑定账号 —— 在左侧点一个账号，它会出现在右边的资料栏里。"));
+    return;
+  }
+  const q = chat.rail === "search" ? chat.query.trim().toLowerCase() : "";
+  const msgs = chat.messages.filter((m) => !q || String(m.text || "").toLowerCase().indexOf(q) >= 0);
+  if (!msgs.length) {
+    const empty = chat.loading
+      ? "正在从账号页面抓取对话…"
+      : q
+        ? "当前对话里没有匹配「" + chat.query.trim() + "」的消息"
+        : "这个账号页面里还没抓到对话 —— 点右上角 ⟳ 刷新；第一次用先在「账号」页签把它的对话页打开。";
+    box.appendChild(el("div", "chat-empty", empty));
+    return;
+  }
+  for (const m of msgs) {
+    const user = m.role === "user";
+    const row = el("div", "chat-row " + (user ? "user" : "assistant"));
+    const bubble = el("div", "chat-msg " + (user ? "user" : "assistant"), String(m.text || ""));
+    bubble.title = user ? "User" : "Assistant";
+    row.appendChild(bubble);
+    box.appendChild(row);
+  }
+  box.scrollTop = atBottom ? box.scrollHeight : prevTop;
+}
+
+function renderChatSub(acc) {
+  const box = $("chat-sub");
+  box.textContent = "";
+  if (chat.rail === "tips") {
+    box.appendChild(el("h3", "", "小贴士"));
+    const tips = [
+      ["1", "消息流来自账号页面本身", "聊天页不改写站点数据：消息是 theater_extract_conversation 从绑定账号的页面里抓的最近 " + CHAT_MAX_MESSAGES + " 条，每 " + CHAT_POLL_MS / 1000 + " 秒刷新一次。"],
+      ["2", "发送 = 真的在站点里发言", "Enter 先 theater_wait_composer 等输入框，再 theater_inject_message(autoSend=true)；左下角 ＋ 只把文本填进去不发送。"],
+      ["3", "账号窗口是藏起来的", "聊天页盖住 stage 时账号 WebView 被隐藏（accounts_set_visible(false)），但 theater_* 仍在它里面执行；新开旁聊走 theater_new_side_chat。要看真实页面点右上角电话图标，或在左侧点账号卡片。"],
+    ];
+    for (const t of tips) {
+      const card = el("div", "chat-tip");
+      card.appendChild(el("b", "", "小贴士 " + t[0] + "：" + t[1]));
+      card.appendChild(el("p", "", t[2]));
+      box.appendChild(card);
+    }
+    return;
+  }
+  if (chat.rail === "notes") {
+    box.appendChild(el("h3", "", "记录"));
+    if (!acc) {
+      box.appendChild(el("div", "chat-side-empty", "还没有绑定账号。"));
+      return;
+    }
+    box.appendChild(chatKv("备注", acc.note || "（没写备注）"));
+    box.appendChild(chatKv("分组", acc.group || "未分组"));
+    box.appendChild(chatKv("网址", acc.url));
+    box.appendChild(chatKv("上次同步", chat.syncedAt ? fmtClock(chat.syncedAt) : "还没同步"));
+    return;
+  }
+  if (chat.rail === "tasks") {
+    box.appendChild(el("h3", "", "预定任务（项目）"));
+    box.appendChild(el("p", "", "工作台里的项目；状态和派发次数来自 list_projects。"));
+    if (!wb.projects.length) {
+      box.appendChild(el("div", "chat-side-empty", "还没有项目 —— 去工作台左侧「项目」区新建。"));
+    } else {
+      const ul = el("ul", "chat-list");
+      for (const p of wb.projects) {
+        const li = el("li");
+        li.appendChild(el("div", "chat-li-name", p.name));
+        li.appendChild(el("div", "chat-li-sub", p.status + " · " + (p.dispatches || 0) + "/" + (p.maxDispatches || 0) + " 次派发"));
+        ul.appendChild(li);
+      }
+      box.appendChild(ul);
+    }
+    const go = el("button", "chat-link", "去工作台看项目 →");
+    go.type = "button";
+    go.addEventListener("click", () => switchTab("workbench"));
+    box.appendChild(go);
+    return;
+  }
+  if (chat.rail === "notify") {
+    box.appendChild(el("h3", "", "事件"));
+    const proj = wb.projects.find((p) => p.id === wb.projectId);
+    if (!proj) {
+      box.appendChild(el("div", "chat-side-empty", "还没在工作台选中项目 —— 事件按项目记录，选一个项目再回来。"));
+      return;
+    }
+    box.appendChild(el("p", "", "当前项目「" + proj.name + "」最近的事件（最多 20 条）。"));
+    const evs = wb.events.slice(-20).reverse();
+    if (!evs.length) {
+      box.appendChild(el("div", "chat-side-empty", "这个项目还没有事件。"));
+      return;
+    }
+    const ul = el("ul", "chat-list");
+    for (const e of evs) {
+      const li = el("li");
+      li.appendChild(el("div", "chat-li-name", e.type + (e.text ? " · " + e.text : "")));
+      li.appendChild(el("div", "chat-li-sub", fmtClock(e.ts)));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    return;
+  }
+  if (chat.rail === "apps") {
+    box.appendChild(el("h3", "", "视图"));
+    box.appendChild(el("p", "", "聊天页只是 MuseDesk 的第三个页签，另外两个还在左侧的切换条上。"));
+    const b1 = el("button", "chat-link", "打开「工作台」（画布 / 项目 / 事件 / 产物）");
+    b1.type = "button";
+    b1.addEventListener("click", () => switchTab("workbench"));
+    box.appendChild(b1);
+    const b2 = el("button", "chat-link", "打开「账号」（真实账号 WebView）");
+    b2.type = "button";
+    b2.addEventListener("click", () => switchTab("accounts"));
+    box.appendChild(b2);
+  }
+}
+
+function renderChatSide(acc) {
+  const avatar = $("chat-avatar");
+  const status = $("chat-status");
+  if (acc) {
+    avatar.textContent = (acc.name || "?").trim().slice(0, 1).toUpperCase() || "?";
+    avatar.style.background = accentHex(acc.color);
+    $("chat-name").textContent = acc.name;
+    if (chat.error) {
+      status.textContent = "同步失败";
+      status.className = "chat-status err";
+    } else if (isHibernated(acc.id)) {
+      status.textContent = "已休眠";
+      status.className = "chat-status";
+    } else {
+      status.textContent = "已连接";
+      status.className = "chat-status on";
+    }
+  } else {
+    avatar.textContent = "?";
+    avatar.style.background = accentHex("slate");
+    $("chat-name").textContent = "未绑定账号";
+    status.textContent = "未绑定";
+    status.className = "chat-status";
+  }
+  for (const t of document.querySelectorAll("#chat-side-tabs .chat-side-tab")) {
+    const on = t.dataset.side === chat.side;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", on ? "true" : "false");
+  }
+  const box = $("chat-side-body");
+  box.setAttribute("aria-labelledby", "chat-side-tab-" + chat.side);
+  box.textContent = "";
+  if (!acc) {
+    box.appendChild(el("div", "chat-side-empty", "在左侧点一个账号，这里显示它的资料。"));
+    return;
+  }
+  if (chat.side === "shield") {
+    box.appendChild(el("div", "chat-side-title", "守护"));
+    box.appendChild(chatKv("窗口", isHibernated(acc.id) ? "已休眠（无窗口）" : "已打开（隐藏）"));
+    box.appendChild(chatKv("静音", acc.muted ? "是" : "否"));
+    box.appendChild(chatKv("置顶", acc.pinned ? "是（不自动休眠）" : "否"));
+    box.appendChild(chatKv("代理", acc.proxyUrl || "直连"));
+    return;
+  }
+  if (chat.side === "fingerprint") {
+    box.appendChild(el("div", "chat-side-title", "指纹"));
+    box.appendChild(chatKv("UA 模式", acc.userAgentMode || "auto"));
+    box.appendChild(chatKv("自定义 UA", acc.customUserAgent || "（无）"));
+    box.appendChild(chatKv("缩放", String(acc.zoomFactor || 1)));
+    box.appendChild(chatKv("分区", "accounts/" + acc.id + "/"));
+    box.appendChild(chatKv("账号 ID", acc.id));
+    return;
+  }
+  if (chat.side === "mail") {
+    box.appendChild(el("div", "chat-side-title", "绑定的 Bot"));
+    const mine = wb.bots.filter((b) => b.accountId === acc.id);
+    if (!mine.length) {
+      box.appendChild(el("div", "chat-side-empty", "还没有 Bot 绑定这个账号。"));
+      return;
+    }
+    const ul = el("ul", "chat-list");
+    for (const b of mine) {
+      const li = el("li");
+      li.appendChild(el("div", "chat-li-name", b.name));
+      li.appendChild(el("div", "chat-li-sub", b.role + (b.enabled === false ? " · 已停用" : "")));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    return;
+  }
+  // side === "list" (概览): 预定任务 + 历史记录, both from the real records
+  box.appendChild(el("div", "chat-side-title", "预定任务"));
+  if (!wb.projects.length) {
+    box.appendChild(el("div", "chat-side-empty", "还没有项目。"));
+  } else {
+    for (const p of wb.projects.slice(0, 4)) {
+      box.appendChild(chatHist("▤", p.name, p.status + " · " + (p.dispatches || 0) + "/" + (p.maxDispatches || 0) + " 次派发"));
+    }
+  }
+  const allTasks = el("button", "chat-link", "查看所有预定任务 →");
+  allTasks.type = "button";
+  allTasks.addEventListener("click", () => switchTab("workbench"));
+  box.appendChild(allTasks);
+  box.appendChild(el("div", "chat-side-title", "历史记录"));
+  if (!wb.events.length) {
+    box.appendChild(el("div", "chat-side-empty", "还没有事件 —— 在工作台选中项目并「开始」后，这里显示它最近的事件。"));
+  } else {
+    for (const e of wb.events.slice(-6).reverse()) {
+      box.appendChild(chatHist("✓", e.type + (e.text ? " · " + e.text : ""), fmtClock(e.ts)));
+    }
+  }
+}
+
+async function chatSync() {
+  const acc = chatAccount();
+  if (!acc) {
+    chat.messages = [];
+    chat.loading = false;
+    chat.error = "";
+    chat.syncSeq++;
+    renderChat();
+    return;
+  }
+  if (chat.loading) return;
+  const want = acc.id;
+  const seq = ++chat.syncSeq;
+  chat.loading = true;
+  renderChatChrome();
+  let msgs = [];
+  let err = "";
+  try {
+    const ctx = await invoke("theater_extract_conversation", {
+      accountId: want,
+      maxMessages: CHAT_MAX_MESSAGES,
+      maxChars: CHAT_MAX_CHARS,
+    });
+    msgs = ctx && Array.isArray(ctx.messages) ? ctx.messages : [];
+  } catch (e) {
+    err = String(e && e.message ? e.message : e);
+  }
+  // P8.47 review: the binding or the tab may have changed while we waited -> drop the reply
+  if (seq !== chat.syncSeq || chat.accountId !== want) return;
+  chat.loading = false;
+  if (err) {
+    chat.error = err;
+    renderChat();
+    return;
+  }
+  const hadError = !!(chat.error || chat.actionErr);
+  chat.error = "";
+  chat.actionErr = "";
+  chat.toast = "";
+  chat.syncedAt = Date.now();
+  const changed = JSON.stringify(msgs) !== JSON.stringify(chat.messages);
+  if (!changed && !hadError) {
+    // nothing new -> only the chrome (refresh button) changes; the stream / side keep their DOM
+    renderChatChrome();
+    return;
+  }
+  chat.messages = msgs;
+  const subMode = chat.rail !== "chat" && chat.rail !== "search";
+  renderChat({ keepBody: subMode && !hadError });
+}
+
+async function chatSend() {
+  const acc = chatAccount();
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (!acc || !text || chat.sending) return;
+  chat.sending = true;
+  chat.error = "";
+  chat.actionErr = "";
+  chat.toast = "";
+  renderChat();
+  try {
+    const ready = await invoke("theater_wait_composer", { accountId: acc.id, timeoutMs: 8000 });
+    if (!ready) throw new Error("账号页面里没等到输入框 —— 先在「账号」页签把它的对话页打开");
+    const injected = await invoke("theater_inject_message", { accountId: acc.id, text, autoSend: true });
+    if (!injected) throw new Error("注入失败：账号页面的输入框没填上");
+    chat.messages = chat.messages.concat([{ role: "user", text }]);
+    input.value = "";
+    chat.toast = "已发送到账号页面，" + CHAT_AFTER_SEND_MS / 1000 + " 秒后自动刷新回复";
+    setTimeout(() => {
+      if (wb.tab === "chat" && !chat.sending) chatSync();
+    }, CHAT_AFTER_SEND_MS);
+  } catch (e) {
+    chat.actionErr = String(e && e.message ? e.message : e);
+  }
+  chat.sending = false;
+  renderChat();
+}
+
+async function chatFill() {
+  const acc = chatAccount();
+  const text = $("chat-input").value.trim();
+  if (!acc || !text || chat.sending) return;
+  chat.sending = true;
+  chat.error = "";
+  chat.actionErr = "";
+  chat.toast = "";
+  renderChat();
+  try {
+    const filled = await invoke("theater_inject_message", { accountId: acc.id, text, autoSend: false });
+    if (!filled) throw new Error("注入失败：账号页面的输入框没填上");
+    chat.toast = "已填进账号页面的输入框（没发送）";
+  } catch (e) {
+    chat.actionErr = String(e && e.message ? e.message : e);
+  }
+  chat.sending = false;
+  renderChat();
+}
+
+async function chatNewSideChat() {
+  const acc = chatAccount();
+  if (!acc) {
+    chat.actionErr = "先在左侧绑定一个账号";
+    renderChat();
+    return;
+  }
+  chat.error = "";
+  chat.actionErr = "";
+  chat.toast = "";
+  try {
+    const opened = await invoke("theater_new_side_chat", { accountId: acc.id });
+    if (!opened) throw new Error("没找到「新会话」按钮 —— 先在「账号」页签把它的对话页打开");
+    chat.messages = [];
+    chat.toast = "已开新旁聊";
+  } catch (e) {
+    chat.actionErr = String(e && e.message ? e.message : e);
+  }
+  renderChat();
+  await chatSync();
+}
+
+async function chatExport() {
+  if (!chat.messages.length) {
+    chat.error = "";
+    chat.actionErr = "";
+    chat.toast = "当前对话是空的，没有可导出的消息";
+    renderChat();
+    return;
+  }
+  const text = chat.messages
+    .map((m) => (m.role === "user" ? "我：" : "助手：") + String(m.text || ""))
+    .join("\n\n");
+  chat.error = "";
+  chat.actionErr = "";
+  try {
+    await navigator.clipboard.writeText(text);
+    chat.toast = "已复制 " + chat.messages.length + " 条消息到剪贴板";
+  } catch (e) {
+    chat.actionErr = "复制失败：" + String(e && e.message ? e.message : e);
+  }
+  renderChat();
+}
+
+async function chatSetRail(rail) {
+  if (rail === "menu") {
+    chat.sideOpen = !chat.sideOpen;
+    renderChat();
+    return;
+  }
+  if (rail === "newchat") {
+    await chatNewSideChat();
+    return;
+  }
+  if (rail === "export") {
+    await chatExport();
+    return;
+  }
+  chat.rail = rail;
+  if (rail === "search") chat.query = $("chat-search").value || "";
+  renderChat();
+  if (rail === "search") $("chat-search").focus();
+}
+
+function chatPollStart() {
+  chatPollStop();
+  chat.poll = setInterval(() => {
+    if (wb.tab !== "chat" || chat.loading || chat.sending) return;
+    chatSync();
+  }, CHAT_POLL_MS);
+}
+
+function chatPollStop() {
+  if (chat.poll) {
+    clearInterval(chat.poll);
+    chat.poll = null;
+  }
+}
+
+/* P8.47: which account the chat window talks to — keep the current binding while it still
+   exists, otherwise fall back to the active account, then the first awake one, then any. */
+function pickChatAccount() {
+  if (chat.accountId && state.accounts.some((a) => a.id === chat.accountId)) return chat.accountId;
+  const preferred =
+    state.accounts.find((a) => a.id === state.activeAccountId) ||
+    state.accounts.find((a) => !isHibernated(a.id)) ||
+    state.accounts[0];
+  chat.accountId = preferred ? preferred.id : null;
+  return chat.accountId;
+}
+
+async function enterChat() {
+  const gen = ++chat.enterSeq;
+  const alive = () => wb.tab === "chat" && chat.enterSeq === gen;
+  try {
+    wb.bots = await invoke("list_bots");
+    if (!alive()) return;
+    wb.projects = await invoke("list_projects");
+    if (!alive()) return;
+    if (wb.projectId) {
+      wb.events = await invoke("project_events", { projectId: wb.projectId });
+      if (!alive()) return;
+    }
+  } catch (e) {
+    /* keep the lists we already have */
+  }
+  if (!alive()) return;
+  const prevBinding = chat.accountId;
+  pickChatAccount();
+  // a fresh visit always starts on the conversation view, with an empty search box
+  chat.rail = "chat";
+  chat.query = "";
+  $("chat-search").value = "";
+  chat.error = "";
+  chat.actionErr = "";
+  chat.toast = "";
+  chat.loading = false;
+  chat.syncSeq++;
+  // the bound account may have been deleted while we were on another tab -> drop its bubbles
+  // before the first extract of the new binding lands (state-changed only covers the chat tab)
+  if (chat.accountId !== prevBinding) chat.messages = [];
+  renderChat();
+  if (chat.accountId) {
+    if (isHibernated(chat.accountId)) {
+      // theater_* eval inside the account webview -> a hibernated account has no window yet
+      try {
+        state = await invoke("activate_account", { id: chat.accountId, show: false });
+        if (!alive()) return;
+        render();
+      } catch (e) {
+        if (!alive()) return;
+        chat.error = String(e && e.message ? e.message : e);
+        renderChat();
+      }
+    }
+    if (!alive()) return;
+    await invoke("accounts_set_visible", { visible: false }).catch(() => {});
+    if (!alive()) return;
+    await chatSync();
+    if (!alive()) return;
+  }
+  chatPollStart();
+}
+
+function leaveChat() {
+  // invalidate any enterChat / chatSync still in flight, drop the loading latch, stop the timer
+  chat.enterSeq++;
+  chat.syncSeq++;
+  chat.loading = false;
+  chatPollStop();
+}
+
 /* ---- stage geometry ---------------------------------------------------- */
 
 function reportStage() {
@@ -1963,6 +2585,48 @@ $("btn-close").addEventListener("click", () => invoke("window_close").catch(cons
 for (const t of document.querySelectorAll(".tabs .tab")) {
   t.addEventListener("click", () => switchTab(t.dataset.tab));
 }
+
+/* ---- P8.47: chat tab wiring ------------------------------------------- */
+
+$("chat-rail").addEventListener("click", (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest(".rail-btn") : null;
+  if (!btn) return;
+  chatSetRail(btn.dataset.rail);
+});
+$("chat-side-tabs").addEventListener("click", (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest(".chat-side-tab") : null;
+  if (!btn) return;
+  chat.side = btn.dataset.side;
+  renderChat();
+});
+$("chat-side-close").addEventListener("click", () => {
+  chat.sideOpen = false;
+  renderChat();
+});
+$("chat-refresh").addEventListener("click", () => chatSync());
+$("chat-new").addEventListener("click", () => chatNewSideChat());
+$("chat-page").addEventListener("click", async () => {
+  const acc = chatAccount();
+  if (!acc) return;
+  // leave through switchTab (stops the poll, shows the account webviews again), then activate
+  await switchTab("accounts");
+  await activate(acc.id);
+});
+$("chat-composer").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  chatSend();
+});
+$("chat-input").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.shiftKey) {
+    ev.preventDefault();
+    chatSend();
+  }
+});
+$("chat-plus").addEventListener("click", () => chatFill());
+$("chat-search").addEventListener("input", () => {
+  chat.query = $("chat-search").value;
+  renderChat();
+});
 
 /* ---- workbench sidebar: collapsible sections (bots / 项目) -------------- */
 
@@ -2426,6 +3090,13 @@ window.addEventListener("keydown", (ev) => {
       setGuide(false);
       return;
     }
+    if (wb.tab === "chat" && chat.rail === "search") {
+      chat.rail = "chat";
+      chat.query = "";
+      $("chat-search").value = "";
+      renderChat();
+      return;
+    }
     if (wb.linkFrom) {
       wb.linkFrom = null;
       renderProject();
@@ -2444,6 +3115,23 @@ async function boot() {
     state = ev.payload;
     render();
     if (wb.tab === "workbench") renderBots();
+    if (wb.tab === "chat") {
+      const prev = chat.accountId;
+      const next = pickChatAccount();
+      if (next !== prev) {
+        // the bound account was deleted -> fall back to another one (or to the empty state)
+        chat.messages = [];
+        chat.error = "";
+        chat.actionErr = "";
+        chat.toast = "";
+        chat.loading = false;
+        chat.syncSeq++;
+        renderChat();
+        if (next) chatSync();
+      } else {
+        renderChat();
+      }
+    }
   });
   await listen("stage-relayout", () => reportStage());
   await listen("project-changed", async (ev) => {

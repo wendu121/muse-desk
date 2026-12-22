@@ -2963,3 +2963,84 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - **低 #5 → 改文档**：`#wb-guide` div 写 `:287-414`（286 注释、415 空行）、`style.css` 段写 `:1110-1290`、第一版构建时间写 `in 1m 26s`（墙钟 87 s）、最终构建 `in 1m 25s`。
 - **NOTE → 顺手做**：第 0 步补「角色选 `reviewer` 只是个标签；真正生效的是第 5 步的「审核 Bot」」；`role="dialog"` 加 `aria-modal="true"`；`setGuide(true)` 时 `$("wb-guide-close").focus()`。
 - **修复后重测**：`rev66_smoke2.out` 366 passed / rc=0（27 条 `guide:`）；`rev66_cf_run.out` 7 条全 rc=1、预期断言命中、`restored identical: True 9da64830c4285baf`；截图重拍 4 张；release 重建 1m 25s；dist 三件见上。最终哈希：`index.html` 28,355 B `652de636500888ae…`、`app.js` 84,936 B `9da64830c4285baf…`、`style.css` 30,082 B `6ca898a0169dcdb3…`、`ui_smoke.mjs` 131,127 B `f0da95976dbc3385…`。
+
+### P8.47 rev67：「聊天」页签 —— 截图里的整个聊天窗口做进面板（第五十四轮，UI 轮）
+
+**做了什么**（`rust/apps/desktop/ui/index.html` / `style.css` / `app.js` + `rust/apps/desktop/src/main.rs` 一个可选参数）：
+- 左侧切换条加第三个页签「聊天」（`button.tab[data-tab="chat"]`）；`<section id="chat" class="chat hidden">` 放在 `#stage` 内、`#workbench` 之后（`position:absolute; inset:0` 盖住 stage）。侧栏在聊天页签仍显示账号列表 —— 点账号卡片 = 「把聊天窗口改绑到这个账号」，不跳回「账号」页签（`activate()` 的 chat 分支）。
+- 三栏对齐截图：左图标栏 56px（10 个 SVG 按钮 chat / search / notes / tips / tasks / notify / apps / newchat / export / menu，`.rail-gap` 分组顶开）、中间消息流 + 底部胶囊输入框（＋ / textarea / 发送）、右侧资料栏（头像 + 名字 + 状态点 + 4 个胶囊 tab：概览 / 守护 / 指纹 / 信 + 右上 ✕）。
+- 数据接现有 `theater_*` 命令（`main.rs` 的 `generate_handler!` 里早有）：
+  - 消息流 ← `theater_extract_conversation({accountId, maxMessages: 30, maxChars: 12000})`；进页签抓一次 + 每 4 s 轮询，离开页签 `chatPollStop()`；
+  - 发送 ← `theater_wait_composer({accountId, timeoutMs: 8000})` → `theater_inject_message({accountId, text, autoSend: true})`；成功后本地乐观追加一条 user 气泡、清空输入框、2 s 后自动再抓一次回复；
+  - 左下 ＋ ← `theater_inject_message(..., autoSend: false)`（只填不发）；
+  - 头部 ＋ / 图标栏 newchat ← `theater_new_side_chat({accountId})`；
+  - 图标栏 export ← 把对话按「我：/ 助手：」拼成文本写 `navigator.clipboard.writeText`；
+  - 图标栏 menu / 资料栏 ✕ ← 收起 / 展开右侧资料栏（`#chat.side-off`）。
+- 右侧资料栏读真实记录（不编数据）：头像首字 + `accentHex(acc.color)`；状态点 已连接 / 已休眠 / 同步失败 / 未绑定；概览 = `wb.projects`（预定任务，最多 4 条 + 「查看所有预定任务 →」跳工作台）+ `wb.events`（历史记录，最多 6 条）；守护 = 窗口 / 静音 / 置顶 / 代理；指纹 = UA 模式 / 自定义 UA / 缩放 / 分区 `accounts/<id>/` / 账号 ID；信 = `wb.bots` 里 `accountId === acc.id` 的 Bot。
+- 其它 rail 面板：search = 搜索条 + 过滤消息 + `命中 / 总数` 计数（Esc 退回对话并清掉查询）；tips = 3 张「小贴士」卡（写明真实命令名）；tasks = `wb.projects` 全量；notify = 当前项目 `wb.events` 最近 20 条；apps = 两个跳转按钮（工作台 / 账号）。
+- **Rust 唯一改动（`main.rs`，27,677 B / 745 行 / CRLF / sha256 `e0de2efe736c4c43…`）**：`activate_account` 加可选参数 `show: Option<bool>`（缺省 true）。聊天页签绑账号时传 `show: false` → 只 `ensure_account_window` + `apply_rect` + `hide_other_account_windows`，跳过 `win.show()` / `set_focus()`，账号 WebView 不会在聊天面板上闪一下、也不会抢焦点；`activate()` 改绑与 `enterChat()` 唤醒休眠账号两处都传 `false`。账号页签 / 工作台不传 → 行为不变。
+- 账号 WebView 在聊天页签是隐藏的（`accounts_set_visible(false)`，`switchTab` 与 `enterChat` 各发一次）；绑定账号若已休眠（没有窗口），`enterChat` 先 `activate_account({id, show: false})` 建出窗口再隐藏。
+- **并发 / 状态（审议后修复）**：`enterChat` 用 `chat.enterSeq` 世代号（`alive()` 在每个 `await` 后重查 `wb.tab === "chat" && enterSeq === gen`）；`switchTab` 在 `await refreshWorkbench()` 后重查 `wb.tab !== tab` 就 return；`activate()` 的 chat 分支用 `sameBinding()` 重查；`chatSync` 用 `chat.syncSeq` + 绑定账号校验，旧回包丢弃；`leaveChat()` 递增 `enterSeq` / `syncSeq` 并清 `loading` 锁再 `chatPollStop()`；`#chat-page` 走 `switchTab("accounts")` + `activate()`；`state-changed` 里绑定账号被删 / 零账号时自动重绑或回到空态。
+- **轮询不重建 DOM（审议后修复）**：`renderChat(opts)` 支持 `keepBody`（只刷 chip / rail / 按钮 / 横幅 / 显隐），`chatSync` 在 `theater_extract_conversation` 返回的消息与上次 JSON 相等且原本没有错误时只调 `renderChatChrome()`；`renderChatStream` 记录 `atBottom` 与 `prevTop`，读者不在底部时保持滚动位置。
+- **错误分类（审议后修复）**：`chat.error` 只由 `theater_extract_conversation` 失败写入（驱动资料栏「同步失败」）；发送 / 只填 / 新旁聊 / 导出失败写 `chat.actionErr`（只驱动红横幅）；一次成功的 sync 清掉 `toast` 与 `actionErr`。
+- **样式**：`style.css` 41,737 B / 2,425 行 / LF / sha256 `e1223207ac85bb4a…`，末尾 P8.47 段全部走共享 token（`--page` / `--well` / `--hairline` / `--ink` / `--secondary` / `--tertiary` / `--accent` / `--accent-soft` / `--flag` / 新增 `--flag-soft` `--flag-ink` `--on-accent`）；间距 4px 网格（2/4/6/8/10/12/16/24；搜索框 / 气泡 / 提示卡横向 14px、行内 code `1px 5px` 是光学微调），`120ms cubic-bezier(0.2,0,0,1)` 过渡；`.rail-btn` / `.chat-icon-btn` / `.chat-side-tab` / `.chat-link` / `.chat-send` 都有 hover + `:focus-visible`，可点的都有 `:active`（`scale(.97)` 或 `opacity:.7`）与 `:disabled{opacity:.4}`；输入框 `:focus-within` 3px accent-soft 光环；无渐变；阴影只有头像 4px `--well` 环与 active 胶囊 tab 的 `0 1px 2px rgba(35,37,29,.12)`（与全表其它 `rgba(35,37,29,…)` 一致）。
+- **无障碍（审议后修复）**：4 个资料栏 tab 带 `id` / `aria-selected` / `aria-controls="chat-side-body"`，`#chat-side-body` 为 `role="tabpanel"` + `aria-labelledby`（随选中 tab 更新）；`#chat-search` / `#chat-input` 有 `aria-label`；`#chat-search-count` `aria-live="polite"`。
+
+**验证**：
+- `node rust/scripts/ui_smoke.mjs` → `verify-shell/rev67_smoke4.out`：**432 passed, 0 failed, 432 total**，rc=0（`chat:` 断言 **66** 条，366 → 410 → 430 → 432）。
+- 对照实验 `verify-shell/rev67_cf.py`（**18 条**，改 `app.js` 单点 → 跑真 smoke → 预期断言必须 FAIL 且 rc=1 → 还原）：`verify-shell/rev67_cf_run3.out`
+  - CF1 去掉 `#chat` 的 hidden 切换 → 430/2，`chat: section visible on chat tab` 红
+  - CF2 气泡全按 assistant 渲染 → 431/1，`chat: message roles are rendered as bubbles` 红
+  - CF3 `autoSend: true → false` → 429/3，`chat: send injects with autoSend=true` 红
+  - CF4 状态文案 `已连接 → 在线` → 428/4，`chat: profile shows connected` 红
+  - CF5 banner 永不带 `err` class → 429/3，`chat: a failed inject surfaces an error banner` 红
+  - CF6 导出前缀 `我： → 我:` → 431/1，`chat: export copies the conversation to the clipboard` 红
+  - CF7 搜索过滤恒真 → 430/2，`chat: search filters the stream` 红
+  - CF8 menu 永不合起资料栏 → 431/1，`chat: menu rail collapses the profile side` 红
+  - CF9 点账号卡片不改绑 → 427/5，`chat: clicking an account card re-binds the chat without leaving the tab` 红
+  - CF10 改绑传 `show: true` → 430/2，`chat: re-binding on the chat tab passes show:false (no flash, no focus steal)` 红
+  - CF11 发送失败写进 `chat.error` → 431/1，`chat: a failed send is a banner error, not a sync failure` 红
+  - CF12 去掉 `syncSeq` 丢弃判断 → 431/1，`chat: a stale extract reply is dropped after re-binding` 红
+  - CF13 `leaveChat` 不 `chatPollStop()` → 430/2，`chat: leaving the tab stops the poll timer` 红
+  - CF14 Escape 不清 query / 搜索框 → 431/1，`chat: Escape also clears the search query + box` 红
+  - CF15 消息没变也重建 stream → 431/1，`chat: an unchanged poll keeps the same stream DOM nodes` 红
+  - CF16 `#chat-page` 不走 `switchTab` → 430/2，`chat: the open-page button switches to the accounts tab and activates the account` 红
+  - CF17 卡片改绑不清搜索框 → 431/1，`chat: a card re-bind clears the search query + box` 红
+  - CF18 `enterChat` 改绑不丢旧气泡 → 431/1，`chat: re-entering after the bound account vanished clears the old bubbles before the new extract lands` 红
+  - `restored identical: True be52efb70838db9c`
+- 截图（`verify-shell/rev67_shot.mjs`：真 `ui/` 三文件 + 假 Tauri 后端，headless Chrome `--window-size=1280,820`，**PNG 视口实测 1254×720**）：`shots-rev67/chat_default.png`（三栏）、`chat_fingerprint.png`、`chat_tips.png`、`chat_search.png`（1 / 4）、`chat_side_off.png`（资料栏收起后中间列撑满），尺寸与修复前一致（74,564 / 66,500 / 90,628 / 64,373 / 53,186 B）。布局数字：`chat 277,57,964,650`、`chat-rail 277,57,56,650`、`chat-stream 333,114,608,523`、`chat-composer 349,637,576,54`、`chat-side 941,57,300,650`、`chat-avatar 1054,97,76,76`。
+- Rust：`cargo test --workspace --offline` → `verify-shell/rev67_cargo_test.log`，14 条 `test result:` 全 ok（合计 222 passed / 0 failed）；`cargo build --release --offline -p musedesk-desktop` → `verify-shell/rev67_build.log` `Finished release profile ... in 1m 18s`，`rust/target/release/musedesk-desktop.exe` **8,587,776 B** `e8403c34a7672186…`。
+
+**审议后修复（rev67 第 1 轮独立审议 12 条 + 1 NOTE）**：
+1. 高（`enterChat` / `switchTab` / `activate` 每个 `await` 后不重查页签）→ `enterChat` 加 `enterSeq` 世代号 + `alive()`（`list_bots` / `list_projects` / `project_events` / `activate_account` / `accounts_set_visible` / `chatSync` 之后都重查），`switchTab` 在 `await refreshWorkbench()` 后 `if (wb.tab !== tab) return;`，`activate()` chat 分支用 `sameBinding()`；`accounts_set_visible(false)` 与 `chatPollStart()` 只在仍停在聊天页签时执行；`leaveChat()` 递增 `enterSeq` / `syncSeq` + 清 `loading`。
+2. 中（`chatSync` 无账号校验 / 序号）→ `const want = acc.id; const seq = ++chat.syncSeq;`，回来 `if (seq !== chat.syncSeq || chat.accountId !== want) return;`；改绑 / 离开 / 重绑时 `loading = false` 解锁。
+3. 中（`activate_account` 会 `win.show()+set_focus()` 闪窗抢焦点）→ Rust 加 `show: Option<bool>`（`if show.unwrap_or(true) { … }`），chat 两处传 `show: false`；smoke 断言 `args.show === false`（CF10 打红）。
+4. 中（每 4 s 整块重建 stream / sub / side）→ `renderChat(opts)` 的 `keepBody` + `renderChatChrome()`；消息 JSON 未变且无错误时不重建；`renderChatStream` 按 `atBottom` 保持 `scrollTop`（CF15 打红）。
+5. 中（`#chat-page` 绕过 `switchTab`）→ 改 `await switchTab("accounts"); await activate(acc.id);`（CF16 打红）。
+6. 中（硬编码色 `#f7dfd8` / `#7c2d1c` / `#fff`）→ `:root` 新增 `--flag-soft` `--flag-ink` `--on-accent`，`.chat-banner.err` / `.chat-send` / `.chat-avatar` 改用；段头注释同步改准。
+7. 中（smoke 的 `accounts_set_visible(false)` 用 `some` 恒真、`pop().args` 未判空）→ 改为「进入聊天页签恰好新增 2 次（switchTab + enterChat）且都 `visible === false`」；`wakeCall` 先判空再断言 `id === "acc-3" && show === false`；新增 CF10 / CF11 / CF13。
+8. 中（弱断言）→ 概览 tab 断言 `.chat-hist` ≥1 且前 4 个项目名都在；守护 tab 断言「置顶=是（不自动休眠）/ 静音=是（前面 mute 测试又打开了）/ 代理=直连 / 窗口=已打开（隐藏）」且与记录一致、`aria-selected` 随 tab 切换。
+9. 低（缺测 + 死 fixture）→ 新增 20 条断言：离开页签 `chat.poll === null` 且 4.3 s 内无新 extract；重进 rail 复位 / 搜索框清空；4 s 轮询真的再抓一次；消息未变时 `.chat-msg` 是同一个 DOM 节点；轮询保留输入框草稿与搜索框；Escape 清 query；notes / notify rail；extract 抛错 → 资料栏「同步失败」+ 红条，恢复后清；发送失败只红条不算同步失败；导出失败红条；零账号空态；账号被删自动重绑；陈旧回包丢弃；改绑 `show:false`；`#chat-page` 切页签 + 激活（不传 show）。`db.theater.extracts / newSide` 由断言读取；`waits` / `injects` 仍只写，等价覆盖走 `window.__calls` 里的 `theater_wait_composer` / `theater_inject_message`。
+10. 低（文档写「1280×820 截图」）→ 文档改「`--window-size=1280,820`，PNG 视口实测 1254×720」。
+11. 低（样式清单写过头）→ 段头注释改成实情（4px 网格、`--on-accent`、`.rail-btn` / `.chat-link` / `.chat-side-tab` 补 `:disabled`，`.chat-link:active{opacity:.7}`、`.chat-side-tab:active{scale(.97)}`）；阴影写明头像环 + active 胶囊 tab。
+12. 低（状态 / a11y 残留）→ `chat.actionErr` 与 `chat.error` 分开；成功 sync 清 `toast` / `actionErr`；导出失败走 `actionErr`；Escape 清 `chat.query` + 搜索框；重进聊天页签 `rail` 复位 `chat`；`state-changed` 里被删 / 零账号自动重绑；tab 加 `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby`，输入框 `aria-label`，计数 `aria-live`。
+- NOTE（`theater_cmds::activate_window` 在 bot 步骤 / `broadcast_prompt` 时仍会 `win.show()+set_focus()`，后台项目一跑账号窗口会盖到聊天页签上）→ 本轮**未改**（要动 bot 运行时窗口策略），写进下方已知缺口。
+
+**审议后修复（rev67 第 2 轮独立复审：PASS_WITH_NOTES，4 条 LOW 全修）**：
+1. 低（`activate()` 的 chat 分支清了 `chat.query` 没清 `#chat-search` 输入框）→ 加 `$("chat-search").value = "";`；smoke 新增 `chat: a card re-bind clears the search query + box`（CF17 打红）。
+2. 低（`enterChat()` 重新绑定时不清旧气泡：在别的页签时绑定账号被删，回来会挂着旧账号的气泡直到新 extract 回来）→ 记 `prevBinding`，`chat.accountId !== prevBinding` 时 `chat.messages = []`；smoke 新增 `chat: re-entering after the bound account vanished clears the old bubbles before the new extract lands`（CF18 打红）。
+3. 低（文档称 `db.theater.waits / injects / extracts / newSide` 全部被断言读取）→ 第 9 条措辞改准：`extracts` / `newSide` 由断言读取；`waits` / `injects` 仍只写，等价覆盖走 `window.__calls` 里的 `theater_wait_composer` / `theater_inject_message`。
+4. 低（`style.css` 段头称 4px 网格，实际有 14px / 5px 光学微调）→ 注释写明搜索框 / 气泡 / 提示卡横向 14px、行内 code `1px 5px`。
+- 复审 NOTE（不改，写进下方已知缺口）：成功的 4 s 轮询会把发送 / 导出失败的红横幅一并清掉（`hadError` 含 `actionErr`）；`chatSend` / `chatFill` 在 `await theater_wait_composer` 之前取的 `acc.id` 没有 `sameBinding()` 守卫。
+- 重测：`verify-shell/rev67_smoke4.out` **432 passed, 0 failed, 432 total**（`chat:` 66 条）；`verify-shell/rev67_cf_run3.out` 18 条全 rc=1、预期断言命中、`restored identical: True be52efb70838db9c`；`node --check app.js` / `ui_smoke.mjs` OK；最终哈希：`index.html` 38,726 B `4d6b2c3b41e33e57…`、`app.js` 110,107 B `be52efb70838db9c…`、`style.css` 41,737 B `e1223207ac85bb4a…`、`ui_smoke.mjs` 163,611 B `e48d6d995ac40e64…`、`main.rs` 27,677 B `e0de2efe736c4c43…`。
+
+**未验证 / 已知缺口（P8.47）**：
+- 没在真壳（WebView2）里对真账号页面跑过 `theater_*`：smoke 用的是假后端，「隐藏的账号 WebView 里 `eval_with_callback` 能不能稳定跑」这一条没有实测。
+- 后台项目 / bot 步骤 / `broadcast_prompt` 走 `theater_cmds::activate_window` 仍会 `win.show() + set_focus()` → 跑起来时账号窗口会盖到聊天页签上（聊天页签不会自动再隐藏它）；要彻底解决得改 bot 运行时的窗口策略。
+- 深色主题没做（整包目前只有浅色 token；聊天页沿用共享 token，将来换主题会一起跟着变）。
+- 轮询固定 4 s，没有退避；出错后仍继续轮询（每次失败把 `chat.error` 刷成同一条）。
+- 「历史记录」用 `wb.events`（当前选中项目的事件），不是站点自己的历史记录；没选项目时显示提示文案。
+- 导出只写剪贴板，没有落盘文件；头像没有截图里的编辑铅笔；右侧 4 个 tab 是对齐语义（概览 / 守护 / 指纹 / 信），不是 1:1 抄站点功能。
+- 发送后 2 s 的自动刷新是 `setTimeout`，离开页签再回来不会补跑（下一次 4 s 轮询会抓到）。
+- `chatSend` / `chatFill` 在 `await theater_wait_composer` 之前取 `acc.id`，等待期间改绑账号会把消息注入旧账号（smoke 未覆盖）。
+- 一次成功的 4 s 轮询会清掉发送 / 导出失败的红横幅（`chat.actionErr` 计入 `hadError`）。

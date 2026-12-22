@@ -59,6 +59,15 @@ const FAKE_TAURI = String.raw`
   };
   let seq = 0;
   window.__db = db;
+  // P8.47: the account webview side of the chat tab (theater_* command layer)
+  db.theater = {
+    convo: [
+      { role: "user", text: "你好" },
+      { role: "assistant", text: "在的，今天想做什么？" },
+    ],
+    waits: [], injects: [], extracts: [], newSide: [],
+    failExtract: false, delayExtractMs: 0, tagExtract: false,
+  };
 
   function graphOf(botId) {
     return {
@@ -110,6 +119,7 @@ const FAKE_TAURI = String.raw`
   function emit(name, payload) {
     for (const cb of listeners[name] || []) cb({ payload: payload });
   }
+  window.__emit = emit;
   function report(p, st, notes) {
     return { project: p, state: st, notifications: notes || [] };
   }
@@ -333,6 +343,39 @@ const FAKE_TAURI = String.raw`
       return report(p, st, [{ level: "info", message: "project cancelled" }]);
     },
     project_human_decision: (a) => decide(a.projectId, a.nodeId, a.approve),
+    // P8.47: chat tab -> theater_* commands (same arg names the Rust commands take)
+    theater_wait_composer: (a) => {
+      db.theater.waits.push(a);
+      return true;
+    },
+    theater_inject_message: (a) => {
+      db.theater.injects.push(a);
+      if (String(a.text || "").indexOf("FAIL") >= 0) return false;
+      if (a.autoSend) {
+        db.theater.convo.push({ role: "user", text: a.text });
+        db.theater.convo.push({ role: "assistant", text: "收到：" + a.text });
+      }
+      return true;
+    },
+    theater_extract_conversation: (a) => {
+      db.theater.extracts.push(a);
+      if (db.theater.failExtract) throw new Error("账号页面没有响应");
+      const max = a.maxMessages || 6;
+      const tag = db.theater.tagExtract ? "[" + a.accountId + "] " : "";
+      const out = { messages: db.theater.convo.slice(-max).map((m) => ({ role: m.role, text: tag + m.text })), formatted: "" };
+      if (db.theater.delayExtractMs) {
+        const ms = db.theater.delayExtractMs;
+        db.theater.delayExtractMs = 0;
+        return new Promise((r) => setTimeout(() => r(out), ms));
+      }
+      return out;
+    },
+    theater_extract_reply: () => "ok",
+    theater_new_side_chat: (a) => {
+      db.theater.newSide.push(a);
+      db.theater.convo = [];
+      return true;
+    },
     accounts_set_visible: () => null,
     stage_set_bounds: () => null,
     window_minimize: () => null,
@@ -1711,6 +1754,525 @@ const TEST_SRC = String.raw`
   ok("accounts: woken card is no longer hibernated", !cardOf("acc-1").classList.contains("hibernated"), cardOf("acc-1").className);
   openMenuOn("acc-1");
   ok("accounts: woken account menu returns to 休眠释放内存", menuItem("sleep").textContent === "休眠释放内存" && menuItem("reload").disabled === false, menuItem("sleep").textContent + " / reloadDisabled=" + menuItem("reload").disabled);
+
+  // ---- P8.47: 「聊天」 tab — native chat window over the bound account's webview
+  ok(
+    "chat: tab button exists",
+    !!document.querySelector('.tab[data-tab="chat"]') && document.querySelector('.tab[data-tab="chat"]').textContent === "聊天",
+    document.querySelector('.tab[data-tab="chat"]') && document.querySelector('.tab[data-tab="chat"]').textContent
+  );
+  ok("chat: section hidden before switching", $("chat").classList.contains("hidden"));
+  const visFalseBeforeChat = window.__calls.filter((c) => c.cmd === "accounts_set_visible" && c.args.visible === false).length;
+  document.querySelector('.tab[data-tab="chat"]').click();
+  for (let i = 0; i < 150 && $("chat-stream").querySelectorAll(".chat-msg").length === 0; i++) await sleep(20);
+  ok("chat: section visible on chat tab", !$("chat").classList.contains("hidden"));
+  ok("chat: workbench hidden on chat tab", $("workbench").classList.contains("hidden"));
+  ok("chat: account list stays in the sidebar", !$("pane-accounts").classList.contains("hidden"));
+  const visFalseNew = window.__calls.filter((c) => c.cmd === "accounts_set_visible" && c.args.visible === false).slice(visFalseBeforeChat);
+  ok(
+    "chat: entering the chat tab hides the account webviews (switchTab + enterChat, both visible:false)",
+    visFalseNew.length === 2 && visFalseNew.every((c) => c.args.visible === false),
+    visFalseNew.length + " new call(s)"
+  );
+  ok(
+    "chat: binds to the active account",
+    $("chat-name").textContent === "阿墨改" && $("chat-account-chip").textContent === "阿墨改",
+    $("chat-name").textContent + " / " + $("chat-account-chip").textContent
+  );
+  ok(
+    "chat: profile shows connected",
+    $("chat-status").textContent === "已连接" && $("chat-status").classList.contains("on"),
+    $("chat-status").textContent + " / " + $("chat-status").className
+  );
+  const chatExtracts = () => window.__calls.filter((c) => c.cmd === "theater_extract_conversation");
+  ok(
+    "chat: conversation pulled via theater_extract_conversation",
+    chatExtracts().length >= 1 && chatExtracts()[0].args.accountId === "acc-1" && chatExtracts()[0].args.maxMessages === 30 && chatExtracts()[0].args.maxChars === 12000,
+    JSON.stringify(chatExtracts()[0] && chatExtracts()[0].args)
+  );
+  ok(
+    "chat: stream shows the extracted messages",
+    $("chat-stream").querySelectorAll(".chat-msg").length === 2 && $("chat-stream").textContent.indexOf("在的，今天想做什么") >= 0,
+    $("chat-stream").querySelectorAll(".chat-msg").length
+  );
+  ok(
+    "chat: message roles are rendered as bubbles",
+    $("chat-stream").querySelectorAll(".chat-msg.user").length === 1 && $("chat-stream").querySelectorAll(".chat-msg.assistant").length === 1,
+    $("chat-stream").querySelectorAll(".chat-msg.user").length + "/" + $("chat-stream").querySelectorAll(".chat-msg.assistant").length
+  );
+  const railBtns = Array.from(document.querySelectorAll("#chat-rail .rail-btn"));
+  ok(
+    "chat: rail has 10 buttons in order",
+    railBtns.length === 10 && railBtns.map((b) => b.dataset.rail).join(",") === "chat,search,notes,tips,tasks,notify,apps,newchat,export,menu",
+    railBtns.map((b) => b.dataset.rail).join(",")
+  );
+  ok("chat: every rail button has a title + aria-label", railBtns.every((b) => !!b.title && !!b.getAttribute("aria-label")));
+  ok("chat: chat rail button is the active one", document.querySelector('#chat-rail .rail-btn[data-rail="chat"]').classList.contains("active"));
+
+  // search rail: filters the extracted messages, Escape goes back
+  document.querySelector('#chat-rail .rail-btn[data-rail="search"]').click();
+  ok(
+    "chat: search rail reveals the search bar",
+    !$("chat-searchbar").classList.contains("hidden") && $("chat-search-count").textContent === "2 条",
+    $("chat-search-count").textContent
+  );
+  $("chat-search").value = "在的";
+  $("chat-search").dispatchEvent(new Event("input", { bubbles: true }));
+  ok(
+    "chat: search filters the stream",
+    $("chat-stream").querySelectorAll(".chat-msg").length === 1 && $("chat-search-count").textContent === "1 / 2",
+    $("chat-search-count").textContent + " / " + $("chat-stream").querySelectorAll(".chat-msg").length
+  );
+  $("chat-search").value = "没有这条";
+  $("chat-search").dispatchEvent(new Event("input", { bubbles: true }));
+  ok(
+    "chat: search with no hit shows the empty hint",
+    $("chat-stream").querySelectorAll(".chat-msg").length === 0 && $("chat-stream").textContent.indexOf("没有匹配") >= 0,
+    $("chat-stream").textContent
+  );
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  ok(
+    "chat: Escape leaves the search rail",
+    document.querySelector('#chat-rail .rail-btn[data-rail="chat"]').classList.contains("active") &&
+      $("chat-searchbar").classList.contains("hidden") &&
+      $("chat-stream").querySelectorAll(".chat-msg").length === 2,
+    $("chat-stream").querySelectorAll(".chat-msg").length
+  );
+
+  // tips rail: sub panel with the three tips, naming the real commands
+  document.querySelector('#chat-rail .rail-btn[data-rail="tips"]').click();
+  ok(
+    "chat: tips rail swaps the stream for the tips panel",
+    !$("chat-sub").classList.contains("hidden") &&
+      $("chat-stream").classList.contains("hidden") &&
+      $("chat-sub").querySelectorAll(".chat-tip").length === 3 &&
+      $("chat-sub").textContent.indexOf("小贴士 1") >= 0
+  );
+  ok(
+    "chat: tips name the real theater commands",
+    ["theater_extract_conversation", "theater_wait_composer", "theater_inject_message", "theater_new_side_chat", "accounts_set_visible"].every(
+      (k) => $("chat-sub").textContent.indexOf(k) >= 0
+    )
+  );
+
+  // tasks rail: the real project list
+  document.querySelector('#chat-rail .rail-btn[data-rail="tasks"]').click();
+  ok(
+    "chat: tasks rail lists the real projects",
+    window.__db.projects.length > 0 &&
+      $("chat-sub").querySelectorAll(".chat-list li").length === window.__db.projects.length &&
+      window.__db.projects.every((p) => $("chat-sub").textContent.indexOf(p.name) >= 0),
+    $("chat-sub").querySelectorAll(".chat-list li").length + " vs " + window.__db.projects.length
+  );
+
+  // apps rail: the two view buttons
+  document.querySelector('#chat-rail .rail-btn[data-rail="apps"]').click();
+  ok(
+    "chat: apps rail offers the other two tabs",
+    $("chat-sub").querySelectorAll(".chat-link").length === 2 && $("chat-sub").textContent.indexOf("工作台") >= 0 && $("chat-sub").textContent.indexOf("账号") >= 0,
+    $("chat-sub").querySelectorAll(".chat-link").length
+  );
+
+  // menu rail: collapse / restore the profile side
+  document.querySelector('#chat-rail .rail-btn[data-rail="menu"]').click();
+  ok(
+    "chat: menu rail collapses the profile side",
+    $("chat").classList.contains("side-off") && getComputedStyle($("chat-side")).display === "none",
+    getComputedStyle($("chat-side")).display
+  );
+  document.querySelector('#chat-rail .rail-btn[data-rail="menu"]').click();
+  ok(
+    "chat: menu rail restores the profile side",
+    !$("chat").classList.contains("side-off") && getComputedStyle($("chat-side")).display !== "none",
+    getComputedStyle($("chat-side")).display
+  );
+  document.querySelector('#chat-rail .rail-btn[data-rail="chat"]').click();
+
+  // profile side: 4 tabs fed by the real account / bot records
+  const sideTab = (name) => document.querySelector('#chat-side-tabs .chat-side-tab[data-side="' + name + '"]');
+  ok("chat: side panel has 4 tabs", document.querySelectorAll("#chat-side-tabs .chat-side-tab").length === 4);
+  const kvVal = (box, label) => {
+    const hit = Array.from(box.querySelectorAll(".chat-kv")).find((r) => r.children[0] && r.children[0].textContent === label);
+    return hit && hit.children[1] ? hit.children[1].textContent : null;
+  };
+  ok(
+    "chat: list tab shows the real tasks + history rows",
+    $("chat-side-body").textContent.indexOf("预定任务") >= 0 &&
+      $("chat-side-body").textContent.indexOf("历史记录") >= 0 &&
+      $("chat-side-body").querySelectorAll(".chat-hist").length >= 1 &&
+      window.__db.projects.slice(0, 4).every((p) => $("chat-side-body").textContent.indexOf(p.name) >= 0),
+    $("chat-side-body").querySelectorAll(".chat-hist").length + " rows / " + window.__db.projects.length + " projects"
+  );
+  ok(
+    "chat: side tabs expose aria-selected + aria-controls",
+    Array.from(document.querySelectorAll("#chat-side-tabs .chat-side-tab")).every((t) => t.getAttribute("aria-controls") === "chat-side-body" && (t.getAttribute("aria-selected") === "true" || t.getAttribute("aria-selected") === "false")) &&
+      sideTab("list").getAttribute("aria-selected") === "true" &&
+      $("chat-side-body").getAttribute("role") === "tabpanel" &&
+      $("chat-side-body").getAttribute("aria-labelledby") === "chat-side-tab-list",
+    sideTab("list").getAttribute("aria-selected") + " / " + $("chat-side-body").getAttribute("aria-labelledby")
+  );
+  sideTab("fingerprint").click();
+  ok(
+    "chat: fingerprint tab shows the real UA / zoom / partition",
+    $("chat-side-body").textContent.indexOf("MyUA/1.0") >= 0 &&
+      $("chat-side-body").textContent.indexOf("1.25") >= 0 &&
+      $("chat-side-body").textContent.indexOf("accounts/acc-1/") >= 0,
+    $("chat-side-body").textContent
+  );
+  sideTab("shield").click();
+  const acc1Rec = window.__db.accounts.find((a) => a.id === "acc-1");
+  ok(
+    "chat: shield tab reflects the real pin / mute / proxy values",
+    !!acc1Rec && acc1Rec.pinned === true && acc1Rec.muted === true &&
+      kvVal($("chat-side-body"), "置顶") === "是（不自动休眠）" &&
+      kvVal($("chat-side-body"), "静音") === "是" &&
+      kvVal($("chat-side-body"), "代理") === "直连" &&
+      kvVal($("chat-side-body"), "窗口") === "已打开（隐藏）" &&
+      sideTab("shield").getAttribute("aria-selected") === "true" &&
+      sideTab("list").getAttribute("aria-selected") === "false",
+    ["置顶", "静音", "代理", "窗口"].map((k) => k + "=" + kvVal($("chat-side-body"), k)).join(" | ")
+  );
+  sideTab("mail").click();
+  const accBots = window.__db.bots.filter((b) => b.accountId === "acc-1");
+  ok(
+    "chat: mail tab lists the bots bound to this account",
+    accBots.length > 0 && $("chat-side-body").querySelectorAll(".chat-list li").length === accBots.length,
+    $("chat-side-body").querySelectorAll(".chat-list li").length + " vs " + accBots.length
+  );
+  sideTab("list").click();
+
+  // composer: wait_composer -> inject(autoSend=true) -> optimistic bubble -> refresh pulls the reply
+  const waitBefore = window.__calls.filter((c) => c.cmd === "theater_wait_composer").length;
+  const injBefore = window.__calls.filter((c) => c.cmd === "theater_inject_message").length;
+  $("chat-input").value = "帮我写一段 README";
+  $("chat-composer").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && window.__calls.filter((c) => c.cmd === "theater_inject_message").length === injBefore; i++) await sleep(20);
+  await sleep(40);
+  const waitCall = window.__calls.filter((c) => c.cmd === "theater_wait_composer").pop();
+  const injCall = window.__calls.filter((c) => c.cmd === "theater_inject_message").pop();
+  ok(
+    "chat: send waits for the composer first",
+    window.__calls.filter((c) => c.cmd === "theater_wait_composer").length === waitBefore + 1 && !!waitCall && waitCall.args.accountId === "acc-1" && waitCall.args.timeoutMs === 8000,
+    JSON.stringify(waitCall && waitCall.args)
+  );
+  ok(
+    "chat: send injects with autoSend=true",
+    window.__calls.filter((c) => c.cmd === "theater_inject_message").length === injBefore + 1 &&
+      !!injCall && injCall.args.accountId === "acc-1" && injCall.args.text === "帮我写一段 README" && injCall.args.autoSend === true,
+    JSON.stringify(injCall && injCall.args)
+  );
+  ok("chat: composer clears after a successful send", $("chat-input").value === "", $("chat-input").value);
+  ok(
+    "chat: optimistic user bubble appended",
+    $("chat-stream").textContent.indexOf("帮我写一段 README") >= 0 && $("chat-banner").textContent.indexOf("已发送") >= 0,
+    $("chat-banner").textContent
+  );
+  $("chat-refresh").click();
+  for (let i = 0; i < 150 && $("chat-stream").textContent.indexOf("收到：") < 0; i++) await sleep(20);
+  ok(
+    "chat: refresh pulls the reply back",
+    $("chat-stream").textContent.indexOf("收到：帮我写一段 README") >= 0 && $("chat-stream").querySelectorAll(".chat-msg").length === 4,
+    $("chat-stream").querySelectorAll(".chat-msg").length
+  );
+
+  // failed inject -> error banner, input kept
+  $("chat-input").value = "FAIL 这条应该注入失败";
+  $("chat-composer").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && !$("chat-banner").classList.contains("err"); i++) await sleep(20);
+  ok(
+    "chat: a failed inject surfaces an error banner",
+    $("chat-banner").classList.contains("err") && $("chat-banner").textContent.indexOf("注入失败") >= 0 && $("chat-input").value === "FAIL 这条应该注入失败",
+    $("chat-banner").textContent
+  );
+  $("chat-input").value = "";
+  $("chat-refresh").click();
+  for (let i = 0; i < 150 && $("chat-banner").className.indexOf("err") >= 0; i++) await sleep(20);
+  ok("chat: a successful refresh clears the error banner", $("chat-banner").classList.contains("hidden"), $("chat-banner").className);
+
+  // + button: fill the site composer without sending
+  const inj2 = window.__calls.filter((c) => c.cmd === "theater_inject_message").length;
+  $("chat-input").value = "只填不发";
+  $("chat-plus").click();
+  for (let i = 0; i < 150 && window.__calls.filter((c) => c.cmd === "theater_inject_message").length === inj2; i++) await sleep(20);
+  await sleep(30);
+  const fillCall = window.__calls.filter((c) => c.cmd === "theater_inject_message").pop();
+  ok(
+    "chat: + fills the composer without sending",
+    !!fillCall && fillCall.args.text === "只填不发" && fillCall.args.autoSend === false && $("chat-banner").textContent.indexOf("没发送") >= 0,
+    JSON.stringify(fillCall && fillCall.args) + " | " + $("chat-banner").textContent
+  );
+  $("chat-input").value = "";
+
+  // export rail: copy the conversation to the clipboard
+  clipboardText = "";
+  document.querySelector('#chat-rail .rail-btn[data-rail="export"]').click();
+  for (let i = 0; i < 150 && $("chat-banner").textContent.indexOf("已复制") < 0; i++) await sleep(20);
+  ok(
+    "chat: export copies the conversation to the clipboard",
+    clipboardText.indexOf("我：帮我写一段 README") >= 0 && clipboardText.indexOf("助手：收到：") >= 0 && $("chat-banner").textContent.indexOf("已复制") >= 0,
+    clipboardText.slice(0, 40) + " | " + $("chat-banner").textContent
+  );
+
+  // header new-chat button: theater_new_side_chat, stream cleared
+  const sideBefore = window.__db.theater.newSide.length;
+  $("chat-new").click();
+  for (let i = 0; i < 150 && window.__db.theater.newSide.length === sideBefore; i++) await sleep(20);
+  for (let i = 0; i < 150 && $("chat-stream").querySelectorAll(".chat-msg").length > 0; i++) await sleep(20);
+  const sideCall = window.__db.theater.newSide[window.__db.theater.newSide.length - 1];
+  ok(
+    "chat: header new-chat calls theater_new_side_chat",
+    window.__db.theater.newSide.length === sideBefore + 1 && !!sideCall && sideCall.accountId === "acc-1",
+    JSON.stringify(sideCall)
+  );
+  ok(
+    "chat: new side chat clears the stream",
+    $("chat-stream").querySelectorAll(".chat-msg").length === 0 && $("chat-stream").textContent.indexOf("还没抓到对话") >= 0,
+    $("chat-stream").textContent
+  );
+
+  // clicking an account card on the chat tab re-binds instead of leaving the tab
+  const visFalseBeforeBind = window.__calls.filter((c) => c.cmd === "accounts_set_visible" && c.args.visible === false).length;
+  cardOf("acc-3").click();
+  for (let i = 0; i < 150 && $("chat-name").textContent !== "muse-D"; i++) await sleep(20);
+  ok(
+    "chat: clicking an account card re-binds the chat without leaving the tab",
+    $("chat-name").textContent === "muse-D" && !$("chat").classList.contains("hidden") && $("chat-account-chip").textContent === "muse-D",
+    $("chat-name").textContent + " / " + $("chat-account-chip").textContent
+  );
+  const wakeCall = window.__calls.filter((c) => c.cmd === "activate_account").pop();
+  ok(
+    "chat: a hibernated account is woken to host the chat without showing its webview",
+    !!wakeCall && wakeCall.args.id === "acc-3" && wakeCall.args.show === false &&
+      window.__calls.filter((c) => c.cmd === "accounts_set_visible" && c.args.visible === false).length === visFalseBeforeBind + 1,
+    JSON.stringify(wakeCall && wakeCall.args)
+  );
+  ok(
+    "chat: profile status follows the woken account",
+    $("chat-status").textContent === "已连接" && $("chat-status").classList.contains("on"),
+    $("chat-status").textContent
+  );
+
+  // leaving the tab hides the chat window again (rail deliberately left on 「小贴士」)
+  document.querySelector('#chat-rail .rail-btn[data-rail="tips"]').click();
+  document.querySelector('.tab[data-tab="workbench"]').click();
+  await sleep(120);
+  ok(
+    "chat: leaving the tab hides the chat window",
+    $("chat").classList.contains("hidden") && !$("workbench").classList.contains("hidden") && !$("pane-workbench").classList.contains("hidden")
+  );
+  ok("chat: leaving the tab stops the poll timer", chat.poll === null, String(chat.poll));
+  const extAfterLeave = window.__db.theater.extracts.length;
+  await sleep(4300);
+  ok("chat: no poll fires after leaving the tab", window.__db.theater.extracts.length === extAfterLeave, window.__db.theater.extracts.length + " vs " + extAfterLeave);
+
+  // re-enter with a seeded conversation: the rail resets, the poll restarts
+  window.__db.theater.convo = [
+    { role: "user", text: "你好" },
+    { role: "assistant", text: "在的，今天想做什么？" },
+  ];
+  document.querySelector('.tab[data-tab="chat"]').click();
+  for (let i = 0; i < 200 && (chat.poll === null || $("chat-stream").querySelectorAll(".chat-msg").length < 2); i++) await sleep(20);
+  ok(
+    "chat: re-entering resets the rail to the conversation + empties the search box",
+    chat.rail === "chat" && chat.query === "" && $("chat-search").value === "" &&
+      document.querySelector('#chat-rail .rail-btn[data-rail="chat"]').classList.contains("active") &&
+      $("chat-sub").classList.contains("hidden") &&
+      $("chat-stream").querySelectorAll(".chat-msg").length === 2,
+    chat.rail + " / " + JSON.stringify(chat.query) + " / " + $("chat-stream").querySelectorAll(".chat-msg").length
+  );
+
+  // the 4 s poll: re-extracts, keeps the stream DOM, the composer draft and the search box
+  document.querySelector('#chat-rail .rail-btn[data-rail="search"]').click();
+  $("chat-search").value = "在的";
+  $("chat-search").dispatchEvent(new Event("input", { bubbles: true }));
+  $("chat-input").value = "草稿还在吗";
+  const msgNode = $("chat-stream").querySelector(".chat-msg");
+  const extBeforePoll = window.__db.theater.extracts.length;
+  await sleep(4300);
+  ok("chat: the 4 s poll re-extracts the conversation", window.__db.theater.extracts.length > extBeforePoll, window.__db.theater.extracts.length + " vs " + extBeforePoll);
+  ok("chat: an unchanged poll keeps the same stream DOM nodes", !!msgNode && $("chat-stream").querySelector(".chat-msg") === msgNode);
+  ok(
+    "chat: the poll keeps the composer draft + the search box",
+    $("chat-input").value === "草稿还在吗" && $("chat-search").value === "在的" && $("chat-search-count").textContent === "1 / 2",
+    $("chat-input").value + " / " + $("chat-search-count").textContent
+  );
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  ok(
+    "chat: Escape also clears the search query + box",
+    chat.rail === "chat" && chat.query === "" && $("chat-search").value === "" && $("chat-stream").querySelectorAll(".chat-msg").length === 2,
+    chat.rail + " / " + JSON.stringify(chat.query)
+  );
+  $("chat-input").value = "";
+
+  // notes rail: the bound account record
+  const notesAcc = window.__db.accounts.find((a) => a.id === chat.accountId);
+  document.querySelector('#chat-rail .rail-btn[data-rail="notes"]').click();
+  ok(
+    "chat: notes rail shows the bound account record",
+    !!notesAcc && $("chat-sub").querySelectorAll(".chat-kv").length === 4 &&
+      kvVal($("chat-sub"), "备注") === (notesAcc.note || "（没写备注）") &&
+      kvVal($("chat-sub"), "网址") === notesAcc.url &&
+      kvVal($("chat-sub"), "上次同步") !== "还没同步",
+    ["备注", "分组", "网址", "上次同步"].map((k) => k + "=" + kvVal($("chat-sub"), k)).join(" | ")
+  );
+
+  // notify rail: the current project's events (or the hint when no project is selected)
+  document.querySelector('#chat-rail .rail-btn[data-rail="notify"]').click();
+  ok(
+    "chat: notify rail lists the current project's events",
+    wb.projectId ? $("chat-sub").textContent.indexOf("最近的事件") >= 0 : $("chat-sub").textContent.indexOf("还没在工作台选中项目") >= 0,
+    "projectId=" + wb.projectId + " / " + $("chat-sub").textContent.slice(0, 60)
+  );
+  document.querySelector('#chat-rail .rail-btn[data-rail="chat"]').click();
+
+  // extract failure -> 「同步失败」 in the profile side + red banner; a successful sync clears both
+  window.__db.theater.failExtract = true;
+  $("chat-refresh").click();
+  for (let i = 0; i < 150 && !$("chat-banner").classList.contains("err"); i++) await sleep(20);
+  ok(
+    "chat: a failed extract marks the profile side 同步失败",
+    $("chat-status").textContent === "同步失败" && $("chat-status").classList.contains("err") &&
+      $("chat-banner").textContent.indexOf("账号页面没有响应") >= 0 && $("chat-stream").querySelectorAll(".chat-msg").length === 2,
+    $("chat-status").textContent + " / " + $("chat-banner").textContent
+  );
+  window.__db.theater.failExtract = false;
+  $("chat-refresh").click();
+  for (let i = 0; i < 150 && $("chat-status").textContent !== "已连接"; i++) await sleep(20);
+  ok(
+    "chat: a successful sync clears 同步失败 + the banner",
+    $("chat-status").textContent === "已连接" && $("chat-status").classList.contains("on") && $("chat-banner").classList.contains("hidden"),
+    $("chat-status").textContent + " / " + $("chat-banner").className
+  );
+
+  // a failed send is a banner error, not a sync failure
+  $("chat-input").value = "FAIL 这条注入失败";
+  $("chat-composer").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && !$("chat-banner").classList.contains("err"); i++) await sleep(20);
+  ok(
+    "chat: a failed send is a banner error, not a sync failure",
+    $("chat-banner").classList.contains("err") && $("chat-status").textContent === "已连接" && !$("chat-status").classList.contains("err"),
+    $("chat-status").textContent + " / " + $("chat-banner").textContent
+  );
+  $("chat-input").value = "";
+  $("chat-refresh").click();
+  for (let i = 0; i < 150 && !$("chat-banner").classList.contains("hidden"); i++) await sleep(20);
+
+  // a failed export is a red banner too
+  const clipDesc = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: () => Promise.reject(new Error("denied")) },
+  });
+  document.querySelector('#chat-rail .rail-btn[data-rail="export"]').click();
+  for (let i = 0; i < 150 && !$("chat-banner").classList.contains("err"); i++) await sleep(20);
+  ok(
+    "chat: a failed export is a red banner, not a green toast",
+    $("chat-banner").classList.contains("err") && $("chat-banner").textContent.indexOf("复制失败") >= 0,
+    $("chat-banner").className + " / " + $("chat-banner").textContent
+  );
+  Object.defineProperty(navigator, "clipboard", clipDesc);
+
+  // zero accounts -> the unbound empty state (no crash)
+  const savedAccounts = window.__db.accounts.slice();
+  window.__emit("state-changed", { accounts: [], activeAccountId: null, hibernated: [], maxActiveAccounts: 3 });
+  ok(
+    "chat: zero accounts shows the unbound empty state",
+    chat.accountId === null && $("chat-name").textContent === "未绑定账号" && $("chat-account-chip").textContent === "未绑定账号" &&
+      $("chat-stream").textContent.indexOf("还没有绑定账号") >= 0 && $("chat-refresh").disabled === true,
+    $("chat-name").textContent + " / " + $("chat-stream").textContent.slice(0, 24)
+  );
+  window.__emit("state-changed", { accounts: savedAccounts, activeAccountId: "acc-1", hibernated: window.__db.hibernated, maxActiveAccounts: 3 });
+  for (let i = 0; i < 150 && chat.messages.length < 2; i++) await sleep(20);
+  ok(
+    "chat: accounts coming back re-binds the chat",
+    chat.accountId === "acc-1" && $("chat-name").textContent === "阿墨改" && $("chat-stream").querySelectorAll(".chat-msg").length === 2,
+    chat.accountId + " / " + $("chat-name").textContent
+  );
+
+  // the bound account disappears -> the chat re-binds to another account
+  const restAccounts = window.__db.accounts.filter((a) => a.id !== "acc-1");
+  window.__emit("state-changed", { accounts: restAccounts, activeAccountId: null, hibernated: window.__db.hibernated, maxActiveAccounts: 3 });
+  const awakeRec = restAccounts.find((a) => window.__db.hibernated.indexOf(a.id) < 0) || restAccounts[0] || null;
+  ok(
+    "chat: deleting the bound account re-binds the chat to another account",
+    chat.accountId !== "acc-1" && chat.accountId === (awakeRec ? awakeRec.id : null) && $("chat-name").textContent === (awakeRec ? awakeRec.name : "未绑定账号"),
+    chat.accountId + " / " + $("chat-name").textContent
+  );
+  window.__emit("state-changed", { accounts: savedAccounts, activeAccountId: "acc-1", hibernated: window.__db.hibernated, maxActiveAccounts: 3 });
+  await sleep(60);
+
+  // a slow extract reply from the previous binding is dropped after re-binding
+  window.__db.theater.tagExtract = true;
+  window.__db.theater.delayExtractMs = 300;
+  $("chat-refresh").click();
+  await sleep(30);
+  cardOf("acc-1").click();
+  for (let i = 0; i < 150 && chat.accountId !== "acc-1"; i++) await sleep(20);
+  await sleep(500);
+  ok(
+    "chat: a stale extract reply is dropped after re-binding",
+    chat.accountId === "acc-1" && chat.messages.length === 2 && chat.loading === false &&
+      chat.messages.every((m) => String(m.text).indexOf("[acc-1] ") === 0),
+    JSON.stringify(chat.messages.slice(0, 1)) + " loading=" + chat.loading
+  );
+  window.__db.theater.tagExtract = false;
+  const rebindCall = window.__calls.filter((c) => c.cmd === "activate_account").pop();
+  ok(
+    "chat: re-binding on the chat tab passes show:false (no flash, no focus steal)",
+    !!rebindCall && rebindCall.args.id === "acc-1" && rebindCall.args.show === false,
+    JSON.stringify(rebindCall && rebindCall.args)
+  );
+
+  // review round 2 LOW: a card re-bind also empties the search box (query + input value)
+  document.querySelector('#chat-rail .rail-btn[data-rail="search"]').click();
+  $("chat-search").value = "在的";
+  $("chat-search").dispatchEvent(new Event("input", { bubbles: true }));
+  const extBeforeA = window.__db.theater.extracts.length;
+  cardOf("acc-1").click();
+  for (let i = 0; i < 150 && !(window.__db.theater.extracts.length > extBeforeA && chat.loading === false); i++) await sleep(20);
+  ok(
+    "chat: a card re-bind clears the search query + box",
+    chat.accountId === "acc-1" && chat.query === "" && $("chat-search").value === "",
+    chat.accountId + " / " + JSON.stringify(chat.query) + " / " + JSON.stringify($("chat-search").value)
+  );
+
+  // the header "open account page" button leaves the chat tab through switchTab
+  const visTrueBefore = window.__calls.filter((c) => c.cmd === "accounts_set_visible" && c.args.visible === true).length;
+  $("chat-page").click();
+  for (let i = 0; i < 150 && !$("chat").classList.contains("hidden"); i++) await sleep(20);
+  await sleep(60);
+  const pageCall = window.__calls.filter((c) => c.cmd === "activate_account").pop();
+  ok(
+    "chat: the open-page button switches to the accounts tab and activates the account",
+    $("chat").classList.contains("hidden") && !$("pane-accounts").classList.contains("hidden") &&
+      document.querySelector('.tab[data-tab="accounts"]').classList.contains("active") &&
+      chat.poll === null &&
+      window.__calls.filter((c) => c.cmd === "accounts_set_visible" && c.args.visible === true).length === visTrueBefore + 1 &&
+      !!pageCall && pageCall.args.id === "acc-1" && pageCall.args.show === undefined,
+    $("chat").className + " / poll=" + chat.poll + " / " + JSON.stringify(pageCall && pageCall.args)
+  );
+
+  // review round 2 LOW: re-entering after the bound account vanished drops its stale bubbles at once
+  const keepAccounts = window.__db.accounts.slice();
+  const restAfterLeave = keepAccounts.filter((a) => a.id !== "acc-1");
+  const nextBound = restAfterLeave.find((a) => window.__db.hibernated.indexOf(a.id) < 0) || restAfterLeave[0] || null;
+  const oldBubble = $("chat-stream").querySelector(".chat-msg");
+  window.__emit("state-changed", { accounts: restAfterLeave, activeAccountId: null, hibernated: window.__db.hibernated, maxActiveAccounts: 3 });
+  await sleep(60);
+  window.__db.theater.delayExtractMs = 800;
+  document.querySelector('.tab[data-tab="chat"]').click();
+  for (let i = 0; i < 200 && !(chat.accountId === (nextBound ? nextBound.id : null) && chat.loading === true); i++) await sleep(10);
+  ok(
+    "chat: re-entering after the bound account vanished clears the old bubbles before the new extract lands",
+    chat.accountId === (nextBound ? nextBound.id : null) && chat.accountId !== "acc-1" &&
+      chat.loading === true && chat.messages.length === 0 &&
+      $("chat-stream").querySelectorAll(".chat-msg").length === 0,
+    chat.accountId + " / loading=" + chat.loading + " / msgs=" + chat.messages.length + " / oldBubble=" + !!oldBubble
+  );
+  await sleep(1100);
+  window.__db.theater.delayExtractMs = 0;
+  window.__emit("state-changed", { accounts: keepAccounts, activeAccountId: "acc-1", hibernated: window.__db.hibernated, maxActiveAccounts: 3 });
+  await sleep(120);
 
   ok("no console-level failure banner", document.body.textContent.indexOf("failed to boot") < 0);
 
