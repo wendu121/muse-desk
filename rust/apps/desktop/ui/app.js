@@ -2420,16 +2420,26 @@ async function chatNewSideChat() {
   chat.error = "";
   chat.actionErr = "";
   chat.toast = "";
+  let opened = false;
   try {
-    const opened = await invoke("theater_new_side_chat", { accountId: acc.id });
-    if (!opened) throw new Error("没找到「新会话」按钮 —— 先在「账号」页签把它的对话页打开");
-    chat.messages = [];
-    chat.toast = "已开新旁聊";
+    opened = await invoke("theater_new_side_chat", { accountId: acc.id });
   } catch (e) {
     chat.actionErr = String(e && e.message ? e.message : e);
   }
+  if (opened) {
+    chat.messages = [];
+    chat.toast = "已开新旁聊";
+    renderChat();
+    await chatSync();
+    return;
+  }
+  // P8.47 follow-up #3: do NOT run chatSync after a failed new-side-chat. A successful sync
+  // clears chat.actionErr (and chat.toast), which used to wipe the red banner right after it
+  // was set, so the user saw nothing. The banner now stays until the next poll / action.
+  if (!chat.actionErr) {
+    chat.actionErr = "没找到「新会话」按钮 —— 先在「账号」页签把它的对话页打开";
+  }
   renderChat();
-  await chatSync();
 }
 
 async function chatExport() {

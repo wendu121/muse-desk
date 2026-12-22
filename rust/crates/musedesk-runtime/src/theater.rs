@@ -18,7 +18,10 @@ include!("theater_scripts.rs");
 /// side-chats panel (`[data-testid="hatch-side-chats-panel-content"]`), which opens after the
 /// chat-switcher trigger is clicked. Order: legacy compose button -> panel entry -> trigger.
 /// Returns `'compose'` when a "new side chat" entry was clicked, `'trigger'` when the panel was
-/// opened (caller waits `SIDE_CHAT_SETTLE_MS` and calls again), `'none'` otherwise.
+/// opened (caller waits `SIDE_CHAT_SETTLE_MS` and calls again), `'pending'` when the panel is
+/// visible but the entry has not rendered yet (caller waits `SIDE_CHAT_PENDING_MS` and retries —
+/// the panel is only closed by clicking the entry, so it must not click the trigger again), and
+/// `'none'` when there is no trigger at all (e.g. `/thread/new` or a non-chat page).
 pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
   const isVisible = (el) => {
     if (!el) return false;
@@ -46,7 +49,9 @@ pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
       target.click();
       return 'compose';
     }
-    return 'none';
+    // Panel is open but the 「新旁聊」 entry has not rendered yet: stay in the panel and let the
+    // caller retry instead of falling through to the trigger (which would close the panel).
+    return 'pending';
   }
   const trigger = document.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
   if (trigger && isVisible(trigger)) {

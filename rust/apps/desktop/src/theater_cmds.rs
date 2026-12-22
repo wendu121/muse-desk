@@ -20,7 +20,7 @@ use musedesk_runtime::theater::{
     conversation_from_raw, dom_set_composer_script, extract_conversation_script,
     extract_last_reply_script, fallback_context, ConversationContext, COMPOSER_NON_EMPTY_SCRIPT,
     DISPATCH_ENTER_SCRIPT, ERROR_PAGE_ORIGIN_SCRIPT, FALLBACK_CLICK_SEND_SCRIPT, HAS_COMPOSER_SCRIPT,
-    NEW_SIDE_CHAT_SCRIPT,
+    IS_EMPTY_NEW_SIDE_CHAT_SCRIPT, NEW_SIDE_CHAT_SCRIPT,
 };
 use musedesk_runtime::view_spec::account_label;
 use serde::Serialize;
@@ -200,14 +200,48 @@ pub(crate) async fn inject_message(win: &WebviewWindow, text: &str, auto_send: b
     true
 }
 
-/// Opens a new side chat: `NEW_SIDE_CHAT_SCRIPT` returns `compose` (done), `trigger` (menu just
-/// opened — wait and retry) or `none`.
+/// How long `open_new_side_chat` waits before re-checking when the side-chats panel is visible but
+/// the 「新旁聊」 entry has not rendered yet (`NEW_SIDE_CHAT_SCRIPT` -> `'pending'`).
+const SIDE_CHAT_PENDING_MS: u64 = 200;
+/// Attempt budget of `open_new_side_chat`: trigger click + settle, then a few `'pending'` waits.
+const SIDE_CHAT_MAX_ATTEMPTS: usize = 5;
+
+/// True when the account webview already shows an assistant reply — Electron's
+/// `extractLastAssistantReply(wc, 400)` in `clickNewSideChat` (any eval error counts as "no reply").
+async fn has_reply(win: &WebviewWindow) -> bool {
+    match eval_value(win, &extract_last_reply_script(400), 3_000).await {
+        Ok(Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Opens a new side chat.
+///
+/// Already on an empty new side chat -> `true` without clicking anything: Electron's
+/// `clickNewSideChat` returns early when `IS_EMPTY_NEW_SIDE_CHAT_SCRIPT` is true and there is no
+/// assistant reply yet. On the 2026-12-22 live DOM that state is `/thread/new`: the 「新旁聊」
+/// header is in the top strip, and the trigger / panel / legacy compose button are all gone, so
+/// the script alone would answer `'none'` and the old code reported failure.
+///
+/// Otherwise `NEW_SIDE_CHAT_SCRIPT` returns `compose` (done), `trigger` (panel just opened — wait
+/// `SIDE_CHAT_SETTLE_MS` and retry), `pending` (panel visible, entry not rendered yet — wait
+/// `SIDE_CHAT_PENDING_MS` and retry, the panel stays open) or `none` (no entry point on this page).
 pub(crate) async fn open_new_side_chat(win: &WebviewWindow) -> bool {
-    for _ in 0..3 {
+    if matches!(
+        eval_value(win, IS_EMPTY_NEW_SIDE_CHAT_SCRIPT, 3_000).await,
+        Ok(Value::Bool(true))
+    ) && !has_reply(win).await
+    {
+        return true;
+    }
+    for _ in 0..SIDE_CHAT_MAX_ATTEMPTS {
         match eval_value(win, NEW_SIDE_CHAT_SCRIPT, 3_000).await {
             Ok(Value::String(s)) if s == "compose" => return true,
             Ok(Value::String(s)) if s == "trigger" => {
                 tokio::time::sleep(Duration::from_millis(SIDE_CHAT_SETTLE_MS)).await;
+            }
+            Ok(Value::String(s)) if s == "pending" => {
+                tokio::time::sleep(Duration::from_millis(SIDE_CHAT_PENDING_MS)).await;
             }
             _ => return false,
         }
@@ -495,5 +529,54 @@ mod tests {
         assert!(bot.contains(concat!("if !wait_for_composer(&win", ", FIRST_COMPOSER_", "TIMEOUT_MS, &account.url).await {")));
         assert!(bot.contains(concat!("SIDE_CHAT_COMPOSER_", "TIMEOUT_MS, NO_RELOAD_URL).await;")));
         assert!(!bot.contains(concat!("SIDE_CHAT_COMPOSER_", "TIMEOUT_MS, &account.url")));
+    }
+
+    #[test]
+    fn open_new_side_chat_guards_empty_side_chat_and_retries_pending() {
+        // 2026-12-22 live DOM: /thread/new is an empty new side chat (新旁聊 header, no trigger /
+        // panel / compose left), so open_new_side_chat must answer true from Electron's guard
+        // before the script loop; a visible panel whose entry has not rendered returns 'pending'
+        // and is retried after SIDE_CHAT_PENDING_MS (clicking the trigger again would close it).
+        assert_eq!(SIDE_CHAT_PENDING_MS, 200);
+        assert_eq!(SIDE_CHAT_MAX_ATTEMPTS, 5);
+        let src = include_str!("theater_cmds.rs");
+        let i_fn = src
+            .find(concat!("pub(crate) async fn open_new_side_", "chat(win: &WebviewWindow) -> bool {"))
+            .unwrap();
+        let body = &src[i_fn..];
+        let i_empty = body
+            .find(concat!("eval_value(win, IS_EMPTY_NEW_SIDE_", "CHAT_SCRIPT, 3_000)"))
+            .unwrap();
+        let i_reply = body.find(concat!("!has_reply(win).", "await")).unwrap();
+        let i_loop = body.find(concat!("for _ in 0..SIDE_CHAT_", "MAX_ATTEMPTS {")).unwrap();
+        let i_compose = body
+            .find(concat!("Ok(Value::String(s)) if s == \"compose\" => return ", "true,"))
+            .unwrap();
+        let i_trigger = body
+            .find(concat!("Ok(Value::String(s)) if s == \"trigger\" => ", "{"))
+            .unwrap();
+        let i_pending = body
+            .find(concat!("Ok(Value::String(s)) if s == \"pending\" => ", "{"))
+            .unwrap();
+        let i_pending_sleep = body.find(concat!("SIDE_CHAT_PENDING_", "MS)).await;")).unwrap();
+        let i_none = body.find(concat!("_ => return ", "false,")).unwrap();
+        assert!(
+            i_empty < i_reply
+                && i_reply < i_loop
+                && i_loop < i_compose
+                && i_compose < i_trigger
+                && i_trigger < i_pending
+                && i_pending < i_pending_sleep
+                && i_pending_sleep < i_none,
+            "empty-header guard -> loop -> compose -> trigger -> pending -> none"
+        );
+        assert!(body[..i_loop].contains(concat!("Ok(Value::Bool(", "true))")));
+        let i_helper = src
+            .find(concat!("async fn has_reply(win: &WebviewWindow) -> ", "bool {"))
+            .unwrap();
+        assert!(
+            src[i_helper..].contains(concat!("extract_last_reply_script(", "400)")),
+            "Electron parity: extractLastAssistantReply(wc, 400)"
+        );
     }
 }

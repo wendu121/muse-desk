@@ -71,6 +71,28 @@ fn new_side_chat_script_finds_the_panel_entry() {
     assert!(NEW_SIDE_CHAT_SCRIPT.contains("return 'compose';"));
     assert!(NEW_SIDE_CHAT_SCRIPT.contains("return 'trigger';"));
     assert!(NEW_SIDE_CHAT_SCRIPT.contains("return 'none';"));
+    // P8.47 follow-up #3 (reviewer-rev67w2): a visible panel whose entry has not rendered yet is
+    // retryable ('pending'), not a dead end ('none'); and the panel branch (selector + pending
+    // return) must sit BEFORE the trigger branch, otherwise a retry would click the trigger and
+    // close the panel again. Order assertions catch that reorder, which plain contains() cannot.
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("return 'pending';"));
+    let panel_at = NEW_SIDE_CHAT_SCRIPT
+        .find(r#"[data-testid="hatch-side-chats-panel-content"]"#)
+        .expect("panel selector");
+    let pending_at = NEW_SIDE_CHAT_SCRIPT
+        .find("return 'pending';")
+        .expect("pending return");
+    let trigger_at = NEW_SIDE_CHAT_SCRIPT
+        .find(r#"[data-testid="hatch-chat-switcher-trigger"]"#)
+        .expect("trigger selector");
+    let none_at = NEW_SIDE_CHAT_SCRIPT
+        .find("return 'none';")
+        .expect("trailing none");
+    assert!(
+        panel_at < pending_at && pending_at < trigger_at,
+        "panel entry / pending retry must run before the trigger branch"
+    );
+    assert!(trigger_at < none_at, "the trailing 'none' must come after the trigger branch");
 }
 
 #[test]

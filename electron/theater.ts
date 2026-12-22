@@ -982,6 +982,57 @@ export async function sendComposerSubmit(
   }
 }
 
+// 2026-12-22 live DOM (muse-B, `聊天 — haha`): the dedicated `hatch-chat-compose` button is gone.
+// After the chat-switcher trigger opens the side-chats panel
+// (`[data-testid="hatch-side-chats-panel-content"]`), the 「新旁聊」 entry is an untestided
+// `BUTTON` whose text node reads 「新旁聊」 / "New side chat" (measured: SPAN.truncate at
+// 172,442 42x20 inside a BUTTON with no testid / aria-label). Returns the clickable centre of
+// that entry (same visibility + elementFromPoint hit-test rules as `getClickableCenter`), or
+// null when the panel is closed or the entry has not rendered yet.
+const NEW_SIDE_CHAT_ENTRY_SCRIPT = `(() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const panel = document.querySelector('[data-testid="hatch-side-chats-panel-content"]');
+  if (!panel || !isVisible(panel)) return null;
+  const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const t = (node.nodeValue || '').trim();
+    if (!/^(新旁聊|New\\s*side\\s*chat)$/i.test(t)) continue;
+    const el = node.parentElement;
+    if (!el || !isVisible(el)) continue;
+    const btn = el.closest('button, [role="button"], a');
+    const target = btn && isVisible(btn) ? btn : el;
+    const r = target.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) continue;
+    const topEl = document.elementFromPoint(cx, cy);
+    if (topEl && (target.contains(topEl) || topEl.contains(target))) return { x: cx, y: cy };
+    return null;
+  }
+  return null;
+})()`;
+
+async function getNewSideChatEntryCenter(wc: WebContents): Promise<{ x: number; y: number } | null> {
+  if (wc.isDestroyed()) return null;
+  try {
+    return (await wc.executeJavaScript(NEW_SIDE_CHAT_ENTRY_SCRIPT, true)) as {
+      x: number;
+      y: number;
+    } | null;
+  } catch {
+    return null;
+  }
+}
+
 export async function clickNewSideChat(wc: WebContents): Promise<boolean> {
   if (wc.isDestroyed()) return false;
   try {
@@ -997,6 +1048,14 @@ export async function clickNewSideChat(wc: WebContents): Promise<boolean> {
     if (hasEmptyHeader) {
       const existing = await extractLastAssistantReply(wc, 400);
       if (!existing) return true;
+    }
+
+    // Panel already open (e.g. the user left it open): click the 「新旁聊」 entry straight away
+    // instead of clicking the trigger again (which would close the panel).
+    const openEntry = await getNewSideChatEntryCenter(wc);
+    if (openEntry) {
+      await sendRealClick(wc, openEntry.x, openEntry.y);
+      return true;
     }
 
     let trigger = await getClickableCenter(wc, '[data-testid="hatch-chat-switcher-trigger"]');
@@ -1022,6 +1081,18 @@ export async function clickNewSideChat(wc: WebContents): Promise<boolean> {
     if (compose) {
       await sendRealClick(wc, compose.x, compose.y);
       return true;
+    }
+    // 2026-12-22 live DOM: the trigger opens the side-chats panel; the 「新旁聊」 entry inside it
+    // renders asynchronously, so poll a few times for its centre (the panel stays open until the
+    // entry itself is clicked).
+    for (let i = 0; i < 4; i++) {
+      const entry = await getNewSideChatEntryCenter(wc);
+      if (entry) {
+        await sendRealClick(wc, entry.x, entry.y);
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      if (wc.isDestroyed()) return false;
     }
     return false;
   } catch {

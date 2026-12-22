@@ -66,7 +66,7 @@ const FAKE_TAURI = String.raw`
       { role: "assistant", text: "在的，今天想做什么？" },
     ],
     waits: [], injects: [], extracts: [], newSide: [],
-    failExtract: false, delayExtractMs: 0, tagExtract: false,
+    failExtract: false, delayExtractMs: 0, tagExtract: false, failNewSide: false,
   };
 
   function graphOf(botId) {
@@ -373,6 +373,7 @@ const FAKE_TAURI = String.raw`
     theater_extract_reply: () => "ok",
     theater_new_side_chat: (a) => {
       db.theater.newSide.push(a);
+      if (db.theater.failNewSide) return false;
       db.theater.convo = [];
       return true;
     },
@@ -2029,6 +2030,25 @@ const TEST_SRC = String.raw`
     $("chat-stream").querySelectorAll(".chat-msg").length === 0 && $("chat-stream").textContent.indexOf("还没抓到对话") >= 0,
     $("chat-stream").textContent
   );
+
+  // failed new-chat: the red banner must survive. chatNewSideChat used to await chatSync() right
+  // after setting chat.actionErr, and a successful sync cleared actionErr (banner gone in ~1 frame).
+  window.__db.theater.failNewSide = true;
+  const sideFailBefore = window.__db.theater.newSide.length;
+  const extFailBefore = window.__db.theater.extracts.length;
+  $("chat-new").click();
+  for (let i = 0; i < 150 && $("chat-banner").textContent.indexOf("没找到") < 0; i++) await sleep(20);
+  await sleep(80);
+  ok(
+    "chat: a failed new-chat keeps its red banner (no chatSync wipe, no re-extract)",
+    window.__db.theater.newSide.length === sideFailBefore + 1 &&
+      window.__db.theater.extracts.length === extFailBefore &&
+      $("chat-banner").classList.contains("err") &&
+      $("chat-banner").textContent.indexOf("没找到「新会话」按钮") >= 0,
+    "newSide=" + window.__db.theater.newSide.length + " extracts=" + window.__db.theater.extracts.length +
+      " banner=" + $("chat-banner").className + " | " + $("chat-banner").textContent
+  );
+  window.__db.theater.failNewSide = false;
 
   // clicking an account card on the chat tab re-binds instead of leaving the tab
   const visFalseBeforeBind = window.__calls.filter((c) => c.cmd === "accounts_set_visible" && c.args.visible === false).length;
