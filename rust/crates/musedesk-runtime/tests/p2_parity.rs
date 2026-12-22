@@ -60,6 +60,20 @@ fn theater_scripts_keep_electron_selectors() {
 }
 
 #[test]
+fn new_side_chat_script_finds_the_panel_entry() {
+    // 2026-12-22 live DOM: the dedicated compose button is gone; the entry is a 「新旁聊」 button
+    // inside [data-testid="hatch-side-chats-panel-content"], opened by the chat-switcher trigger.
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains(r#"[data-testid="hatch-chat-compose"]"#));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains(r#"[data-testid="hatch-side-chats-panel-content"]"#));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("新旁聊"));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains(r"New\s*side\s*chat"));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains(r#"closest('button, [role="button"], a')"#));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("return 'compose';"));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("return 'trigger';"));
+    assert!(NEW_SIDE_CHAT_SCRIPT.contains("return 'none';"));
+}
+
+#[test]
 fn extract_last_reply_script_clamps_and_substitutes() {
     let s = extract_last_reply_script(50);
     assert!(s.contains("const MAX_LEN = 200;"));

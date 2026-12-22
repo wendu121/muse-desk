@@ -4259,3 +4259,12 @@ NOTE（不改，写进已知缺口）：成功 4 s 轮询会清掉发送 / 导�
 - 对象：工作区 2 个纯文档文件（HEAD `01a7bc6`，无代码改动 → 免对照实验）：`VERIFICATION.md` 590,441 B / 3,069 行 / CRLF 0 bare LF / sha256 `984b8251eda0013b…`；`rust/README.md` 218,509 B / 2,062 行 / CRLF 0 bare LF / sha256 `b9946fddc57480ad…`
 - 第 1 轮结论：**VERDICT: REVISIONS_REQUIRED**（6 中 / 4 低：真站 DOM 坐标 / 面板文本 / `composeAll=0` 无落盘证据、`_tmp_focus.mjs` 的 before false 无落盘、`面板开→关→开` 未观察、`25 s 窗口` 措辞过头、`NEW_SIDE_CHAT_SCRIPT` 与生成器归因错且漏 `IS_EMPTY_NEW_SIDE_CHAT_SCRIPT`、rc / PID 无落盘产物、顶层 diff 措辞、rev-1 断言属推断、前台假设、README 陈旧 `Not verified` 句）
 - 第 2 轮结论：**VERDICT: PASS**（10 条全修，无新无依据 / 矛盾说法；2 条非阻断小注：`taskkill` rc 与收尾 `tasklist` 属 console-only 观察；`_tmp_focus.mjs` before false 仍叙述但已标未落盘、不作证据）
+
+## rev67 follow-up #2：新旁聊脚本修复（theater.rs NEW_SIDE_CHAT_SCRIPT + p2_parity 测试）审议
+
+- 审议者：独立只读 sub-agent `reviewer-rev67w2`（第 1 轮 + 第 2 轮增量复核）；全文留档 `verify-shell/rev67w2_review.md`（第 2 轮含独立审议标记）
+- 对象：工作区 4 个文件（HEAD `f1f0220`）：代码 `rust/crates/musedesk-runtime/src/theater.rs` 9,983 B / sha256 `e1ea0370696b5a2e…`（`NEW_SIDE_CHAT_SCRIPT` 改为 legacy compose → 旁聊面板「新旁聊 / New side chat」入口 → trigger）；测试 `rust/crates/musedesk-runtime/tests/p2_parity.rs` 24,463 B / `2380278ea6b3815a…`（新增 `new_side_chat_script_finds_the_panel_entry`，8 条断言）；文档 `VERIFICATION.md` 597,098 B / 3,078 行 / CRLF 0 bare LF / `93fb86d8174f205f…`；`rust/README.md` 222,082 B / 2,062 行 / CRLF 0 bare LF / `87ac88308ca1b457…`
+- 对照实验：`verify-shell/rev67w2_cf.out` — 回退 `theater.rs` 到 HEAD 后 `p2_parity.rs:67:5` 断言 `hatch-side-chats-panel-content` 失败（rc=101，`0 passed; 1 failed; 23 filtered out`），还原后 24 passed
+- 第 1 轮结论：**VERDICT: REVISIONS_REQUIRED**（1 中 / 7 低：文档 testid 数 35→实为 31、构建「1m 16s」无落盘 log、`taskkill` rc 无落盘、面板可见入口未渲染 → `'none'` 首次即 false 且面板留开、TreeWalker 同名文本理论误点、测试抓不到重排回归、「7→0」是终态、Electron `clickNewSideChat` 同样无面板分支）
+- 第 2 轮结论：**VERDICT: PASS**（8 条全修，仅改两份文档、代码未动；新哈希 `VERIFICATION.md` 597,098 B `93fb86d8174f205f…`、`rust/README.md` 222,082 B `87ac88308ca1b457…`）
+- 证据落盘：`verify-shell/rev67w2_probe.mjs/.out`、`rev67w2_verify.mjs/.out`（10 PASS）、`rev67w2_cargo_test.out`（223 passed）、`rev67w2_cf.out`、`rev67w2_dist.py/.out`、`rev67w2_docfix.py`、`shots-rev67/real_write_newside_ok.png` 149,344 B

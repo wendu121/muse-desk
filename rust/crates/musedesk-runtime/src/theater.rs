@@ -11,9 +11,14 @@ include!("theater_scripts.rs");
 /// Tauri adaptation of `clickNewSideChat` (electron/theater.ts).
 ///
 /// Electron synthesised real mouse input (`sendInputEvent`) because the chat switcher needed
-/// hit-testing; inside our own webview a plain `click()` on the same `data-testid` nodes is
-/// enough. Returns `'compose'` when the "new side chat" entry was clicked, `'trigger'` when the
-/// chat-switcher menu was opened (caller should wait ~380 ms and call again), `'none'` otherwise.
+/// hit-testing; inside our own webview a plain `click()` on the same nodes is enough.
+///
+/// 2026-12-22 live DOM (muse-B, `聊天 — haha`): the dedicated `[data-testid="hatch-chat-compose"]`
+/// button is gone — the 「新旁聊」 entry is an untestided `BUTTON` (text 「新旁聊」) inside the
+/// side-chats panel (`[data-testid="hatch-side-chats-panel-content"]`), which opens after the
+/// chat-switcher trigger is clicked. Order: legacy compose button -> panel entry -> trigger.
+/// Returns `'compose'` when a "new side chat" entry was clicked, `'trigger'` when the panel was
+/// opened (caller waits `SIDE_CHAT_SETTLE_MS` and calls again), `'none'` otherwise.
 pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
   const isVisible = (el) => {
     if (!el) return false;
@@ -26,6 +31,22 @@ pub const NEW_SIDE_CHAT_SCRIPT: &str = r##"(() => {
   if (compose && isVisible(compose)) {
     compose.click();
     return 'compose';
+  }
+  const panel = document.querySelector('[data-testid="hatch-side-chats-panel-content"]');
+  if (panel && isVisible(panel)) {
+    const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const t = (node.nodeValue || '').trim();
+      if (!/^(新旁聊|New\s*side\s*chat)$/i.test(t)) continue;
+      const el = node.parentElement;
+      if (!el || !isVisible(el)) continue;
+      const btn = el.closest('button, [role="button"], a');
+      const target = btn && isVisible(btn) ? btn : el;
+      target.click();
+      return 'compose';
+    }
+    return 'none';
   }
   const trigger = document.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
   if (trigger && isVisible(trigger)) {
