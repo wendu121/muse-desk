@@ -94,6 +94,7 @@
 
           <div id="bots-sec-body" class="sec-body">
           <form id="bot-form" class="stack-form hidden" autocomplete="off">
+            <div id="bot-form-title" class="form-title">新建 Bot</div>
             <input id="b-name" placeholder="Bot 名称（如：主程）" />
             <select id="b-account" title="绑定账号"></select>
             <select id="b-role">
@@ -106,8 +107,9 @@
             <textarea id="b-card" rows="3" placeholder="角色卡：你是谁、怎么干活"></textarea>
             <textarea id="b-format" rows="2" placeholder="输出要求（可选）"></textarea>
             <textarea id="b-memory" rows="2" placeholder="私有记忆（可选）"></textarea>
+            <label class="ins-bot-check" title="停用的 Bot 不参与群聊、Bot 池和派发"><input id="b-enabled" type="checkbox" checked /> 启用</label>
             <div class="form-actions">
-              <button type="submit" class="primary">创建</button>
+              <button type="submit" id="b-submit" class="primary">创建</button>
               <button type="button" id="btn-cancel-bot">取消</button>
             </div>
             <div id="bot-error" class="error"></div>
@@ -191,24 +193,29 @@
                     <div id="ins-bots" class="ins-bots"></div>
                   </div>
                   <div id="ins-group-row" class="hidden">
-                    <label>群聊模式
-                      <select id="ins-group-mode">
-                        <option value="round_robin">顺序轮转（round_robin）</option>
-                        <option value="lead">主持点名（lead · NEXT: 名字）</option>
-                        <option value="auto">决策 Bot 点名（auto）</option>
-                      </select>
-                    </label>
-                    <label>主持 Bot（lead 模式，不选 = 第一位成员）<select id="ins-group-lead"></select></label>
-                    <label>决策 Bot（auto 模式，不选 = 按顺序轮转）<select id="ins-group-decider"></select></label>
-                    <label>审核 Bot（VERDICT: PASS / REWORK）<select id="ins-group-reviewer"></select></label>
-                    <label>打回后从谁重来（不选 = 第一位成员）<select id="ins-group-rework-from"></select></label>
-                    <label>最多打回轮数（0–4，默认 3）<input id="ins-group-max-reworks" type="number" min="0" max="4" step="1" placeholder="3" /></label>
-                    <label>最多发言轮次（1–24，默认 12）<input id="ins-group-max-turns" type="number" min="1" max="24" step="1" placeholder="12" /></label>
-                    <div class="ins-label">群聊成员（按 Bot 列表顺序发言）</div>
+                    <div class="ins-label">群聊成员（按左侧 Bot 顺序发言）</div>
+                    <label class="ins-bot-check ins-group-all"><input id="ins-group-all" type="checkbox" /> 全部 Bot 都进群（以后新建的 Bot 自动加入）</label>
                     <div id="ins-group-bots" class="ins-bots"></div>
-                    <div class="ins-label">可委派的群外 Bot（不选 = 任意启用的 Bot）</div>
-                    <div id="ins-group-delegates" class="ins-bots"></div>
-                    <div class="ins-label">审核 Bot 逐条检查后给出 VERDICT 行；打回后从「打回后从谁重来」重跑一轮</div>
+                    <div id="ins-group-roles" class="ins-group-roles"></div>
+                    <details class="ins-adv">
+                      <summary>高级设置（一般不用动）</summary>
+                      <label>群聊模式
+                        <select id="ins-group-mode">
+                          <option value="round_robin">顺序轮转（round_robin）</option>
+                          <option value="lead">主持点名（lead · NEXT: 名字）</option>
+                          <option value="auto">决策 Bot 点名（auto）</option>
+                        </select>
+                      </label>
+                      <label>主持 Bot（留空 = 角色是 lead 的成员，否则第一位）<select id="ins-group-lead"></select></label>
+                      <label>决策 Bot（留空 = 角色是 judge 的成员；auto 模式用）<select id="ins-group-decider"></select></label>
+                      <label>审核 Bot（留空 = 角色是 reviewer 的成员）<select id="ins-group-reviewer"></select></label>
+                      <label>打回后从谁重来（留空 = 主持 / 第一位成员）<select id="ins-group-rework-from"></select></label>
+                      <label>最多打回轮数（0–4，默认 3）<input id="ins-group-max-reworks" type="number" min="0" max="4" step="1" placeholder="3" /></label>
+                      <label>最多发言轮次（1–24，默认 12）<input id="ins-group-max-turns" type="number" min="1" max="24" step="1" placeholder="12" /></label>
+                      <div class="ins-label">可委派的群外 Bot（不选 = 任意启用的 Bot）</div>
+                      <div id="ins-group-delegates" class="ins-bots"></div>
+                    </details>
+                    <div class="ins-label">每个 Bot 的角色和角色卡在左侧点它的名字改：角色 reviewer 自动当审核、lead 自动主持、judge 自动点名</div>
                   </div>
                   <div id="ins-path-row" class="hidden">
                     <label>文件路径（相对项目目录）<input id="ins-path" placeholder="notes/brief.txt" /></label>
@@ -310,7 +317,7 @@
                     <li>角色卡：用下面的示例（审核 Bot 的回复必须带 <code>VERDICT:</code> 行）</li>
                   </ul>
                   <pre id="guide-reviewer-card">你是圆桌主编。逐条检查上一位成员的发言是否满足任务要求：满足就在最后一行只写 VERDICT: PASS；不满足就在最后一行写 VERDICT: REWORK | 具体要改什么。除此之外不要写别的内容。</pre>
-                  <p>别拿 <code>real-judge-A</code> 这种只会答 1 / 2 的 Bot 当审核 —— 它给不出 <code>VERDICT:</code> 行。角色选 <code>reviewer</code> 只是个标签；真正生效的是第 5 步的「审核 Bot」。面板目前只能新建 / 删除 Bot，想改已有 Bot 就改 <code>%APPDATA%\com.musedesk.rust\workspace\bots.json</code>。</p>
+                  <p>别拿 <code>real-judge-A</code> 这种只会答 1 / 2 的 Bot 当审核 —— 它给不出 <code>VERDICT:</code> 行。角色选 <code>reviewer</code> 就够了：圆桌会自动把它当审核（也可以在高级设置里手动指定）。改已有 Bot 的角色 / 角色卡：左侧点 Bot 的名字，表单会带出它当前的角色、角色卡、输出要求和私有记忆，改完点 <code>保存</code>。</p>
                   <p><button id="guide-fill-bot" class="guide-btn">打开「新建 Bot」并填入示例</button></p>
                 </div>
               </details>
@@ -362,14 +369,13 @@
               <details class="guide-step" data-step="5">
                 <summary><span class="guide-num">5</span>配群聊（选中圆桌节点，看右侧检查器）</summary>
                 <div class="guide-step-body">
+                  <p>只要两件事：</p>
                   <ul>
-                    <li><b>群聊模式</b>：<code>round_robin</code> 顺序轮转（默认）/ <code>lead</code> 主持点名（主持在回复里写 <code>NEXT: 名字</code>）/ <code>auto</code> 让决策 Bot 点名（多花 1 次派发，失败退回轮转）。</li>
-                    <li><b>审核 Bot</b>：选第 0 步的 <code>圆桌主编</code>；不选 = 没有审核，一圈就结束（<code>no_reviewer</code>）。</li>
-                    <li><b>打回后从谁重来</b>：不选 = 第一位成员。</li>
-                    <li><b>最多打回轮数</b> 0–4（默认 3，硬顶 4）；<b>最多发言轮次</b> 1–24（默认 12，硬顶 24，按派发次数算：发言 / 委派 / 决策 Bot 各计 1 次）。</li>
-                    <li><b>群聊成员</b>：勾选上台的 Bot（按左侧 Bot 列表顺序发言，审核 Bot 自动排到最后）。</li>
-                    <li><b>可委派的群外 Bot</b>：不选 = 任意启用的 Bot 都能被 <code>DELEGATE</code> 叫来。</li>
+                    <li><b>全部 Bot 都进群</b>：勾上（新建的圆桌节点默认已勾）。勾上后每个启用的 Bot 都是成员，以后新建的 Bot 自动加入；也可以取消勾选、手动挑成员。</li>
+                    <li><b>给每个 Bot 配角色</b>：左侧点 Bot 的名字改角色和角色卡。角色 <code>reviewer</code> 自动当审核、<code>lead</code> 自动主持、<code>judge</code> 在 <code>auto</code> 模式自动点名；检查器里的成员列表会显示每个 Bot 的角色卡摘要，以及当前的主持 / 审核 / 点名是谁。</li>
                   </ul>
+                  <p>其余都在「高级设置（一般不用动）」里，留空就是按上面的角色自动定：<b>群聊模式</b>（<code>round_robin</code> 顺序轮转（默认）/ <code>lead</code> 主持点名（主持在回复里写 <code>NEXT: 名字</code>）/ <code>auto</code> 让决策 Bot 点名，多花 1 次派发，失败退回轮转）、<b>主持 / 决策 / 审核 Bot</b>、<b>打回后从谁重来</b>、<b>最多打回轮数</b> 0–4（默认 3，硬顶 4）、<b>最多发言轮次</b> 1–24（默认 12，硬顶 24，按派发次数算：发言 / 委派 / 决策 Bot 各计 1 次）、<b>可委派的群外 Bot</b>（不选 = 任意启用的 Bot 都能被 <code>DELEGATE</code> 叫来）。</p>
+                  <p>成员里没有角色是 <code>reviewer</code> 的 Bot、又没在高级设置里手选审核时，就没有审核回合：一圈轮完就结束，输出的 <code>verdict</code> 是 <code>no_reviewer</code>。</p>
                   <p>改完点检查器下面的 <code>保存</code>（就是写回节点 config）。</p>
                 </div>
               </details>

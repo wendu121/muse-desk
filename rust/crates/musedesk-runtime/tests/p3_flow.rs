@@ -725,3 +725,43 @@ fn graph_state_survives_executor_restart() {
     assert!(!exec.state.started);
     assert_eq!(exec.state.runs["in"].state, NodeState::Idle);
 }
+
+#[test]
+fn delete_project_removes_the_directory_and_refuses_bad_ids() {
+    let dir = temp_dir("delete-project");
+    let store = store_at(&dir);
+    let bot = create_bot(
+        &store,
+        BotDraft {
+            account_id: "acc-1".into(),
+            name: "写码".into(),
+            role: Some(BotRole::Worker),
+            ..Default::default()
+        },
+        1_000,
+    )
+    .unwrap();
+    let keep = create_project(&store, project_draft(&bot.id, None), 2_000).unwrap();
+    let gone = create_project(&store, project_draft(&bot.id, None), 2_001).unwrap();
+    // give the doomed project some state + an artifact so the whole tree is exercised
+    let runner = FakeRunner::ok("好的\n\n## ARTIFACT\n- status: DONE\n- files: -\n");
+    let mut exec = Executor::new(store.clone(), load_project(&store, &gone.id).unwrap(), list_bots(&store).unwrap());
+    exec.start(3_000, &runner).unwrap();
+    assert!(store.project_dir(&gone.id).join("state.json").exists());
+    let art_dir = store.project_dir(&gone.id).join("artifacts");
+    assert!(
+        std::fs::read_dir(&art_dir).map(|d| d.count() > 0).unwrap_or(false),
+        "the doomed project wrote at least one artifact"
+    );
+
+    assert!(delete_project(&store, &gone.id).unwrap());
+    assert!(!store.project_dir(&gone.id).exists(), "the whole project dir is gone");
+    let left: Vec<String> = list_projects(&store).unwrap().into_iter().map(|p| p.id).collect();
+    assert_eq!(left, vec![keep.id.clone()], "only the deleted project disappeared");
+    assert!(load_project(&store, &keep.id).is_ok(), "the other project still loads");
+    assert!(!delete_project(&store, &gone.id).unwrap(), "deleting twice returns false");
+    assert!(delete_project(&store, "../..").unwrap_err().contains("invalid project id"));
+    assert!(delete_project(&store, "").unwrap_err().contains("invalid project id"));
+    assert!(delete_project(&store, "proj-1/../../x").unwrap_err().contains("invalid project id"));
+    assert!(store.root().join("projects").exists(), "a refused id never touches the tree");
+}

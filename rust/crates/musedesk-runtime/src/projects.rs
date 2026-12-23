@@ -179,6 +179,34 @@ pub fn load_project(store: &Store, project_id: &str) -> Result<Project, String> 
     store.load_project(project_id).map_err(|e| e.to_string())
 }
 
+/// rev67w11: project ids are file names under `<root>/projects/`, so only the generated shape
+/// (`proj-<hex>-<hex>`, plus `-` / `_` for hand-made fixtures) is accepted. Anything with a
+/// separator, a drive letter or a `..` segment is refused before it can reach `remove_dir_all`.
+pub fn safe_project_id(project_id: &str) -> bool {
+    !project_id.is_empty()
+        && project_id.len() <= 128
+        && !project_id.starts_with('.')
+        && project_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Deletes `<root>/projects/<id>/` — `project.json`, `state.json`, `events.jsonl`, `tasks.jsonl`,
+/// `artifacts/` and the cancel flag. Returns `false` when the project does not exist (deleting a
+/// project twice is not an error). The "is a run in flight?" check belongs to the command layer:
+/// `musedesk-runtime` has no view of the Tauri running-guard set.
+pub fn delete_project(store: &Store, project_id: &str) -> Result<bool, String> {
+    if !safe_project_id(project_id) {
+        return Err(format!("invalid project id: {project_id}"));
+    }
+    let dir = store.project_dir(project_id);
+    if !dir.join("project.json").exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn update_project(
     store: &Store,
     project_id: &str,

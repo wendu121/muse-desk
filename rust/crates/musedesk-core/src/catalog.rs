@@ -68,7 +68,10 @@ fn default_config(kind: NodeKind) -> Value {
         BotPool => json!({ "botIds": [] }),
         // P8.35: every key the executor reads has a default here so the inspector's typed fields
         // and a hand-written config agree. `mode`: round_robin | lead | auto.
+        // rev67w11: `allBots: true` = every enabled Bot is a member (the UI turns it on for new
+        // group nodes); lead / decider / reviewer left empty fall back to the members' Bot roles.
         GroupChat => json!({
+            "allBots": false,
             "botIds": [],
             "mode": "round_robin",
             "leadBotId": "",

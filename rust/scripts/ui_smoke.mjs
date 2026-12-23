@@ -199,7 +199,7 @@ const FAKE_TAURI = String.raw`
     { kind: "input_file", label: "文件输入", inputs: [], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { path: "" } },
     { kind: "bot_chat", label: "Bot 对话", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: { botId: "" } },
     { kind: "bot_pool", label: "Bot 池（扇出）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "json" }], executable: true, defaultConfig: { botIds: [] } },
-    { kind: "group_chat", label: "Bot 群聊（圆桌）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }, { name: "transcript", ty: "json" }], executable: true, defaultConfig: { botIds: [], mode: "round_robin", leadBotId: "", deciderBotId: "", reviewerBotId: "", reworkFrom: "", maxReworks: 3, maxTurns: 12, delegateBotIds: [] } },
+    { kind: "group_chat", label: "Bot 群聊（圆桌）", inputs: [{ name: "task", ty: "text" }, { name: "context", ty: "text" }], outputs: [{ name: "out", ty: "text" }, { name: "transcript", ty: "json" }], executable: true, defaultConfig: { allBots: false, botIds: [], mode: "round_robin", leadBotId: "", deciderBotId: "", reviewerBotId: "", reworkFrom: "", maxReworks: 3, maxTurns: 12, delegateBotIds: [] } },
     { kind: "video_generate", label: "视频生成（站点任务）", inputs: [{ name: "prompt", ty: "text" }, { name: "firstFrame", ty: "text" }, { name: "refImages", ty: "json" }, { name: "context", ty: "text" }], outputs: [{ name: "video", ty: "json" }, { name: "file", ty: "text" }], executable: true, defaultConfig: { botId: "", model: "", durationSec: 8, aspect: "9:16", prompt: "", timeoutSec: 600, pollMs: 3000, busyRetries: 3, maxRefImages: 3 } },
     { kind: "video_compose", label: "视频合成（ffmpeg）", inputs: [{ name: "clips", ty: "json" }, { name: "audio", ty: "text" }], outputs: [{ name: "video", ty: "json" }, { name: "file", ty: "text" }], executable: true, defaultConfig: { aspect: "9:16", height: 1920, fps: 30, fit: "contain", ffmpegPath: "", timeoutSec: 120 } },
     { kind: "merge_concat", label: "合并·拼接", inputs: [{ name: "candidates", ty: "json" }], outputs: [{ name: "out", ty: "text" }], executable: true, defaultConfig: {} },
@@ -266,6 +266,23 @@ const FAKE_TAURI = String.raw`
     delete_bot: (a) => {
       db.bots = db.bots.filter((b) => b.id !== a.id);
       return true;
+    },
+    // rev67w11: role editor (update_bot) + project delete
+    update_bot: (a) => {
+      const b = db.bots.find((x) => x.id === a.id);
+      if (!b) throw new Error("unknown bot: " + a.id);
+      Object.assign(b, a.patch || {});
+      b.updatedAt = 2;
+      return b;
+    },
+    delete_project: (a) => {
+      const before = db.projects.length;
+      db.projects = db.projects.filter((p) => p.id !== a.id);
+      delete db.state[a.id];
+      delete db.events[a.id];
+      delete db.artifacts[a.id];
+      delete db.artifactText[a.id];
+      return db.projects.length !== before;
     },
     list_projects: () => db.projects,
     create_project: (a) => {
@@ -1021,7 +1038,7 @@ const TEST_SRC = String.raw`
   const ggroup = ggraph && ggraph.nodes.find((n) => n.id === "group");
   ok("P8.35: add node → update_project with group_chat", !!ggroup && ggroup.type === "group_chat" && ggroup.title === "Bot 群聊（圆桌）", JSON.stringify(ggroup));
   ok("P8.35: new group defaults to both enabled bots as members", !!ggroup && JSON.stringify(ggroup.config.botIds) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify(ggroup && ggroup.config));
-  ok("P8.35: new group has no reviewer with only 2 bots + reworkFrom = first member", !!ggroup && ggroup.config.reviewerBotId === "" && ggroup.config.reworkFrom === "bot-1", JSON.stringify(ggroup && ggroup.config));
+  ok("P8.35: new group leaves reviewer + reworkFrom empty (role fallback: Lead hosts, Reviewer reviews)", !!ggroup && ggroup.config.reviewerBotId === "" && ggroup.config.reworkFrom === "", JSON.stringify(ggroup && ggroup.config));
   ok("P8.35: new group keeps catalog defaults (mode / maxReworks / maxTurns / delegateBotIds)", !!ggroup && ggroup.config.mode === "round_robin" && ggroup.config.maxReworks === 3 && ggroup.config.maxTurns === 12 && JSON.stringify(ggroup.config.delegateBotIds) === "[]", JSON.stringify(ggroup && ggroup.config));
   ok("P8.35: group card rendered + auto-selected", document.querySelector('.node-card[data-node-id="group"]') && $("ins-id").textContent === "group", $("ins-id").textContent);
   ok("P8.35: group inspector row shown, other kind rows hidden", !$("ins-group-row").classList.contains("hidden") && $("ins-bots-row").classList.contains("hidden") && $("ins-bot-row").classList.contains("hidden") && $("ins-judge-row").classList.contains("hidden") && $("ins-cron-row").classList.contains("hidden"));
@@ -1030,7 +1047,7 @@ const TEST_SRC = String.raw`
   ok("P8.35: delegate checkboxes start empty", document.querySelectorAll("#ins-group-delegates input:checked").length === 0);
   ok("P8.35: mode select defaults to round_robin", $("ins-group-mode").value === "round_robin" && $("ins-group-mode").options.length === 3, $("ins-group-mode").value);
   ok("P8.35: bot selects = none + 2 bots, defaults to none", $("ins-group-lead").options.length === 3 && $("ins-group-decider").options.length === 3 && $("ins-group-reviewer").options.length === 3 && $("ins-group-lead").value === "" && $("ins-group-decider").value === "" && $("ins-group-reviewer").value === "", $("ins-group-lead").options.length + "/" + $("ins-group-lead").value);
-  ok("P8.35: reworkFrom select preselects the first member", $("ins-group-rework-from").options.length === 3 && $("ins-group-rework-from").value === "bot-1", $("ins-group-rework-from").value);
+  ok("P8.35: reworkFrom select defaults to none (empty = the Lead member)", $("ins-group-rework-from").options.length === 3 && $("ins-group-rework-from").value === "", $("ins-group-rework-from").value);
   ok("P8.35: maxReworks / maxTurns inputs show the config values", $("ins-group-max-reworks").value === "3" && $("ins-group-max-turns").value === "12", $("ins-group-max-reworks").value + "/" + $("ins-group-max-turns").value);
   ok("P8.35: memberBotIds picks up the group members", JSON.stringify(updCalls().pop().args.patch.memberBotIds) === JSON.stringify(["bot-1", "bot-2"]), JSON.stringify(updCalls().pop().args.patch.memberBotIds));
   ok("P8.35: group card meta shows member count", document.querySelector('.node-card[data-node-id="group"] .node-meta').textContent.indexOf("2 人群聊") >= 0, document.querySelector('.node-card[data-node-id="group"] .node-meta').textContent);
@@ -1089,6 +1106,203 @@ const TEST_SRC = String.raw`
   $("ins-group-max-reworks").value = "";
   $("ins-group-max-reworks").dispatchEvent(new Event("input"));
   ok("P8.35: blank maxReworks removes the key", !("maxReworks" in JSON.parse($("ins-config").value)), $("ins-config").value);
+
+  // ================= rev67w11: simple group (allBots + role defaults) =================
+  ok("rev67w11: group inspector has the 全部 Bot 都进群 toggle, ticked from config.allBots", !!$("ins-group-all") && $("ins-group-all").checked === true, String($("ins-group-all") && $("ins-group-all").checked));
+  ok(
+    "rev67w11: the old selects live in a collapsed 高级设置 (members stay outside)",
+    (() => {
+      const d = document.querySelector("#ins-group-row details.ins-adv");
+      return !!d && !d.open && !!d.querySelector("#ins-group-mode") && !!d.querySelector("#ins-group-reviewer") && !d.querySelector("#ins-group-bots") && !d.querySelector("#ins-group-all");
+    })(),
+    String(document.querySelector("#ins-group-row details.ins-adv") && document.querySelector("#ins-group-row details.ins-adv").open)
+  );
+  ok(
+    "rev67w11: role summary lists every member with its role and who reviews",
+    (() => {
+      const t = $("ins-group-roles").textContent;
+      // the saved node still carries leadBotId=bot-2 / deciderBotId=bot-1 / reviewerBotId=bot-2 from P8.35
+      return t.indexOf("主程（lead）") >= 0 && t.indexOf("评审（reviewer）") >= 0 && t.indexOf("审核：评审") >= 0 && t.indexOf("主持：评审") >= 0 && t.indexOf("点名：主程") >= 0;
+    })(),
+    $("ins-group-roles").textContent
+  );
+  // clearing the three explicit picks falls back to the members' Bot roles (lead hosts, reviewer reviews)
+  $("ins-group-lead").value = "";
+  $("ins-group-lead").dispatchEvent(new Event("change"));
+  $("ins-group-decider").value = "";
+  $("ins-group-decider").dispatchEvent(new Event("change"));
+  $("ins-group-reviewer").value = "";
+  $("ins-group-reviewer").dispatchEvent(new Event("change"));
+  ok(
+    "rev67w11: blank 主持 / 审核 / 点名 fall back to the Bot roles in the summary",
+    (() => {
+      const c = JSON.parse($("ins-config").value);
+      const t = $("ins-group-roles").textContent;
+      return !("leadBotId" in c) && !("deciderBotId" in c) && !("reviewerBotId" in c) && t.indexOf("主持：主程") >= 0 && t.indexOf("审核：评审") >= 0 && t.indexOf("点名：主程") >= 0;
+    })(),
+    $("ins-config").value + " || " + $("ins-group-roles").textContent
+  );
+  $("ins-group-all").checked = false;
+  $("ins-group-all").dispatchEvent(new Event("change"));
+  ok(
+    "rev67w11: unticking 全部 Bot 都进群 turns allBots off and keeps botIds",
+    (() => {
+      const c = JSON.parse($("ins-config").value);
+      return c.allBots === false && JSON.stringify(c.botIds) === JSON.stringify(["bot-1", "bot-2"]);
+    })(),
+    $("ins-config").value
+  );
+  $("ins-group-all").checked = true;
+  $("ins-group-all").dispatchEvent(new Event("change"));
+  ok(
+    "rev67w11: ticking 全部 Bot 都进群 fills every enabled Bot and turns allBots on",
+    (() => {
+      const c = JSON.parse($("ins-config").value);
+      return c.allBots === true && JSON.stringify(c.botIds) === JSON.stringify(["bot-1", "bot-2"]);
+    })(),
+    $("ins-config").value
+  );
+  // rev67w11 (review LOW-4): with allBots on, a Bot created after the node is ticked too
+  window.__db.bots.push({ id: "bot-3", accountId: "acc-1", name: "新来的", role: "worker", roleCard: "你负责打杂", outputFormat: "Markdown", privateMemory: "", enabled: true, createdAt: 3, updatedAt: 3 });
+  await refreshWorkbench();
+  wb.selectedNodeId = "group";
+  wb.insFor = null;
+  renderInspector();
+  ok(
+    "rev67w11: with allBots on a Bot created later is ticked in the member list and listed in the role summary",
+    (() => {
+      const cbs = [...document.querySelectorAll("#ins-group-bots input[type=checkbox]")];
+      return cbs.some((c) => c.value === "bot-3" && c.checked) && $("ins-group-roles").textContent.indexOf("新来的（worker）") >= 0;
+    })(),
+    $("ins-group-roles").textContent
+  );
+  // rev67w11 (review round-2 LOW-14): unticking 全部 Bot 都进群 keeps the Bot that was just shown ticked
+  $("ins-group-all").checked = false;
+  $("ins-group-all").dispatchEvent(new Event("change"));
+  ok(
+    "rev67w11: unticking 全部 Bot 都进群 keeps the Bot created later (bot-3) as a member",
+    (() => {
+      const c = JSON.parse($("ins-config").value);
+      const cb = [...document.querySelectorAll("#ins-group-bots input[type=checkbox]")].find((x) => x.value === "bot-3");
+      return c.allBots === false && Array.isArray(c.botIds) && c.botIds.indexOf("bot-3") >= 0 && !!cb && cb.checked;
+    })(),
+    $("ins-config").value
+  );
+  window.__db.bots = window.__db.bots.filter((b) => b.id !== "bot-3");
+  await refreshWorkbench();
+  wb.selectedNodeId = "group";
+  wb.insFor = null;
+  renderInspector();
+  // a brand-new round table defaults to "every enabled Bot in the room" and leaves the reviewer
+  // empty on purpose — the executor picks the member whose Bot role is reviewer
+  $("wb-add-node").click();
+  await sleep(30);
+  document.querySelector('#wb-palette .palette-item[data-kind="group_chat"]').click();
+  await sleep(150);
+  const freshGroup = lastGraph().nodes.filter((n) => n.type === "group_chat" && n.id !== "group").pop();
+  ok(
+    "rev67w11: a new group node starts with allBots on and no hard-coded reviewer",
+    !!freshGroup && freshGroup.config.allBots === true && freshGroup.config.reviewerBotId === "" && JSON.stringify(freshGroup.config.botIds) === JSON.stringify(["bot-1", "bot-2"]),
+    JSON.stringify(freshGroup && freshGroup.config)
+  );
+  ok(
+    "rev67w11: the new group's role summary already names the lead + reviewer by Bot role",
+    (() => {
+      const t = $("ins-group-roles").textContent;
+      return wb.selectedNodeId === freshGroup.id && t.indexOf("主持：主程") >= 0 && t.indexOf("审核：评审") >= 0;
+    })(),
+    wb.selectedNodeId + " / " + $("ins-group-roles").textContent
+  );
+  // clean up the probe node again (window.confirm is () => true here) so the rest of the suite
+  // sees the same graph as before
+  $("ins-delete").click();
+  await sleep(150);
+  ok("rev67w11: the probe group node is deleted again", !lastGraph().nodes.some((n) => n.id === freshGroup.id), lastGraph().nodes.map((n) => n.id).join(","));
+
+  // ================= rev67w11: Bot role editor (click a Bot → update_bot) =================
+  const editRow = [...document.querySelectorAll("#bot-list .item")].find((li) => li.textContent.indexOf("评审") >= 0);
+  ok("rev67w11: bot rows are clickable role editors", !!editRow && editRow.title.indexOf("角色") >= 0, editRow && editRow.title);
+  editRow.click();
+  await sleep(40);
+  ok(
+    "rev67w11: clicking a Bot opens the form in edit mode",
+    !$("bot-form").classList.contains("hidden") && wb.editingBotId === "bot-2" && $("bot-form-title").textContent.indexOf("编辑 Bot") === 0 && $("b-submit").textContent === "保存",
+    wb.editingBotId + " / " + $("bot-form-title").textContent + " / " + $("b-submit").textContent
+  );
+  ok(
+    "rev67w11: the form is prefilled from the Bot (name / role / card / enabled)",
+    $("b-name").value === "评审" && $("b-role").value === "reviewer" && $("b-card").value === "" && $("b-enabled").checked === true,
+    [$("b-name").value, $("b-role").value, $("b-card").value.slice(0, 20), $("b-enabled").checked].join(" / ")
+  );
+  $("b-role").value = "worker";
+  $("b-card").value = "你是验收官：逐条核对，最后一行写 VERDICT: PASS 或 VERDICT: REWORK | 原因";
+  $("b-format").value = "Markdown";
+  $("bot-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await sleep(150);
+  const updBot = window.__calls.filter((c) => c.cmd === "update_bot").pop();
+  ok(
+    "rev67w11: submit calls update_bot(id, patch) with the edited role + card",
+    !!updBot && updBot.args.id === "bot-2" && updBot.args.patch.role === "worker" && updBot.args.patch.roleCard.indexOf("VERDICT") >= 0 && updBot.args.patch.enabled === true && updBot.args.patch.name === "评审" && updBot.args.patch.accountId === "acc-1",
+    JSON.stringify(updBot && updBot.args)
+  );
+  ok("rev67w11: editing sends no extra create_bot", window.__calls.filter((c) => c.cmd === "create_bot").length === 2, window.__calls.filter((c) => c.cmd === "create_bot").length);
+  ok(
+    "rev67w11: the form closes and resets to 新建 Bot",
+    $("bot-form").classList.contains("hidden") && wb.editingBotId === null && $("b-submit").textContent === "创建" && $("bot-form-title").textContent === "新建 Bot",
+    wb.editingBotId + " / " + $("b-submit").textContent
+  );
+  ok(
+    "rev67w11: the edited role shows up on the Bot row chip",
+    (() => {
+      const row = [...document.querySelectorAll("#bot-list .item")].find((li) => li.textContent.indexOf("评审") >= 0);
+      return !!row && row.querySelector(".chip.role").textContent === "worker";
+    })(),
+    (() => {
+      const row = [...document.querySelectorAll("#bot-list .item")].find((li) => li.textContent.indexOf("评审") >= 0);
+      return row && row.querySelector(".chip.role").textContent;
+    })()
+  );
+  // the ＋ button always opens a blank "new Bot" form, even right after an edit
+  $("btn-add-bot").click();
+  await sleep(20);
+  ok("rev67w11: ＋ opens a blank 新建 Bot form", !$("bot-form").classList.contains("hidden") && wb.editingBotId === null && $("b-name").value === "" && $("b-submit").textContent === "创建", wb.editingBotId + " / " + $("b-name").value);
+  $("btn-cancel-bot").click();
+
+  // ================= rev67w11: project delete (sidebar ✕ → delete_project) =================
+  $("btn-add-project").click();
+  await sleep(30);
+  $("p-name").value = "待删项目";
+  $("p-brief").value = "马上删掉";
+  $("p-bot").value = "bot-1";
+  $("project-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await sleep(250);
+  const delId = wb.projectId;
+  ok("rev67w11: throwaway project created + selected", !!delId && $("wb-title").textContent === "待删项目", delId + " / " + $("wb-title").textContent);
+  localStorage.setItem("musedesk.layout." + delId, JSON.stringify({ bot: { x: 5, y: 5 } }));
+  const projItems = [...document.querySelectorAll("#project-list .item")];
+  const delLi = projItems.find((li) => li.textContent.indexOf("待删项目") >= 0);
+  ok("rev67w11: every project row has a delete ✕", projItems.length > 0 && projItems.every((li) => !!li.querySelector("button.item-x")), projItems.length);
+  window.confirm = () => false;
+  delLi.querySelector("button.item-x").click();
+  await sleep(60);
+  ok("rev67w11: cancelling the project-delete confirm invokes nothing", window.__calls.filter((c) => c.cmd === "delete_project").length === 0, window.__calls.filter((c) => c.cmd === "delete_project").length);
+  window.confirm = () => true;
+  delLi.querySelector("button.item-x").click();
+  await sleep(200);
+  const delProjCall = window.__calls.filter((c) => c.cmd === "delete_project").pop();
+  ok("rev67w11: confirming invokes delete_project(id) and does not select the project", !!delProjCall && delProjCall.args.id === delId && !window.__calls.some((c) => c.cmd === "get_project" && c.args.id === delId && window.__calls.indexOf(c) > window.__calls.indexOf(delProjCall)), JSON.stringify(delProjCall && delProjCall.args));
+  ok("rev67w11: the deleted project disappears from the sidebar", ![...document.querySelectorAll("#project-list .item")].some((li) => li.textContent.indexOf("待删项目") >= 0));
+  ok(
+    "rev67w11: deleting the on-screen project clears the canvas + selection",
+    wb.projectId === null && wb.project === null && $("wb-title").textContent === "工作台" && document.querySelectorAll("#wb-canvas .node-card").length === 0 && $("wb-inspector").classList.contains("hidden"),
+    wb.projectId + " / " + $("wb-title").textContent + " / cards=" + document.querySelectorAll("#wb-canvas .node-card").length
+  );
+  ok("rev67w11: the deleted project's saved layout is dropped", localStorage.getItem("musedesk.layout." + delId) === null, String(localStorage.getItem("musedesk.layout." + delId)));
+  ok(
+    "rev67w11: the other projects are still listed",
+    wb.projects.length === window.__db.projects.length && wb.projects.some((p) => p.id === "proj-1"),
+    wb.projects.length + " / " + window.__db.projects.length
+  );
 
   // ================= P8.36: canvas drag-to-connect + video nodes =================
   // a fresh project (graphOf: in -> bot -> out) so the geometry is easy to reason about

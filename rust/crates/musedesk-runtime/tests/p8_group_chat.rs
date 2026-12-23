@@ -1351,6 +1351,7 @@ fn group_chat_catalog_default_config_matches_the_executor() {
     assert_eq!(inputs, vec!["task", "context"]);
     assert_eq!(outputs, vec!["out", "transcript"]);
     let def = &info.default_config;
+    assert_eq!(def["allBots"], false, "rev67w11: allBots defaults to off in the catalog");
     assert_eq!(def["botIds"], json!([]));
     assert_eq!(def["mode"], "round_robin");
     assert_eq!(def["leadBotId"], "");
@@ -1533,4 +1534,162 @@ fn group_chat_long_upstream_context_keeps_the_transcript_in_the_prompt() {
     let i_tr = w_prompt.find("## 群聊记录").unwrap();
     let i_up = w_prompt.find("## 上游输入").unwrap();
     assert!(i_tr < i_up, "the transcript comes before the upstream context");
+}
+
+// ---------------------------------------------------------------------------
+// rev67w11: simple group — allBots + role-driven lead / decider / reviewer
+// ---------------------------------------------------------------------------
+
+fn role_draft(name: &str, role: BotRole) -> BotDraft {
+    BotDraft {
+        role: Some(role),
+        ..bot_draft(name)
+    }
+}
+
+#[test]
+fn group_chat_all_bots_puts_every_enabled_bot_in_the_room() {
+    let (store, project, b) = setup("all-bots", &["策划", "写码", "验收"]);
+    let (a, w, c) = (&b[0], &b[1], &b[2]);
+    update_bot(
+        &store,
+        &w.id,
+        BotPatch {
+            enabled: Some(false),
+            ..Default::default()
+        },
+        1_100,
+    )
+    .unwrap();
+    // `botIds` is empty on purpose: `allBots` alone defines the member list
+    let runner = SeqRunner::new().text(a, "方案").text(c, "验收");
+    let exec = run_group(
+        &store,
+        &project,
+        json!({ "allBots": true, "botIds": [] }),
+        &runner,
+    );
+    let out = exec.state.runs["g"].output.clone().unwrap();
+    assert_eq!(out["verdict"], "no_reviewer", "{out}");
+    // setup() also creates the project placeholder bot (enabled) — it is in the room too,
+    // while the disabled 写码 is not
+    let all = list_bots(&store).unwrap();
+    let placeholder = all.iter().find(|x| x.name == "占位成员").unwrap();
+    assert_eq!(out["turns"].as_u64(), Some(3), "{out}");
+    assert_eq!(
+        runner.bot_order(),
+        vec![a.id.clone(), c.id.clone(), placeholder.id.clone()],
+        "allBots = every enabled bot, disabled ones are not dispatched"
+    );
+    // allBots with zero enabled bots is a config error, not an empty room
+    update_bot(
+        &store,
+        &placeholder.id,
+        BotPatch {
+            enabled: Some(false),
+            ..Default::default()
+        },
+        1_200,
+    )
+    .unwrap();
+    update_bot(
+        &store,
+        &a.id,
+        BotPatch {
+            enabled: Some(false),
+            ..Default::default()
+        },
+        1_200,
+    )
+    .unwrap();
+    update_bot(
+        &store,
+        &c.id,
+        BotPatch {
+            enabled: Some(false),
+            ..Default::default()
+        },
+        1_200,
+    )
+    .unwrap();
+    set_graph(&store, &project.id, group_graph(json!({ "allBots": true })));
+    let mut exec2 = exec_for(&store, &project.id);
+    exec2.start(4_000, &SeqRunner::new()).unwrap();
+    assert_eq!(exec2.state.runs["g"].state, NodeState::Failed);
+    let err = exec2.state.runs["g"].error.clone().unwrap_or_default();
+    assert!(err.contains("allBots is on but there is no enabled bot"), "{err}");
+    assert_eq!(exec2.state.runs["g"].attempt, 1, "a config error is not retried");
+}
+
+#[test]
+fn group_chat_role_defaults_pick_the_lead_and_the_reviewer() {
+    let dir = temp_dir("role-defaults");
+    let store = Store::new(&dir);
+    // creation order = ring order: 写码(worker) → 主持(lead) → 验收(reviewer) → 裁判(judge)
+    let w = create_bot(&store, bot_draft("写码"), 1_000).unwrap();
+    let l = create_bot(&store, role_draft("主持", BotRole::Lead), 1_001).unwrap();
+    let r = create_bot(&store, role_draft("验收", BotRole::Reviewer), 1_002).unwrap();
+    let j = create_bot(&store, role_draft("裁判", BotRole::Judge), 1_003).unwrap();
+    let project = create_project(&store, project_draft(&w.id), 2_000).unwrap();
+
+    // lead mode + allBots, no leadBotId / reviewerBotId / reworkFrom in the config:
+    // the Lead role starts the round, the Reviewer role closes it and gates with VERDICT
+    let runner = SeqRunner::new()
+        .text(&l, "先分工")
+        .text(&j, "裁判意见")
+        .text(&w, "写码")
+        .text(&r, "VERDICT: PASS");
+    let exec = run_group(
+        &store,
+        &project,
+        json!({ "allBots": true, "mode": "lead" }),
+        &runner,
+    );
+    let out = exec.state.runs["g"].output.clone().unwrap();
+    assert_eq!(out["verdict"], "pass", "{out}");
+    assert_eq!(out["turns"].as_u64(), Some(4), "{out}");
+    assert_eq!(
+        runner.bot_order(),
+        vec![l.id.clone(), j.id.clone(), w.id.clone(), r.id.clone()],
+        "the Lead role opens the round, the Reviewer role closes it"
+    );
+    let tr = out["transcript"].as_array().unwrap();
+    assert_eq!(tr[3]["kind"], "review", "{out}");
+    assert_eq!(tr[3]["botId"], r.id.as_str());
+
+    // an explicit reviewerBotId still wins over the role: 写码 reviews, 验收 speaks as a worker
+    let runner2 = SeqRunner::new()
+        .text(&l, "方案")
+        .text(&r, "验收意见")
+        .text(&j, "裁判意见")
+        .text(&w, "VERDICT: PASS");
+    let exec2 = run_group(
+        &store,
+        &project,
+        json!({ "allBots": true, "reviewerBotId": w.id }),
+        &runner2,
+    );
+    let out2 = exec2.state.runs["g"].output.clone().unwrap();
+    assert_eq!(out2["verdict"], "pass", "{out2}");
+    let tr2 = out2["transcript"].as_array().unwrap();
+    assert_eq!(tr2.last().unwrap()["botId"], w.id.as_str(), "{out2}");
+    assert_eq!(tr2.last().unwrap()["kind"], "review", "{out2}");
+    assert_eq!(runner2.bot_order().last(), Some(&w.id), "explicit reviewer speaks last");
+
+    // auto mode without deciderBotId: the Judge role is the decider
+    let runner3 = SeqRunner::new();
+    let exec3 = run_group(
+        &store,
+        &project,
+        json!({ "allBots": true, "mode": "auto", "maxTurns": 2 }),
+        &runner3,
+    );
+    let _ = exec3;
+    let judge_calls = runner3.calls_for(&j.id);
+    assert_eq!(judge_calls.len(), 1, "the Judge role was asked to pick the next speaker");
+    assert!(
+        judge_calls[0].contains("群聊主持人") && judge_calls[0].contains("裁判"),
+        "decider prompt: {}",
+        judge_calls[0]
+    );
 }

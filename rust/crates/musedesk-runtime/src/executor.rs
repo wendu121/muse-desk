@@ -26,7 +26,7 @@ use crate::video::{
     VideoSubmit, VideoTask, VideoTaskStore, MAX_BUSY_BACKOFF_MS,
 };
 use musedesk_core::contract::{parse_output_contract, OutputContract};
-use musedesk_core::domain::{Bot, Id, NodeKind, Project, ProjectEvent, ProjectStatus};
+use musedesk_core::domain::{Bot, BotRole, Id, NodeKind, Project, ProjectEvent, ProjectStatus};
 use musedesk_core::graph::{reduce_graph, Command, GraphInput, GraphState};
 use musedesk_core::prompt::{assemble_prompt, truncate_chars, PromptCtx, MAX_ARTIFACT_CHARS};
 use musedesk_core::store::{atomic_write, Store};
@@ -1344,6 +1344,11 @@ impl Executor {
     /// Every turn is one dispatch: the node's own dispatch pays for turn 1 and `Fanout` pays
     /// for each later turn (charged before the turn runs, so a mid-group failure cannot skip
     /// the accounting). `maxTurns` (default 12, ceiling 24) bounds the whole node.
+    ///
+    /// rev67w11 "simple group": `allBots: true` puts every enabled Bot in the room (the member
+    /// list follows bots.json), and an empty `leadBotId` / `deciderBotId` / `reviewerBotId` /
+    /// `reworkFrom` is filled from the members' Bot roles (lead → `lead`, judge → decider,
+    /// reviewer → reviewer, rework restarts at the lead). Explicit config keys still win.
     fn run_group_chat<R: NodeRunner>(
         &mut self,
         node_id: &str,
@@ -1362,32 +1367,49 @@ impl Executor {
         let cfg = &node.config;
 
         // ---- members: deduped, unknown / disabled ones are reported in `skipped` ----
-        let raw_ids: Vec<String> = match cfg.get("botIds").or_else(|| cfg.get("bot_ids")) {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(a)) => {
-                let mut ids = Vec::with_capacity(a.len());
-                for v in a {
-                    match v.as_str() {
-                        Some(s) => ids.push(s.to_string()),
-                        None => {
-                            return Err(NodeFail::config(format!(
-                                "group_chat {node_id}: config.botIds must contain only bot id strings, got {v}"
-                            )))
+        // rev67w11: `allBots: true` = "every enabled Bot is in the room" — the member list
+        // follows bots.json, so a Bot created later joins without touching the node config.
+        let all_bots = cfg
+            .get("allBots")
+            .or_else(|| cfg.get("all_bots"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_ids: Vec<String> = if all_bots {
+            self.bots
+                .iter()
+                .filter(|b| b.enabled)
+                .map(|b| b.id.clone())
+                .collect()
+        } else {
+            match cfg.get("botIds").or_else(|| cfg.get("bot_ids")) {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => {
+                    let mut ids = Vec::with_capacity(a.len());
+                    for v in a {
+                        match v.as_str() {
+                            Some(s) => ids.push(s.to_string()),
+                            None => {
+                                return Err(NodeFail::config(format!(
+                                    "group_chat {node_id}: config.botIds must contain only bot id strings, got {v}"
+                                )))
+                            }
                         }
                     }
+                    ids
                 }
-                ids
-            }
-            Some(other) => {
-                return Err(NodeFail::config(format!(
-                    "group_chat {node_id}: config.botIds must be an array of bot ids, got {other}"
-                )))
+                Some(other) => {
+                    return Err(NodeFail::config(format!(
+                        "group_chat {node_id}: config.botIds must be an array of bot ids, got {other}"
+                    )))
+                }
             }
         };
         if raw_ids.is_empty() {
-            return Err(NodeFail::config(format!(
-                "group_chat {node_id}: config.botIds is required (no members)"
-            )));
+            return Err(NodeFail::config(if all_bots {
+                format!("group_chat {node_id}: allBots is on but there is no enabled bot")
+            } else {
+                format!("group_chat {node_id}: config.botIds is required (no members)")
+            }));
         }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut skipped: Vec<Value> = Vec::new();
@@ -1430,6 +1452,20 @@ impl Executor {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
+        // rev67w11: role defaults. A member whose Bot role is lead / reviewer / judge is picked
+        // automatically when the node config leaves the matching key empty — the group is
+        // configured by giving each Bot its role instead of wiring five selects by hand.
+        // Explicit keys always win (and are still validated against the member list).
+        let member_with_role = |role: BotRole| -> Option<String> {
+            member_ids
+                .iter()
+                .find(|id| {
+                    self.bots
+                        .iter()
+                        .any(|b| &b.id == *id && b.role == role)
+                })
+                .cloned()
+        };
         let lead_id = match opt_id(&["leadBotId", "lead_bot_id"]) {
             Some(id) if !member_ids.contains(&id) => {
                 return Err(NodeFail::config(format!(
@@ -1437,7 +1473,7 @@ impl Executor {
                 )))
             }
             Some(id) => id,
-            None => member_ids[0].clone(),
+            None => member_with_role(BotRole::Lead).unwrap_or_else(|| member_ids[0].clone()),
         };
         let named_bot = |role: &str, id: String| -> Result<String, NodeFail> {
             match self.bots.iter().find(|b| b.id == id) {
@@ -1452,11 +1488,11 @@ impl Executor {
         };
         let decider_id = match opt_id(&["deciderBotId", "decider_bot_id"]) {
             Some(id) => Some(named_bot("decider", id)?),
-            None => None,
+            None => member_with_role(BotRole::Judge).or_else(|| member_with_role(BotRole::Lead)),
         };
         let reviewer_id = match opt_id(&["reviewerBotId", "reviewer_bot_id"]) {
             Some(id) => Some(named_bot("reviewer", id)?),
-            None => None,
+            None => member_with_role(BotRole::Reviewer),
         };
         let rework_from = match opt_id(&["reworkFrom", "rework_from"]) {
             Some(id) if !member_ids.contains(&id) => {
@@ -1465,7 +1501,7 @@ impl Executor {
                 )))
             }
             Some(id) => id,
-            None => member_ids[0].clone(),
+            None => lead_id.clone(),
         };
         let max_reworks = cfg
             .get("maxReworks")

@@ -905,6 +905,7 @@ fn main() {
             bot_cmds::create_project,
             bot_cmds::update_project,
             bot_cmds::get_project,
+            bot_cmds::delete_project,
             bot_cmds::graph_catalog,
             bot_cmds::project_events,
             bot_cmds::project_graph_state,

@@ -46,6 +46,8 @@ let wb = {
   previewUrl: null,
   /* P8.46: in-panel round-table tutorial overlay (header 「圆桌教程」) */
   guideOpen: false,
+  /* rev67w11: id of the Bot being edited in the left form (null = the form creates a new Bot) */
+  editingBotId: null,
 };
 
 /* P8.47: 「聊天」 tab — native chat window (icon rail + message stream + composer + profile
@@ -597,7 +599,8 @@ function renderBots() {
   const list = $("bot-list");
   list.textContent = "";
   for (const bot of wb.bots) {
-    const li = el("li", "item");
+    const li = el("li", "item item-bot");
+    li.title = "点击改角色 / 角色卡";
     const main = el("div", "item-main");
     main.appendChild(el("div", "item-name", bot.name));
     main.appendChild(el("div", "item-sub", `账号：${accountName(bot.accountId)}${bot.enabled ? "" : " · 已停用"}`));
@@ -616,6 +619,8 @@ function renderBots() {
       }
     });
     li.appendChild(x);
+    // rev67w11: click the row to edit its role / role card (the ✕ still deletes)
+    li.addEventListener("click", () => openBotForm(bot));
     list.appendChild(li);
   }
 }
@@ -630,9 +635,48 @@ function renderProjects() {
     main.appendChild(el("div", "item-sub", `${p.dispatches}/${p.maxDispatches} 次派发 · ${p.graph.nodes.length} 节点`));
     li.appendChild(main);
     li.appendChild(el("span", `chip status-${p.status}`, p.status));
+    // rev67w11: delete a project from the sidebar (project.json + state + events + artifacts)
+    const x = el("button", "item-x", "✕");
+    x.title = "删除项目";
+    x.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      deleteProjectFlow(p);
+    });
+    li.appendChild(x);
     li.addEventListener("click", () => selectProject(p.id));
     list.appendChild(li);
   }
+}
+
+/* rev67w11: deletes one project. A running step refuses on the Rust side ("项目正在运行…"),
+   which surfaces as an alert and leaves every file alone. Deleting the project that is on
+   screen also clears the canvas selection and its saved node positions. */
+async function deleteProjectFlow(p) {
+  if (wb.busy) return;
+  if (!window.confirm(`删除项目「${p.name}」？\n项目目录、运行状态、事件和产物会一起删掉，不能恢复。`)) return;
+  try {
+    await invoke("delete_project", { id: p.id });
+  } catch (e) {
+    alert(String(e));
+    return;
+  }
+  if (wb.projectId === p.id) {
+    wb.projectId = null;
+    wb.project = null;
+    wb.graphState = null;
+    wb.events = [];
+    wb.artifacts = [];
+    wb.selectedNodeId = null;
+    wb.insFor = null;
+    wb.linkFrom = null;
+    wb.editError = "";
+    try {
+      localStorage.removeItem("musedesk.layout." + p.id);
+    } catch (_) {
+      /* ignore quota / privacy-mode errors */
+    }
+  }
+  await refreshWorkbench();
 }
 
 async function selectProject(id) {
@@ -768,6 +812,10 @@ function memberBotIdsOf(graph) {
     if (n.type === "merge_judge" && cfg.judgeBotId && !ids.includes(cfg.judgeBotId)) ids.push(cfg.judgeBotId);
     // P8.35: a group_chat names its members plus the lead / decider / reviewer bots
     if (n.type === "group_chat") {
+      // rev67w11: `allBots` = every enabled Bot is a member
+      if (cfg.allBots) {
+        for (const b of wb.bots || []) if (b.enabled && !ids.includes(b.id)) ids.push(b.id);
+      }
       if (Array.isArray(cfg.botIds)) {
         for (const b of cfg.botIds) if (b && !ids.includes(b)) ids.push(b);
       }
@@ -855,12 +903,18 @@ async function addNode(kind) {
     if (kind === "bot_pool") config.botIds = first ? [first.id] : [];
     if (kind === "group_chat") {
       // P8.35: default round table = the first two enabled bots as members, the third (if any)
-      // as the outside reviewer; `reworkFrom` starts at the first member
+      // as the outside reviewer; `reworkFrom` starts at the first member.
+      // rev67w11: the simple default is "every enabled Bot is in the room" (`allBots: true`) and
+      // the reviewer is left empty on purpose — the executor picks the member whose Bot role is
+      // reviewer, so changing a Bot's role later keeps working without touching this node.
       const usable = wb.bots.filter((b) => b.enabled);
       const pool = usable.length ? usable : wb.bots;
-      config.botIds = pool.slice(0, 2).map((b) => b.id);
-      config.reviewerBotId = pool.length > 2 ? pool[2].id : "";
-      config.reworkFrom = config.botIds[0] || "";
+      config.allBots = true;
+      config.botIds = pool.map((b) => b.id);
+      config.reviewerBotId = "";
+      // rev67w11 (review LOW-2): leave `reworkFrom` empty — the executor then reworks from the
+      // Lead-role member (or the first member), so a role change later is picked up as well.
+      config.reworkFrom = "";
     }
     g.nodes.push({ id, type: kind, title: info.label, config });
     // park the new card below everything that already has a position
@@ -1400,7 +1454,60 @@ function fillGroupBotChecks(wrap, cur, onChange) {
 function syncGroupBots() {
   const cfg = readConfigArea();
   cfg.botIds = [...document.querySelectorAll("#ins-group-bots input:checked")].map((c) => c.value);
+  const enabledIds = wb.bots.filter((b) => b.enabled).map((b) => b.id);
+  // checking every enabled Bot again turns "全部 Bot 都进群" back on; unchecking any one of them
+  // turns it off — the checkbox and the member list never disagree
+  cfg.allBots = enabledIds.length > 0 && enabledIds.every((id) => cfg.botIds.includes(id));
   writeConfigArea(cfg);
+  $("ins-group-all").checked = !!cfg.allBots;
+  renderGroupRoleList(cfg);
+}
+
+/* rev67w11: the group inspector is members + roles; the 5 old selects live in a collapsed
+   "高级设置". `renderGroupMembers` redraws the member checkboxes and the role summary from the
+   node config (`allBots` = every enabled Bot; empty lead/reviewer/decider fall back to the
+   members' Bot roles). */
+function renderGroupMembers(cfg) {
+  // rev67w11 (review LOW-4): with `allBots` on the member list follows bots.json, so the
+  // checkboxes must be the enabled Bots too — otherwise a Bot created after the node would be
+  // listed in the role summary (and dispatched by the executor) but drawn unchecked, and the
+  // next checkbox click would silently drop it from `botIds`.
+  const memberIds = cfg.allBots
+    ? wb.bots.filter((b) => b.enabled).map((b) => b.id)
+    : Array.isArray(cfg.botIds)
+      ? cfg.botIds
+      : [];
+  fillGroupBotChecks($("ins-group-bots"), memberIds, syncGroupBots);
+  renderGroupRoleList(cfg);
+}
+
+function renderGroupRoleList(cfg) {
+  const box = $("ins-group-roles");
+  if (!box) return;
+  box.textContent = "";
+  const ids = Array.isArray(cfg.botIds) ? cfg.botIds : [];
+  const members = cfg.allBots
+    ? wb.bots.filter((b) => b.enabled)
+    : wb.bots.filter((b) => ids.includes(b.id));
+  if (!members.length) {
+    box.appendChild(el("div", "ins-label", "（还没有成员：勾上面的「全部 Bot 都进群」或单独勾选）"));
+    return;
+  }
+  const pick = (role) => members.find((b) => b.role === role);
+  const byId = (id) => (id ? wb.bots.find((b) => b.id === id) : null);
+  const lead = byId(cfg.leadBotId) || pick("lead");
+  const reviewer = byId(cfg.reviewerBotId) || pick("reviewer");
+  const decider = byId(cfg.deciderBotId) || pick("judge") || pick("lead");
+  for (const b of members) {
+    const card = String(b.roleCard || "").replace(/\s+/g, " ").trim();
+    const brief = card.length > 36 ? card.slice(0, 36) + "…" : card;
+    box.appendChild(
+      el("div", "ins-group-role", `${b.name}（${b.role}）${brief ? "：" + brief : "：（还没写角色卡）"}`)
+    );
+  }
+  box.appendChild(el("div", "ins-group-role", `主持：${lead ? lead.name : "第一位成员"}`));
+  box.appendChild(el("div", "ins-group-role", `审核：${reviewer ? reviewer.name : "无（没有角色是 reviewer 的成员）"}`));
+  box.appendChild(el("div", "ins-group-role", `点名：${decider ? decider.name : "按顺序轮转"}`));
 }
 
 function syncGroupDelegates() {
@@ -1540,21 +1647,18 @@ function renderInspector() {
 
   if (node.type === "group_chat") {
     const cfg = node.config || {};
+    $("ins-group-all").checked = !!cfg.allBots;
     $("ins-group-mode").value =
       typeof cfg.mode === "string" && cfg.mode ? cfg.mode : "round_robin";
-    fillGroupBotSelect($("ins-group-lead"), "（默认：第一位成员）", cfg.leadBotId || "");
-    fillGroupBotSelect($("ins-group-decider"), "（不选：按顺序轮转）", cfg.deciderBotId || "");
-    fillGroupBotSelect($("ins-group-reviewer"), "（不选：无审核）", cfg.reviewerBotId || "");
-    fillGroupBotSelect($("ins-group-rework-from"), "（默认：第一位成员）", cfg.reworkFrom || "");
+    fillGroupBotSelect($("ins-group-lead"), "（默认：角色是 lead 的成员，否则第一位）", cfg.leadBotId || "");
+    fillGroupBotSelect($("ins-group-decider"), "（默认：角色是 judge 的成员）", cfg.deciderBotId || "");
+    fillGroupBotSelect($("ins-group-reviewer"), "（默认：角色是 reviewer 的成员）", cfg.reviewerBotId || "");
+    fillGroupBotSelect($("ins-group-rework-from"), "（默认：主持 / 第一位成员）", cfg.reworkFrom || "");
     $("ins-group-max-reworks").value =
       cfg.maxReworks === undefined || cfg.maxReworks === null ? "" : String(cfg.maxReworks);
     $("ins-group-max-turns").value =
       cfg.maxTurns === undefined || cfg.maxTurns === null ? "" : String(cfg.maxTurns);
-    fillGroupBotChecks(
-      $("ins-group-bots"),
-      Array.isArray(cfg.botIds) ? cfg.botIds : [],
-      syncGroupBots
-    );
+    renderGroupMembers(cfg);
     fillGroupBotChecks(
       $("ins-group-delegates"),
       Array.isArray(cfg.delegateBotIds) ? cfg.delegateBotIds : [],
@@ -1681,11 +1785,19 @@ function renderProject() {
     }
     if (node.type === "group_chat" && node.config) {
       const ids = Array.isArray(node.config.botIds) ? node.config.botIds : [];
-      bits.push(`${ids.length} 人群聊`);
+      const allOn = !!node.config.allBots;
+      const count = allOn ? wb.bots.filter((b) => b.enabled).length : ids.length;
+      bits.push(`${count} 人群聊${allOn ? "（全部）" : ""}`);
       if (node.config.mode && node.config.mode !== "round_robin") bits.push(node.config.mode);
-      if (node.config.reviewerBotId) {
-        const rv = wb.bots.find((b) => b.id === node.config.reviewerBotId);
-        bits.push(`审核 ${rv ? rv.name : node.config.reviewerBotId}`);
+      // rev67w11: an empty reviewerBotId means "whoever has the reviewer Bot role"
+      const rvId =
+        node.config.reviewerBotId ||
+        (allOn
+          ? ((wb.bots.find((b) => b.enabled && b.role === "reviewer") || {}).id || "")
+          : ((wb.bots.find((b) => b.enabled && b.role === "reviewer" && ids.includes(b.id)) || {}).id || ""));
+      if (rvId) {
+        const rv = wb.bots.find((b) => b.id === rvId);
+        bits.push(`审核 ${rv ? rv.name : rvId}`);
       }
     }
     if (node.type === "video_generate" && node.config) {
@@ -2803,17 +2915,62 @@ function toggleBotForm(forceOpen) {
   }
 }
 
+/* rev67w11: the form is both "new Bot" and the role editor. Clicking a Bot in the list fills the
+   form with that Bot and switches the submit to `update_bot`; the ＋ button (or 取消) resets it
+   back to `create_bot`. */
+function resetBotForm() {
+  $("bot-form").reset();
+  $("b-enabled").checked = true;
+  wb.editingBotId = null;
+  $("bot-form-title").textContent = "新建 Bot";
+  $("b-submit").textContent = "创建";
+}
+
+function openBotForm(bot) {
+  toggleBotForm(true);
+  if (!bot) {
+    resetBotForm();
+    return;
+  }
+  wb.editingBotId = bot.id;
+  $("bot-form-title").textContent = `编辑 Bot · ${bot.name}`;
+  $("b-submit").textContent = "保存";
+  $("b-name").value = bot.name || "";
+  $("b-account").value = bot.accountId || "";
+  if ($("b-account").value !== (bot.accountId || "")) {
+    // the bound account was deleted: keep the id visible instead of silently binding acc-1
+    const o = el("option", "", `（未知账号：${bot.accountId || "空"}）`);
+    o.value = bot.accountId || "";
+    $("b-account").appendChild(o);
+    $("b-account").value = bot.accountId || "";
+  }
+  $("b-role").value = bot.role || "worker";
+  $("b-card").value = bot.roleCard || "";
+  $("b-format").value = bot.outputFormat || "";
+  $("b-memory").value = bot.privateMemory || "";
+  $("b-enabled").checked = bot.enabled !== false;
+  $("b-name").focus();
+}
+
 $("btn-add-bot").addEventListener("click", () => {
-  toggleBotForm();
+  const form = $("bot-form");
+  if (form.classList.contains("hidden")) {
+    resetBotForm();
+    toggleBotForm(true);
+  } else {
+    toggleBotForm(false);
+    resetBotForm();
+  }
 });
 
 $("btn-cancel-bot").addEventListener("click", () => {
   $("bot-form").classList.add("hidden");
+  resetBotForm();
 });
 
 $("bot-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const draft = {
+  const fields = {
     accountId: $("b-account").value,
     name: $("b-name").value.trim(),
     role: $("b-role").value,
@@ -2821,14 +2978,20 @@ $("bot-form").addEventListener("submit", async (ev) => {
     outputFormat: $("b-format").value.trim(),
     privateMemory: $("b-memory").value.trim(),
   };
+  const editing = wb.editingBotId;
   try {
-    const bot = await invoke("create_bot", { draft });
-    $("bot-form").reset();
+    const bot = editing
+      ? await invoke("update_bot", {
+          id: editing,
+          patch: Object.assign({ enabled: $("b-enabled").checked }, fields),
+        })
+      : await invoke("create_bot", { draft: fields });
+    resetBotForm();
     $("bot-form").classList.add("hidden");
     $("bot-error").textContent = "";
     await refreshWorkbench();
     fillBotSelect();
-    console.log("created bot", bot.id);
+    console.log(editing ? "updated bot" : "created bot", bot.id);
   } catch (e) {
     $("bot-error").textContent = String(e);
   }
@@ -2956,6 +3119,7 @@ $("wb-guide-toggle").addEventListener("click", () => {
 $("wb-guide-body").addEventListener("toggle", syncGuideToggleAll, true);
 
 $("guide-fill-bot").addEventListener("click", () => {
+  resetBotForm();
   toggleBotForm(true);
   $("b-role").value = "reviewer";
   $("b-name").value = "圆桌主编";
@@ -3006,10 +3170,35 @@ $("ins-cron").addEventListener("input", () => setCfgField("cron", $("ins-cron").
 
 /* ---- P8.35: group_chat typed fields → config JSON ---- */
 
+/* rev67w11: "全部 Bot 都进群" — ticking it fills botIds with every enabled Bot and lets the
+   member list follow bots.json; unticking keeps the current list as an explicit selection. */
+$("ins-group-all").addEventListener("change", () => {
+  const cfg = readConfigArea();
+  const on = $("ins-group-all").checked;
+  cfg.allBots = on;
+  if (on) cfg.botIds = wb.bots.filter((b) => b.enabled).map((b) => b.id);
+  // rev67w11 (review round-2 LOW-14): unticking keeps the list that is on screen — including a
+  // Bot that was created after the node (ticked because allBots was on) — not the stale botIds.
+  else cfg.botIds = [...document.querySelectorAll("#ins-group-bots input:checked")].map((c) => c.value);
+  writeConfigArea(cfg);
+  renderGroupMembers(cfg);
+});
+
 $("ins-group-mode").addEventListener("change", () => setCfgField("mode", $("ins-group-mode").value));
-$("ins-group-lead").addEventListener("change", () => setCfgField("leadBotId", $("ins-group-lead").value));
-$("ins-group-decider").addEventListener("change", () => setCfgField("deciderBotId", $("ins-group-decider").value));
-$("ins-group-reviewer").addEventListener("change", () => setCfgField("reviewerBotId", $("ins-group-reviewer").value));
+/* rev67w11: picking / clearing a host, decider or reviewer redraws the role summary underneath the
+   member list, so the "主持 / 审核 / 点名" lines always match the config that will be saved. */
+$("ins-group-lead").addEventListener("change", () => {
+  setCfgField("leadBotId", $("ins-group-lead").value);
+  renderGroupRoleList(readConfigArea());
+});
+$("ins-group-decider").addEventListener("change", () => {
+  setCfgField("deciderBotId", $("ins-group-decider").value);
+  renderGroupRoleList(readConfigArea());
+});
+$("ins-group-reviewer").addEventListener("change", () => {
+  setCfgField("reviewerBotId", $("ins-group-reviewer").value);
+  renderGroupRoleList(readConfigArea());
+});
 $("ins-group-rework-from").addEventListener("change", () => setCfgField("reworkFrom", $("ins-group-rework-from").value));
 $("ins-group-max-reworks").addEventListener("input", () => {
   const raw = $("ins-group-max-reworks").value.trim();

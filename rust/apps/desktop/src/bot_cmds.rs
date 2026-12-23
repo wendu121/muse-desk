@@ -23,8 +23,8 @@ use musedesk_runtime::handoff::{
     SIDE_CHAT_COMPOSER_TIMEOUT_MS, SIDE_CHAT_SETTLE_MS,
 };
 use musedesk_runtime::projects::{
-    create_project as proj_create, list_projects as proj_list, load_project as proj_load,
-    update_project as proj_update, ProjectDraft, ProjectPatch,
+    create_project as proj_create, delete_project as proj_delete, list_projects as proj_list,
+    load_project as proj_load, update_project as proj_update, ProjectDraft, ProjectPatch,
 };
 use musedesk_runtime::site::is_muse_host;
 use musedesk_runtime::theater::extract_last_reply_script;
@@ -146,6 +146,22 @@ pub fn update_project(
 #[tauri::command]
 pub fn get_project(state: State<'_, AppState>, id: String) -> Result<Project, String> {
     proj_load(&workspace(&state), &id)
+}
+
+/// rev67w11: deletes a project (`projects/<id>/` — project.json, state.json, events, artifacts).
+/// Refuses while an executor step is in flight for that project: the step would keep writing
+/// into the directory being removed. Cancel first, then delete.
+#[tauri::command]
+pub fn delete_project(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    delete_project_checked(&workspace(&state), &id)
+}
+
+/// The guard split out of the command so it is unit-testable without a Tauri `AppState`.
+fn delete_project_checked(store: &Store, project_id: &str) -> Result<bool, String> {
+    if is_running(project_id) {
+        return Err("项目正在运行：先点「取消」，等这一步停下来再删除".to_string());
+    }
+    proj_delete(store, project_id)
 }
 
 /// Palette metadata for the canvas editor: every node kind with its ports, default config
@@ -1592,6 +1608,45 @@ mod tests {
             RunningGuard::try_enter(id).is_some(),
             "the guard must be released on drop"
         );
+    }
+
+    #[test]
+    fn delete_project_is_refused_while_a_step_is_running() {
+        let dir = std::env::temp_dir().join(format!("musedesk-delete-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir);
+        let project = proj_create(
+            &store,
+            ProjectDraft {
+                name: "删除守卫".to_string(),
+                member_bot_ids: vec!["bot-1".to_string()],
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+        let guard = RunningGuard::try_enter(&project.id).unwrap();
+        let err = delete_project_checked(&store, &project.id).unwrap_err();
+        assert!(err.contains("正在运行"), "{err}");
+        assert!(
+            store.project_dir(&project.id).join("project.json").exists(),
+            "a refused delete must keep every file on disk"
+        );
+        drop(guard);
+        assert!(delete_project_checked(&store, &project.id).unwrap());
+        assert!(
+            !store.project_dir(&project.id).exists(),
+            "the project directory is gone after the delete"
+        );
+        assert!(
+            !delete_project_checked(&store, &project.id).unwrap(),
+            "deleting an unknown project is a no-op, not an error"
+        );
+        // a traversal id is refused before it can reach remove_dir_all
+        let err = delete_project_checked(&store, "../..").unwrap_err();
+        assert!(err.contains("invalid project id"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
