@@ -102,6 +102,174 @@ pub(crate) fn apply_rect(win: &WebviewWindow, rect: LogicalRect) -> Result<(), S
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Popup routing (Electron parity: `viewManager.configurePopupRouting`)
+//
+// The site opens external pages — the 「设置 → 通用 → Meta 账户」 row (accounts center), OAuth /
+// login hand-offs, help / legal links — with `window.open()` or `<a target="_blank">`. Both turn
+// into a WebView2 `NewWindowRequested` event. wry only forwards it when the webview registered
+// `with_new_window_req_handler`; **without** `on_new_window` it calls `args.SetHandled(true)`
+// (wry-0.58.2 `webview2/mod.rs:897`), i.e. the request is swallowed and the click does nothing.
+// Electron's `setWindowOpenHandler` allows the popup, which is why the same click works there.
+//
+// Mirror Electron: `mailto:` / `tel:` go to the OS handler and open no window; `http(s)` opens a
+// real popup window that reuses the caller's WebView2 environment (`window_features(features)` on
+// Windows) so the popup is in the same session / cookie jar as the account; auth-looking URLs get
+// 540x720 and everything else 1120x780; a popup carries the same routing for nested popups.
+// ---------------------------------------------------------------------------
+
+static POPUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewWindowAction {
+    /// hand the URL to the OS default handler, no window (`mailto:`, `tel:`)
+    External,
+    /// open an in-app popup window sharing the account session
+    Window,
+    /// refuse (javascript:, file:, data:, …)
+    Deny,
+}
+
+fn classify_new_window(url: &tauri::Url) -> NewWindowAction {
+    match url.scheme() {
+        "mailto" | "tel" => NewWindowAction::External,
+        "http" | "https" => NewWindowAction::Window,
+        _ => NewWindowAction::Deny,
+    }
+}
+
+/// Electron `isAuthLike` regex: `/oauth|login|signin|auth|accounts\.google|facebook|appleid|weixin|dingtalk|feishu/i`.
+fn auth_like_popup(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    [
+        "oauth",
+        "login",
+        "signin",
+        "auth",
+        "accounts.google",
+        "facebook",
+        "appleid",
+        "weixin",
+        "dingtalk",
+        "feishu",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn popup_size(url: &str) -> (f64, f64) {
+    if auth_like_popup(url) {
+        (540.0, 720.0)
+    } else {
+        (1120.0, 780.0)
+    }
+}
+
+/// Everything a popup needs: the app handle, the window that owns it, the account's webview
+/// data directory and the account user agent. On Windows the popup's session comes from
+/// `window_features(features)` (the caller's WebView2 environment); `data_directory` keeps the
+/// same identity key as the account window and is the fallback when no environment is passed.
+#[derive(Clone)]
+struct PopupRoute {
+    app: AppHandle,
+    owner: String,
+    data_dir: PathBuf,
+    user_agent: Option<String>,
+}
+
+/// `shell.openExternal(url)` equivalent for `mailto:` / `tel:`. Calls `ShellExecuteW` directly:
+/// no `cmd.exe` in between. A site-controlled URL such as `mailto:a@b.co?subject=x&body=y` must
+/// never reach a shell (the earlier `cmd /C start "" <url>` form split at `&` and would run the
+/// tail as a command). `ShellExecuteW` takes the URL as one wide string and parses no
+/// metacharacters.
+#[cfg(windows)]
+fn open_external_url(url: &tauri::Url) {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> *mut core::ffi::c_void;
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let verb = wide("open");
+    let target = wide(url.as_str());
+    // returns an HINSTANCE; > 32 means success, <= 32 is an error code (nothing to do on failure)
+    let _ = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+}
+
+#[cfg(not(windows))]
+fn open_external_url(url: &tauri::Url) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener).arg(url.as_str()).spawn();
+}
+
+fn new_window_response(
+    route: &PopupRoute,
+    url: tauri::Url,
+    features: tauri::webview::NewWindowFeatures,
+) -> tauri::webview::NewWindowResponse<tauri::Wry> {
+    match classify_new_window(&url) {
+        NewWindowAction::External => {
+            open_external_url(&url);
+            tauri::webview::NewWindowResponse::Deny
+        }
+        NewWindowAction::Deny => tauri::webview::NewWindowResponse::Deny,
+        NewWindowAction::Window => {
+            let (width, height) = popup_size(url.as_str());
+            let label = format!("popup-{}", POPUP_SEQ.fetch_add(1, Ordering::SeqCst));
+            let mut builder =
+                WebviewWindowBuilder::new(&route.app, &label, WebviewUrl::External(url.clone()))
+                    // Windows: the popup MUST share the caller's WebView2 environment, and that
+                    // is what carries the account's cookie jar / proxy into the popup. With an
+                    // environment present wry skips `create_environment`, so `data_directory`
+                    // below is a no-op for the popup (kept as the account-window identity key).
+                    .window_features(features)
+                    .data_directory(route.data_dir.clone())
+                    .title(url.as_str())
+                    .inner_size(width, height);
+            if let Some(ua) = &route.user_agent {
+                builder = builder.user_agent(ua);
+            }
+            if let Some(owner) = route.app.get_webview_window(&route.owner) {
+                // owned window: stays above its owner and dies with it (Electron `parent`)
+                builder = match builder.parent(&owner) {
+                    Ok(owned) => owned,
+                    Err(_) => return tauri::webview::NewWindowResponse::Deny,
+                };
+            }
+            let nested = PopupRoute {
+                app: route.app.clone(),
+                owner: label,
+                data_dir: route.data_dir.clone(),
+                user_agent: route.user_agent.clone(),
+            };
+            builder = builder.on_new_window(move |next_url, next_features| {
+                new_window_response(&nested, next_url, next_features)
+            });
+            match builder.build() {
+                Ok(window) => tauri::webview::NewWindowResponse::Create { window },
+                Err(_) => tauri::webview::NewWindowResponse::Deny,
+            }
+        }
+    }
+}
+
 /// Builds (or returns) the isolated webview window for one account.
 ///
 /// Isolation: `data_directory` = `<appData>/accounts/<accountId>` (Electron `persist:muse-acct-<id>`
@@ -121,6 +289,12 @@ pub(crate) fn ensure_account_window(
     let spec = view_spec(account, app_data_dir)?;
     let url = tauri::Url::parse(&spec.url).map_err(|e| format!("invalid account url: {e}"))?;
     let rect = screen_rect(app, stage)?;
+    let popup_route = PopupRoute {
+        app: app.clone(),
+        owner: "main".to_string(),
+        data_dir: spec.data_dir.clone(),
+        user_agent: spec.user_agent.clone(),
+    };
 
     let mut builder = WebviewWindowBuilder::new(app, &spec.label, WebviewUrl::External(url))
         .title(&account.name)
@@ -129,7 +303,10 @@ pub(crate) fn ensure_account_window(
         .visible(false)
         .inner_size(rect.width, rect.height)
         .position(rect.x, rect.y)
-        .data_directory(spec.data_dir);
+        .data_directory(spec.data_dir)
+        .on_new_window(move |popup_url, features| {
+            new_window_response(&popup_route, popup_url, features)
+        });
 
     if let Some(ua) = &spec.user_agent {
         builder = builder.user_agent(ua);
@@ -742,4 +919,64 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running MuseDesk desktop shell");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u(s: &str) -> tauri::Url {
+        tauri::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn new_window_scheme_routing_matches_electron() {
+        // Electron `setWindowOpenHandler`: mailto:/tel: -> shell.openExternal, deny the window
+        assert_eq!(classify_new_window(&u("mailto:a@b.co")), NewWindowAction::External);
+        assert_eq!(classify_new_window(&u("tel:+8613800000000")), NewWindowAction::External);
+        // http(s) -> popup window
+        assert_eq!(
+            classify_new_window(&u("https://accountscenter.meta.com/")),
+            NewWindowAction::Window
+        );
+        assert_eq!(classify_new_window(&u("http://example.com/")), NewWindowAction::Window);
+        // everything else is refused instead of silently swallowed
+        assert_eq!(classify_new_window(&u("javascript:alert(1)")), NewWindowAction::Deny);
+        assert_eq!(classify_new_window(&u("file:///C:/x.txt")), NewWindowAction::Deny);
+    }
+
+    #[test]
+    fn popup_sizes_mirror_electron() {
+        // isAuthLike regex -> 540x720, everything else -> 1120x780
+        assert_eq!(popup_size("https://accountscenter.meta.com/"), (1120.0, 780.0));
+        assert_eq!(popup_size("https://muse.ai/login"), (540.0, 720.0));
+        assert_eq!(popup_size("https://accounts.google.com/o/oauth2/auth"), (540.0, 720.0));
+        assert_eq!(popup_size("https://m.weixin.qq.com/x"), (540.0, 720.0));
+        assert!(auth_like_popup("https://www.facebook.com/v19.0/dialog/oauth"));
+        assert!(!auth_like_popup("https://accountscenter.meta.com/"));
+    }
+
+    #[test]
+    fn account_window_registers_new_window_handler() {
+        // Only the production half of the file counts: the assertions below quote these tokens
+        // as string literals, and include_str! would otherwise match the literals inside this
+        // very test module (measured 2026-12-23: with the whole file the guard could not fail).
+        let src = include_str!("main.rs");
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => src,
+        };
+        // the account webview must register the handler; wry's default without it is
+        // `args.SetHandled(true)` (request swallowed -> the click does nothing)
+        assert!(src.contains(".on_new_window(move |popup_url, features|"));
+        assert!(src.contains("NewWindowResponse::Create { window }"));
+        // the popup must reuse the caller's WebView2 environment (same session/cookies)
+        assert!(src.contains(".window_features(features)"));
+        // nested window.open inside a popup routes the same way
+        assert!(src.contains("builder.on_new_window(move |next_url, next_features|"));
+        // mailto:/tel: must go straight to ShellExecuteW, never through cmd.exe (a site URL
+        // with `&` in it would otherwise run the tail as a command)
+        assert!(src.contains("ShellExecuteW"));
+        assert!(!src.contains("Command::new(\"cmd\")"));
+    }
 }
