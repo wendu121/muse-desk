@@ -141,6 +141,13 @@ fn classify_new_window(url: &tauri::Url) -> NewWindowAction {
     match url.scheme() {
         "mailto" | "tel" => NewWindowAction::External,
         "http" | "https" => NewWindowAction::Window,
+        // rev67w15: `window.open('about:blank', '_blank')` then `w.location = authUrl` is how the
+        // Muse connector / OAuth hand-off opens its popup — the click handler has to open the
+        // window synchronously, the URL arrives a moment later. Denying about:blank makes
+        // `window.open` return null and the site shows 「无法打开连接页面。请允许弹窗并重试。」.
+        // Electron's setWindowOpenHandler allows it too; only the exact blank document passes
+        // (`about:srcdoc`, `about:blank#x` … stay refused).
+        "about" if url.as_str() == "about:blank" => NewWindowAction::Window,
         _ => NewWindowAction::Deny,
     }
 }
@@ -165,10 +172,23 @@ fn auth_like_popup(url: &str) -> bool {
 }
 
 fn popup_size(url: &str) -> (f64, f64) {
-    if auth_like_popup(url) {
+    // an about:blank popup is the pre-navigation stub of an auth hand-off
+    // (`window.open('about:blank', '_blank')` then `w.location = authUrl`), so size it like one
+    if auth_like_popup(url) || url == "about:blank" {
         (540.0, 720.0)
     } else {
         (1120.0, 780.0)
+    }
+}
+
+/// The popup's inner size: the page's own `window.open(url, name, 'width=…,height=…')` wins when
+/// it gives a usable size (Electron honours the features too); otherwise the Electron sizes from
+/// `popup_size`. A non-positive request (`0x0`, or a `width=` without a `height=`) falls back
+/// instead of creating a zero-size window; any positive pair is honoured as-is, like Electron.
+fn popup_dimensions(url: &str, requested: Option<tauri::LogicalSize<f64>>) -> (f64, f64) {
+    match requested {
+        Some(size) if size.width > 0.0 && size.height > 0.0 => (size.width, size.height),
+        _ => popup_size(url),
     }
 }
 
@@ -238,7 +258,7 @@ fn new_window_response(
         }
         NewWindowAction::Deny => tauri::webview::NewWindowResponse::Deny,
         NewWindowAction::Window => {
-            let (width, height) = popup_size(url.as_str());
+            let (width, height) = popup_dimensions(url.as_str(), features.size());
             let label = format!("popup-{}", POPUP_SEQ.fetch_add(1, Ordering::SeqCst));
             let mut builder =
                 WebviewWindowBuilder::new(&route.app, &label, WebviewUrl::External(url.clone()))
@@ -248,8 +268,16 @@ fn new_window_response(
                     // below is a no-op for the popup (kept as the account-window identity key).
                     .window_features(features)
                     .data_directory(route.data_dir.clone())
-                    .title(url.as_str())
+                    // every popup takes its title from the document as soon as the page has one:
+                    // the about:blank auth stub stops showing `about:blank`, an http popup shows
+                    // the page title instead of its URL
+                    .title(if url.as_str() == "about:blank" { "MuseDesk" } else { url.as_str() })
                     .inner_size(width, height)
+                    .on_document_title_changed(|window, title| {
+                        if !title.trim().is_empty() {
+                            let _ = window.set_title(&title);
+                        }
+                    })
                     .on_permission_request(|_, kind| permission_response(kind));
             if let Some(ua) = &route.user_agent {
                 builder = builder.user_agent(ua);
@@ -1179,6 +1207,12 @@ mod tests {
             NewWindowAction::Window
         );
         assert_eq!(classify_new_window(&u("http://example.com/")), NewWindowAction::Window);
+        // rev67w15: OAuth / connector popups open as about:blank and are navigated a moment
+        // later (`window.open('about:blank','_blank')` + `w.location = authUrl`); refusing the
+        // blank document makes window.open return null -> 「无法打开连接页面。请允许弹窗并重试。」
+        assert_eq!(classify_new_window(&u("about:blank")), NewWindowAction::Window);
+        assert_eq!(classify_new_window(&u("about:srcdoc")), NewWindowAction::Deny);
+        assert_eq!(classify_new_window(&u("about:blank#x")), NewWindowAction::Deny);
         // everything else is refused instead of silently swallowed
         assert_eq!(classify_new_window(&u("javascript:alert(1)")), NewWindowAction::Deny);
         assert_eq!(classify_new_window(&u("file:///C:/x.txt")), NewWindowAction::Deny);
@@ -1193,6 +1227,29 @@ mod tests {
         assert_eq!(popup_size("https://m.weixin.qq.com/x"), (540.0, 720.0));
         assert!(auth_like_popup("https://www.facebook.com/v19.0/dialog/oauth"));
         assert!(!auth_like_popup("https://accountscenter.meta.com/"));
+        // rev67w15: an about:blank popup is an auth hand-off stub -> auth size
+        assert_eq!(popup_size("about:blank"), (540.0, 720.0));
+    }
+
+    #[test]
+    fn popup_dimensions_prefer_the_page_request_and_fall_back_to_electron_sizes() {
+        // no width/height in window.open() -> Electron sizes (about:blank = auth stub)
+        assert_eq!(popup_dimensions("about:blank", None), (540.0, 720.0));
+        assert_eq!(popup_dimensions("https://accountscenter.meta.com/", None), (1120.0, 780.0));
+        // the page asked for a size -> use it
+        assert_eq!(
+            popup_dimensions("https://muse.ai/login", Some(tauri::LogicalSize::new(520.0, 640.0))),
+            (520.0, 640.0)
+        );
+        assert_eq!(
+            popup_dimensions("about:blank", Some(tauri::LogicalSize::new(420.0, 560.0))),
+            (420.0, 560.0)
+        );
+        // a degenerate 0x0 request falls back instead of creating an invisible popup
+        assert_eq!(
+            popup_dimensions("about:blank", Some(tauri::LogicalSize::new(0.0, 0.0))),
+            (540.0, 720.0)
+        );
     }
 
     #[test]
@@ -1213,6 +1270,15 @@ mod tests {
         assert!(src.contains(".window_features(features)"));
         // nested window.open inside a popup routes the same way
         assert!(src.contains("builder.on_new_window(move |next_url, next_features|"));
+        // rev67w15: about:blank popups are allowed, the page's own width/height wins, and every
+        // popup is renamed from the document title once the page has one
+        assert!(src.contains("\"about\" if url.as_str() == \"about:blank\" => NewWindowAction::Window"));
+        assert!(src.contains("let (width, height) = popup_dimensions(url.as_str(), features.size());"));
+        assert!(src.contains("Some(size) if size.width > 0.0 && size.height > 0.0 => (size.width, size.height),"));
+        assert!(src.contains(".on_document_title_changed(|window, title| {"));
+        assert!(src.contains("if auth_like_popup(url) || url == \"about:blank\" {"));
+        // the blank popup must not sit in the taskbar titled `about:blank`
+        assert!(src.contains(".title(if url.as_str() == \"about:blank\" { \"MuseDesk\" } else { url.as_str() })"));
         // mailto:/tel: must go straight to ShellExecuteW, never through cmd.exe (a site URL
         // with `&` in it would otherwise run the tail as a command)
         assert!(src.contains("ShellExecuteW"));

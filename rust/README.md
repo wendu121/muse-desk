@@ -146,6 +146,15 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   (`AppHandle::exit`, which skips `CloseRequested`). While the dialog is up the account child webviews are
   hidden (`accounts_set_visible(false)`) — they are native windows drawn above the HTML — and restored for
   the current tab when it closes.
+- **Popup routing → about:blank hand-off (rev67w15)**: the Muse connector / OAuth popup is opened as
+  `window.open('about:blank', '_blank')` and navigated a moment later (`w.location = authUrl`). The
+  handler (`classify_new_window` → `new_window_response`) now lets the exact `about:blank` through
+  (`about:srcdoc`, `about:blank#x`, `javascript:`, `file:` stay refused), sizes it like an auth popup
+  (540x720), honours the page's own `width=…,height=…` when `NewWindowFeatures::size()` is present, and
+  renames every popup from the document title as soon as the page has one
+  (`on_document_title_changed`): the blank auth stub stops showing `about:blank`, an http popup
+  shows the page title instead of its URL. Without it `window.open` returned null and the site showed
+  「无法打开连接页面。请允许弹窗并重试。」
 - **Persistence**: `<appData>/accounts.json` (`{ schemaVersion, accounts, settings }`), atomic writes.
 - **Hibernation**: `max_active_accounts` (default 3) — activating a new account hibernates the LRU
   live accounts (pinned + active are never chosen); hibernating closes the webview window but keeps
