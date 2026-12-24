@@ -3216,3 +3216,44 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - 扫描：`rev67w12_scan.out` 1,048 B `70d28e138e5a7220…`：exe 里 `sfkj` / `第二电脑` / `Muse desk` / `C:\Users` / `C:/Users` / `verify-shell` / `VERIFICATION` / `REVIEW` / `huan1` / `dwen` 全 0；`/build/home` 命中（cargo registry 的公开镜像路径），`C:\build\muse-desk-w12\rust\apps\desktop` 1 条（tauri-build 的资产 resolver 字面量，中性构建根名、不含用户名）。
 - dist / 校验：`rev67w12_dist.py`（4,714 B `dd0fc6849f588133…`）→ `rev67w12_dist.out` 951 B `c08ad6292e54fa77…`：`dist/MuseDesk/MuseDesk.exe` **8,637,440 B `20771f414aafb373…`**；`README.txt` 6,068 B `1ab4fc3593fda817…`（BOM；标题日期 2026-12-23 → 2026-12-24；「8,637,440 字节」；新增一句：账号页在主窗口内（子 webview，不再独立浮动窗）+ 权限由程序直接应答不再弹白色提示条 + 单实例）；`MuseDesk-0.1.0-win-x64.zip` **53,916,737 B `4906475b2ea471a1…`**（5 件套 date_time 2026-12-24 16:00:00，testzip 通过，zip 内 5 件 sha 与散件一致）；`rev67w12_verify.py`（2,796 B `2f64a846bda33d55…`）→ `rev67w12_verify.out` 1,323 B `1efe0d18f38cdd48…`：zip 5 件 sha 与散件一致、exe 干净扫描 0、阳性对照 3 个旧 build stdout 各 4+4 = 24 命中、末行 `OK`。
 - 启动实测：dist exe 带 `--no-sandbox --remote-debugging-port=9222` 启动（`rev67w12_dist_launch.py` 1,930 B `3cacbd277ff1d9e7…` → `rev67w12_dist_launch.out` 554 B `31b77ccc76658b2b…`）：pid 113160 9 s 后仍存活，主窗口 `Tauri Window` 子窗口含 `TAURI_DRAG_RESIZE_BORDERS` (8,1,1280,820)、主 webview (8,1,1280,820)、账号子 webview (284,57,992,752)（`Muse` 已加载），随后结束进程。
+
+## P8.49 rev67w13：标题栏「最小化 / 最大化 / 关闭」复活 —— `get_webview_window("main")` 在子 webview 存在后返回 None（2026-12-24，第五十六轮，代码轮）
+
+**现象**（boss 截图 2026-12-24 15:28）：账号页显示出来后，标题栏右上角「─ / ▢ / ✕」点了没反应（窗口既不最小化、也不关闭）。
+
+**根因**：rev67w12 把账号页改成主窗口的子 webview（label `acct-<id>`）之后，`tauri::Window::is_webview_window()`（`tauri-2.13.1/src/window/mod.rs:1268`）的语义是 `all(webviews on this window have label == window label)` —— 只要 `main` 上多了一个 `acct-*` 子 webview，`app.get_webview_window("main")`（`tauri-2.13.1/src/lib.rs:605`）就返回 `None`。三个命令原本是 `if let Some(main) = app.get_webview_window("main") { ... } Ok(())`，于是**静默跳过**：JS 侧 `invoke` 照常 resolve（`ok`），窗口什么都不做。同一个坑还让 `new_window_response` 里的 owner 查询拿不到 `main` → 弹窗退化成无 owner 的顶层窗口（不随主窗置顶 / 不随主窗关闭）。
+
+**修复**（`rust/apps/desktop/src/main.rs`，CRLF 工作区 48,889 → 51,962 B `6e87a973a945de5f…`，+61 / -17 行；改前 48,889 = HEAD blob 47,699 B + 1,190 行 CR）：
+- 新增 `fn main_window(app: &AppHandle) -> Result<tauri::Window, String>` = `app.get_window("main").ok_or_else(|| "main window is missing".to_string())`（`Manager::get_window` 走 `windows_lock()`，不经过 `is_webview_window`）；
+- `window_minimize` / `window_toggle_maximize` / `window_close` 改用 `main_window(&app)?`（不再用 `if let Some` 吞掉 None：窗口真没了会返回 Err 给 JS 的 `.catch(console.error)`）；
+- `setup` 取主窗改 `app.get_window("main")`（`set_decorations(false)` / `on_window_event` 所在处）；
+- 弹窗 owner 改 `route.app.get_window(&route.owner)` +（Windows）`builder.owner_raw(owner.hwnd()?)`（tao `with_owner_window` → `Parent::OwnedBy`，**owned 顶层窗**），非 Windows 仍走 `builder.parent(&WebviewWindow)`；`#[cfg(windows)]` / `#[cfg(not(windows))]` 拆成两个 `if let` 分支，非 Windows 不再有未使用的 `owner` 绑定；
+- 新增回归测试 `tests::titlebar_commands_resolve_the_main_window_not_a_webview_window`（8 条不同断言 / 9 条 `assert!`；setup 那条刻意排在 `!contains("app.get_webview_window(\"main\")")` 之前，保证 CF5 打的是自己的断言）。
+
+**第 1 轮独立审议 `VERDICT: FAIL` → 修正**（`rev67w13_review.md` 19,903 B）：
+- HIGH-1：弹窗 owner 最初写成 `parent_raw(hwnd)`，而 `WindowBuilder::parent_raw` 是 `Parent::ChildOf`（`WS_CHILD`，被钉在主窗客户区里、会被主窗裁剪），改前用的 `parent(&WebviewWindow)` 在 Windows 上其实走 `owner()`（`Parent::OwnedBy`）→ 已改 `owner_raw(hwnd)`（`rev67w13_patch4.py` `238f6b06e63faeb9…`），并重测（见下「弹窗归属」）。
+- MEDIUM-1：文档把改前 main.rs 字节数写成 48,699（手打字面量）→ 实测 48,889（= 47,699 + 1,190 行 CR），已改。
+- LOW 顺手修：非 Windows `owner` 未使用（拆分支）；`popup.py` 的 `of=` 改 `GetParent(h)`、docstring 改 `owner_raw`；GW_OWNER 常量写错（8 → 4）导致 owner 一栏恒为 None，已修并**重跑改前 / 改后**；「8 条断言」写成「8 条不同断言 / 9 条 assert」。
+- 未修（记录）：`live.py` 的 `UNMAXIMIZE WORKS` 判据在改前空转（文档未引用该行）；`live.py` 没在 invoke 前记录 `acct-*` 子 webview 数量（前提由 `popup_before.out` 的 `owner=None` 间接证明）；新测试是源码切片 grep 断言，不是行为断言（仓库既有风格）。
+
+**对照实验**（`rev67w13_cf.py` 5,049 B `b05b2d72591e763c…` → `rev67w13_cf.out` 3,876 B `6ef356473db96793…`：**7 条全 OK**，每条 `finally` 还原原字节并 sha 比对 `restored_identical=True`；目标 main.rs 51,962 B `6e87a973a945de5f…`）：
+- CF1 `main_window` 里回退成 `let _ = app.get_webview_window("main");` → `assertion failed: !src.contains("app.get_webview_window(\"main\")")`
+- CF2 `main_window(&app)?.minimize()` → `.unminimize()` → `assertion failed: src.contains("main_window(&app)?.minimize()")`
+- CF3 `let main = main_window(&app)?;` → `.unwrap()` → `assertion failed: src.contains("let main = main_window(&app)?;")`
+- CF4 `main_window(&app)?.close()` → `.minimize()` → `assertion failed: src.contains("main_window(&app)?.close()")`
+- CF5 setup `app.get_window("main")` → `app.get_webview_window("main")` → `assertion failed: src.contains("if let Some(main) = app.get_window(\"main\") {")`
+- CF6 弹窗 owner `get_window(&route.owner)` → `get_window("main")` → `assertion failed: src.contains("if let Some(owner) = route.app.get_window(&route.owner) {")`
+- CF7 `builder.owner_raw(hwnd)` → `builder.parent_raw(hwnd)`（WS_CHILD）→ `assertion failed: src.contains("builder.owner_raw(hwnd)")`
+- 基线：`tests::titlebar_commands_resolve_the_main_window_not_a_webview_window` rc=0（`1 passed; 42 filtered out`）。
+
+**真机（同一 debug exe、同一探针，改前 / 改后）** —— `rev67w13_live.py` 4,997 B `4e78869cb1f3ee2e…` + `rev67w13_probe.mjs` 1,177 B `e7df1ff6569b1ab0…`：以环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --remote-debugging-port=9222 --remote-allow-origins=*"` 启动 exe，用 CDP 在主 webview 里执行三个按钮**一模一样的** `window.__TAURI__.core.invoke('window_minimize' / 'window_toggle_maximize' / 'window_close')`（`ui/app.js:2703-2705` 就是这三条），再用 `user32` 读 `IsIconic` / `IsZoomed` / 进程存活：
+- 改前（HEAD `dbde40b`）：`rev67w13_live_before.out` 991 B `717443cac058186d…` —— 三次 invoke 全返回 `ok`，但 `after-minimize iconic=0`、`after-maximize zoomed=0`、`close-ok` 后进程仍存活 → `RESULT minimize=False maximize=False close=False`（复现 boss 截图）。
+- 改后：`rev67w13_live_after.out` 978 B `40864a68c4ed1865…` —— `after-minimize iconic=1`、`after-maximize zoomed=1`、再 toggle `zoomed=0`、`close-ok` 后 `pid alive=False` → `RESULT minimize=True maximize=True close=True`。
+
+**弹窗归属**（`rev67w13_popup.py` 4,536 B `868e05a208ba7b38…`：账号子 webview 载本地页 `window.open('/child.html')`，用 `GetWindow(hwnd, GW_OWNER=4)` 读 owner）：
+- 改前 `rev67w13_popup_before.out` 463 B `36cb051a5e97a1e9…` —— 两个 `Tauri Window` 顶层窗：`MuseDesk` 与 `http://127.0.0.1:8799/child.html`，弹窗 **owner=None**（无主，不随主窗置顶 / 关闭）。
+- 改后 `rev67w13_popup_after.out` 465 B `6d3712afa647afaa…` —— 仍是两个顶层窗，但弹窗 **owner=主窗 hwnd**（`owner=12782274` 对 `MuseDesk` 的 `12782274`），即 `owner_raw` 的 `Parent::OwnedBy` 生效；两次 `accounts.json` 都 `restored identical: True`。
+
+**测试**：`cargo test --workspace --offline` → `rev67w13_cargo.out` 18,659 B `4b71657de9e4accd…`：14 suite **234 passed / 0 failed**（上轮 233 + 新测试 1），rc=0；`node scripts/ui_smoke.mjs` → `rev67w13_smoke.out` 23,652 B `514dda45a2c06938…`：**460 passed / 0 failed**。
+
+**边界**：本轮只改「主窗口怎么取」（`get_window` 而不是 `get_webview_window`）与弹窗 owner 的取法（`owner_raw`）；rev67w12 的 `unstable` 副作用（`set_decorations(false)` 重挂 `TAURI_DRAG_RESIZE_BORDERS`）、子 webview 零尺寸 + `.focused(false)`、权限应答均未动。rev67w12 第 2/3 轮残留 LOW 仍未修（见 `rev67w12_review_round2.md` / `rev67w12_review_round3.md`）。

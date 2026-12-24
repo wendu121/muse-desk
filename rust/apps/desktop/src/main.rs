@@ -252,8 +252,21 @@ fn new_window_response(
             if let Some(ua) = &route.user_agent {
                 builder = builder.user_agent(ua);
             }
+            #[cfg(windows)]
+            if let Some(owner) = route.app.get_window(&route.owner) {
+                // owned window: stays above its owner and dies with it (Electron `parent`).
+                // `owner_raw(hwnd)` (tao `with_owner_window` -> `Parent::OwnedBy`, i.e. an
+                // owned top-level window) — NOT `parent_raw`, which is `Parent::ChildOf`
+                // (`WS_CHILD`, pinned inside the owner's client area). The owner is resolved
+                // with `get_window`: `get_webview_window("main")` stops resolving as soon as an
+                // account page (child webview `acct-<id>`) lives on `main` — see `main_window`.
+                match owner.hwnd() {
+                    Ok(hwnd) => builder = builder.owner_raw(hwnd),
+                    Err(_) => return tauri::webview::NewWindowResponse::Deny,
+                }
+            }
+            #[cfg(not(windows))]
             if let Some(owner) = route.app.get_webview_window(&route.owner) {
-                // owned window: stays above its owner and dies with it (Electron `parent`)
                 builder = match builder.parent(&owner) {
                     Ok(owned) => owned,
                     Err(_) => return tauri::webview::NewWindowResponse::Deny,
@@ -836,32 +849,37 @@ async fn stage_set_bounds(
     Ok(())
 }
 
+/// The main OS window, resolved through `Manager::get_window`.
+///
+/// Never `get_webview_window("main")` here: `Window::is_webview_window()` is
+/// `all(webviews on this window have label == window label)` (tauri window/mod.rs), and every
+/// open account page is a child webview `acct-<id>` on `main` — so from the moment one account
+/// page exists `get_webview_window("main")` returns `None`. Measured 2026-12-24 (rev67w13):
+/// the `if let Some(main) = ...` guards then skipped silently and the 最小化 / 最大化 / 关闭
+/// buttons answered `ok` while doing nothing (and popups lost their owner window).
+fn main_window(app: &AppHandle) -> Result<tauri::Window, String> {
+    app.get_window("main")
+        .ok_or_else(|| "main window is missing".to_string())
+}
+
 #[tauri::command]
 fn window_minimize(app: AppHandle) -> Result<(), String> {
-    if let Some(main) = app.get_webview_window("main") {
-        main.minimize().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    main_window(&app)?.minimize().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn window_toggle_maximize(app: AppHandle) -> Result<(), String> {
-    if let Some(main) = app.get_webview_window("main") {
-        if main.is_maximized().map_err(|e| e.to_string())? {
-            main.unmaximize().map_err(|e| e.to_string())?;
-        } else {
-            main.maximize().map_err(|e| e.to_string())?;
-        }
+    let main = main_window(&app)?;
+    if main.is_maximized().map_err(|e| e.to_string())? {
+        main.unmaximize().map_err(|e| e.to_string())
+    } else {
+        main.maximize().map_err(|e| e.to_string())
     }
-    Ok(())
 }
 
 #[tauri::command]
 fn window_close(app: AppHandle) -> Result<(), String> {
-    if let Some(main) = app.get_webview_window("main") {
-        main.close().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    main_window(&app)?.close().map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -987,7 +1005,7 @@ fn main() {
             });
 
             // Keep account webviews glued to the stage when the main window moves / resizes.
-            if let Some(main) = app.get_webview_window("main") {
+            if let Some(main) = app.get_window("main") {
                 // `unstable` turns the window's own webview into a `WebviewKind::WindowChild`
                 // (tauri-runtime-wry lib.rs:4323), and `undecorated_resizing::attach_resize_handler`
                 // is only called on the `WindowContent` branch (lib.rs:5035) — so a frameless
@@ -1186,5 +1204,31 @@ mod tests {
         assert_eq!(permission_response(K::Other), R::Deny);
         // nothing falls through to the browser default (= keep asking, i.e. draw the bubble)
         assert_ne!(permission_response(K::Geolocation), R::Default);
+    }
+
+    #[test]
+    fn titlebar_commands_resolve_the_main_window_not_a_webview_window() {
+        // rev67w13 (measured 2026-12-24): after rev67w12 every account page is a child webview
+        // `acct-<id>` on the `main` window, and `Window::is_webview_window()` is
+        // `all(webviews on this window have label == window label)` — so
+        // `app.get_webview_window("main")` returned None and 最小化 / 最大化 / 关闭 became
+        // silent no-ops (the invoke answered `ok`, the OS window never moved). All three
+        // commands must go through `Manager::get_window`, and popup ownership too.
+        let src = include_str!("main.rs");
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => src,
+        };
+        assert!(src.contains("fn main_window(app: &AppHandle) -> Result<tauri::Window, String>"));
+        assert!(src.contains("if let Some(main) = app.get_window(\"main\") {"));
+        assert!(!src.contains("app.get_webview_window(\"main\")"));
+        assert!(src.contains("main_window(&app)?.minimize()"));
+        assert!(src.contains("let main = main_window(&app)?;"));
+        assert!(src.contains("main_window(&app)?.close()"));
+        assert!(src.contains("if let Some(owner) = route.app.get_window(&route.owner) {"));
+        assert!(src.contains("builder.owner_raw(hwnd)"));
+        // setup must grab the window the same way (it runs before any child webview exists,
+        // but a second child webview anywhere would silently disable `set_decorations`)
+        assert!(src.contains("if let Some(main) = app.get_window(\"main\") {"));
     }
 }
