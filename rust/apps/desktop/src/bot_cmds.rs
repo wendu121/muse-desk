@@ -579,7 +579,7 @@ const REPLY_STREAMING_TEMPLATE: &str = r##"(() => {
 /// `Ok(true)` while streaming, `Ok(false)` when settled. `Err` means the probe itself failed
 /// (eval timeout / script error): the poll then falls through to the stale + two-equal-poll
 /// rules and keeps the error for the timeout message.
-async fn reply_is_streaming(win: &tauri::WebviewWindow) -> Result<bool, String> {
+async fn reply_is_streaming(win: &tauri::Webview) -> Result<bool, String> {
     match eval_value(win, REPLY_STREAMING_TEMPLATE, 4_000).await {
         Ok(Value::Bool(b)) => Ok(b),
         Ok(other) => Err(format!("streaming probe returned {other}")),
@@ -646,7 +646,7 @@ fn reply_is_stale(
 
 /// Runs the extractor and reads `window.__musePick` in the same eval, so the returned sequence
 /// number is the `data-muse-pick` tag of the element that produced this exact text.
-async fn last_reply(win: &tauri::WebviewWindow) -> Option<(String, u64)> {
+async fn last_reply(win: &tauri::Webview) -> Option<(String, u64)> {
     let script = format!(
         "(() => {{ const s = {}; return {{ s: s == null ? '' : String(s), seq: window.__musePick || 0 }}; }})()",
         extract_last_reply_script(REPLY_MAX_CHARS)
@@ -668,7 +668,7 @@ async fn last_reply(win: &tauri::WebviewWindow) -> Option<(String, u64)> {
 /// Stamps every assistant bubble currently in the page with `token` and snapshots their keys.
 /// One retry with the same token: a partially stamped page is fine (the second pass re-stamps
 /// everything), a missing snapshot is not — without it the identity guard is off for the turn.
-async fn mark_assistant_bubbles(win: &tauri::WebviewWindow) -> BubbleBaseline {
+async fn mark_assistant_bubbles(win: &tauri::Webview) -> BubbleBaseline {
     let token = format!("m{}", now_ms());
     stamp_bubbles_tries(win, &token, 2).await
 }
@@ -682,12 +682,12 @@ fn snapshot_needs_retry(b: &BubbleBaseline) -> bool {
 /// Same stamp, a single attempt. Used for the post-send pass: a retry there would wait another
 /// `REPLY_SNAPSHOT_RETRY_MS` and could stamp a reply that arrived in between (and a stamped
 /// reply is rejected for the rest of the turn).
-async fn stamp_bubbles_once(win: &tauri::WebviewWindow, token: &str) -> BubbleBaseline {
+async fn stamp_bubbles_once(win: &tauri::Webview, token: &str) -> BubbleBaseline {
     stamp_bubbles_tries(win, token, 1).await
 }
 
 async fn stamp_bubbles_tries(
-    win: &tauri::WebviewWindow,
+    win: &tauri::Webview,
     token: &str,
     tries: u32,
 ) -> BubbleBaseline {
@@ -759,7 +759,7 @@ fn absorb_late_bubbles(base: &mut BubbleBaseline, late: BubbleBaseline) {
 }
 
 async fn read_bubble_guard(
-    win: &tauri::WebviewWindow,
+    win: &tauri::Webview,
     token: &str,
     seq: u64,
 ) -> Option<BubbleGuard> {
@@ -1268,7 +1268,7 @@ fn video_submit(app: &AppHandle, s: &VideoSubmit, timeout_ms: u64) -> Result<Val
 /// streams. A missing composer root is `siteChanged` (from the script via `task_from`). More
 /// attachments than ticks is a non-retryable `siteChanged` (an `Io` here would retry the same
 /// loop).
-async fn clear_composer_leftovers(win: &tauri::WebviewWindow) -> Result<(), VideoError> {
+async fn clear_composer_leftovers(win: &tauri::Webview) -> Result<(), VideoError> {
     use crate::video_site::{clear_attachment_script, task_from, SITE_SCRIPT_VERSION};
     const CLEAR_TICKS: usize = 24;
     let mut last_left: u64 = 0;
@@ -1312,7 +1312,7 @@ async fn clear_composer_leftovers(win: &tauri::WebviewWindow) -> Result<(), Vide
 /// ride along with a later submit. Still missing after that is a `siteChanged`
 /// (non-retryable) that names the images and the script version.
 async fn attach_ref_images(
-    win: &tauri::WebviewWindow,
+    win: &tauri::Webview,
     refs: &[crate::video_site::RefImage],
 ) -> Result<(), VideoError> {
     use crate::video_site::{
@@ -2065,10 +2065,10 @@ mod tests {
         assert!(src.contains(concat!("absorb_late_bubbles(&mut bubbles", ", late);")));
         assert!(src.contains(concat!("；空快照重拍 {", "empty_retries} 次")));
         // the single-attempt variant must not sleep/retry, and only it is used after the send
-        let i_once = src.find(concat!("async fn stamp_bubbles_once(win: &tauri::WebviewWindow, ", "token: &str) -> BubbleBaseline {")).unwrap();
+        let i_once = src.find(concat!("async fn stamp_bubbles_once(win: &tauri::Webview, ", "token: &str) -> BubbleBaseline {")).unwrap();
         let once_body = src[i_once..i_once + 200].to_string();
         assert!(once_body.contains(concat!("stamp_bubbles_tries(win, token, ", "1).await")));
-        assert!(src.contains(concat!("async fn stamp_bubbles_tries(", "\n    win: &tauri::WebviewWindow,")));
+        assert!(src.contains(concat!("async fn stamp_bubbles_tries(", "\n    win: &tauri::Webview,")));
         assert!(src.contains(concat!("if attempt + 1 < tries {", "\n            tokio::time::sleep(Duration::from_millis(REPLY_SNAPSHOT_RETRY_MS)).await;")));
     }
 

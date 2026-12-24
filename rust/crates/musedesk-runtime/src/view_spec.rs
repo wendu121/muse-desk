@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 /// Everything the Tauri shell needs to build one account's isolated webview.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewSpec {
-    /// WebviewWindow label, e.g. `acct-acct-1a2b-0`.
+    /// Child webview label (`Window::add_child`), e.g. `acct-acct-1a2b-0`.
     pub label: String,
     /// Isolated WebView2 user-data directory (Electron `persist:` partition equivalent).
     pub data_dir: PathBuf,
@@ -32,8 +32,9 @@ pub fn view_spec(account: &Account, app_data_dir: &Path) -> Result<ViewSpec, Str
     })
 }
 
-/// Logical rect in CSS pixels (stage area relative to the main window client area,
-/// or the computed screen rect for positioning an account window).
+/// Logical rect in CSS pixels, relative to the main window's client origin — the `#stage` rect
+/// reported by the frontend, which the shell hands straight to the child webview
+/// (`Webview::set_bounds`). No screen-space conversion happens any more.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LogicalRect {
@@ -56,6 +57,11 @@ impl LogicalRect {
 
 /// Converts a stage rect (logical px, relative to the main window's **client** origin)
 /// into the screen-space logical rect of that same client area.
+///
+/// **Legacy (rev67w12):** the account page is a child webview of the main window now, so the
+/// shell no longer calls this — it only survives as the reference implementation behind
+/// `runtime_flow.rs`'s rect tests. Kept because the arithmetic is still the documented answer to
+/// "where is the stage on screen", which any future separate window would need again.
 ///
 /// Pass the main window's *client* origin in physical px (`inner_position()` — not
 /// `outer_position()`: a maximized frameless window has DWM invisible borders (8/8) that a normal

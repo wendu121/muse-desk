@@ -7,9 +7,7 @@ use musedesk_runtime::accounts_store::{
     AccountStore,
 };
 use musedesk_runtime::hibernate::{choose_victims, hibernate_group_targets};
-use musedesk_runtime::view_spec::{
-    account_data_dir, account_label, stage_screen_rect, view_spec, LogicalRect,
-};
+use musedesk_runtime::view_spec::{account_data_dir, account_label, view_spec, LogicalRect};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -17,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, State, Webview,
+    WebviewUrl, WebviewWindowBuilder,
 };
 
 mod bot_cmds;
@@ -69,37 +67,44 @@ pub(crate) fn lock_err() -> String {
     "state mutex poisoned".to_string()
 }
 
-/// Screen-space logical rect of the stage measured from the main window's **client** origin
-/// (`inner_position`), not its outer frame. A maximized main window has different invisible DWM
-/// borders than a normal owned window (8 px vs 1 px on top), so an outer-origin formula put the
-/// account webview 7 px above the stage when maximized; client-to-client lines up in both states.
-pub(crate) fn screen_rect(app: &AppHandle, stage: LogicalRect) -> Result<LogicalRect, String> {
-    let main = app
-        .get_webview_window("main")
-        .ok_or_else(|| "main window is missing".to_string())?;
-    let inner = main.inner_position().map_err(|e| e.to_string())?;
-    let scale = main.scale_factor().map_err(|e| e.to_string())?;
-    Ok(stage_screen_rect((inner.x, inner.y), scale, stage))
+/// Places an account webview on the stage. The view is a **child of the main window**
+/// (`Window::add_child`), so `rect` is already in main-window logical px — the same numbers the
+/// frontend reports from `#stage.getBoundingClientRect()` — and no screen/window-origin
+/// arithmetic is needed: Windows moves the child HWND with its parent, and the parent's client
+/// origin cancels out of both sides of the old `inner_position` formula.
+pub(crate) fn apply_view_rect(view: &Webview, rect: LogicalRect) -> Result<(), String> {
+    view.set_bounds(Rect {
+        position: Position::Logical(LogicalPosition::new(rect.x, rect.y)),
+        size: Size::Logical(LogicalSize::new(rect.width, rect.height)),
+    })
+    .map_err(|e| e.to_string())
 }
 
-/// Places `win` so that its client area lands exactly on `rect` (a screen rect in logical px, as
-/// returned by `screen_rect`). Tauri's `set_position` moves the *outer* frame and `set_size` sets
-/// the inner size, so the outer position is shifted by the window's own client offset
-/// (`inner_position - outer_position`); works for normal and maximized owners alike.
-pub(crate) fn apply_rect(win: &WebviewWindow, rect: LogicalRect) -> Result<(), String> {
-    let scale = win.scale_factor().map_err(|e| e.to_string())?;
-    let tx = (rect.x * scale).round() as i32;
-    let ty = (rect.y * scale).round() as i32;
-    let tw = (rect.width * scale).round().max(0.0) as u32;
-    let th = (rect.height * scale).round().max(0.0) as u32;
-    let outer = win.outer_position().map_err(|e| e.to_string())?;
-    let inner = win.inner_position().map_err(|e| e.to_string())?;
-    let (dx, dy) = (inner.x - outer.x, inner.y - outer.y);
-    win.set_position(PhysicalPosition::new(tx - dx, ty - dy))
-        .map_err(|e| e.to_string())?;
-    win.set_size(PhysicalSize::new(tw, th))
-        .map_err(|e| e.to_string())?;
-    Ok(())
+/// Answers a WebView2 permission request in-process.
+///
+/// Without a handler WebView2 paints its own 「<origin> 想要…」 bubble over the top of the
+/// webview. That bubble is browser UI, not DOM: no CSS can hide it and the app's own titlebar
+/// cannot cover it (measured 2026-12-23: a 448x38 white strip reading `tauri.localhost …` sat
+/// on top of `header.titlebar`, and the repo contains no such string). Answering the request
+/// here means the browser never has to ask, so the bubble is never drawn.
+///
+/// Allow-list = what a chat client legitimately needs and Electron granted by default
+/// (Electron's `setPermissionRequestHandler` is unset -> most permissions are granted);
+/// everything else — geolocation, display capture, midi, sensors, local fonts, window
+/// management, file system access, … — is denied.
+pub(crate) fn permission_response(
+    kind: tauri::webview::PermissionKind,
+) -> tauri::webview::PermissionResponse {
+    use tauri::webview::{PermissionKind as K, PermissionResponse as R};
+    match kind {
+        K::Microphone
+        | K::Camera
+        | K::Notifications
+        | K::ClipboardRead
+        | K::Autoplay
+        | K::AutomaticDownloads => R::Allow,
+        _ => R::Deny,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +247,8 @@ fn new_window_response(
                     .window_features(features)
                     .data_directory(route.data_dir.clone())
                     .title(url.as_str())
-                    .inner_size(width, height);
+                    .inner_size(width, height)
+                    .on_permission_request(|_, kind| permission_response(kind));
             if let Some(ua) = &route.user_agent {
                 builder = builder.user_agent(ua);
             }
@@ -270,25 +276,42 @@ fn new_window_response(
     }
 }
 
-/// Builds (or returns) the isolated webview window for one account.
+/// Builds (or returns) the isolated webview for one account.
 ///
-/// Isolation: `data_directory` = `<appData>/accounts/<accountId>` (Electron `persist:muse-acct-<id>`
-/// equivalent), optional `user_agent`, optional `proxy_url`, owned by the main window,
-/// frameless, hidden until placed on the stage.
-pub(crate) fn ensure_account_window(
+/// The account page is **not** its own OS window any more: it is a child `Webview` of the main
+/// window (`Window::add_child`), laid over `#stage`. That is what "one piece" means here — the
+/// page is part of the MuseDesk window: it moves / minimizes / restores / maximizes with it, it
+/// can never be dragged off the stage or left behind as a floating white window, and there is no
+/// screen-coordinate math left to get wrong. (Before: a frameless `WebviewWindow` parented to
+/// `main` and positioned by `inner_position` + scale factor; a second instance of that window or
+/// a maximize transition could park it a few px off the stage.)
+///
+/// Isolation is unchanged: `data_directory` = `<appData>/accounts/<accountId>` (Electron
+/// `persist:muse-acct-<id>` equivalent), optional `user_agent`, optional `proxy_url`.
+///
+/// The view is created at **zero size** (`WebviewBuilder` has no `visible` flag and wry defaults
+/// to `visible: true`, so a full-size child would paint over the chat panel for one event-loop
+/// turn before `hide()` is handled) and `hide()`n right away; the caller that actually shows it
+/// (`activate_account`, `theater_cmds::activate_window`) calls `apply_view_rect` first and
+/// `show()` last. A view created for the chat tab (`show: Some(false)`) therefore never flashes
+/// over the chat panel and — thanks to `.focused(false)` — never pulls keyboard focus out of the
+/// chat input either.
+///
+/// Call this only from an **async** command: `Window::add_child` posts the build to the main
+/// thread and blocks on `rx.recv()` (tauri window/mod.rs:1256), while a sync `#[tauri::command]`
+/// itself runs on the main thread — calling it from one would deadlock.
+pub(crate) fn ensure_account_view(
     app: &AppHandle,
     app_data_dir: &Path,
     account: &Account,
-    stage: LogicalRect,
-) -> Result<WebviewWindow, String> {
+) -> Result<Webview, String> {
     let label = account_label(&account.id);
-    if let Some(existing) = app.get_webview_window(&label) {
+    if let Some(existing) = app.get_webview(&label) {
         return Ok(existing);
     }
 
     let spec = view_spec(account, app_data_dir)?;
     let url = tauri::Url::parse(&spec.url).map_err(|e| format!("invalid account url: {e}"))?;
-    let rect = screen_rect(app, stage)?;
     let popup_route = PopupRoute {
         app: app.clone(),
         owner: "main".to_string(),
@@ -296,14 +319,12 @@ pub(crate) fn ensure_account_window(
         user_agent: spec.user_agent.clone(),
     };
 
-    let mut builder = WebviewWindowBuilder::new(app, &spec.label, WebviewUrl::External(url))
-        .title(&account.name)
-        .decorations(false)
-        .skip_taskbar(true)
-        .visible(false)
-        .inner_size(rect.width, rect.height)
-        .position(rect.x, rect.y)
+    let mut builder = tauri::webview::WebviewBuilder::new(spec.label.as_str(), WebviewUrl::External(url))
         .data_directory(spec.data_dir)
+        // a child webview is created focused by default (wry MoveFocus) — a chat-tab bind with
+        // `show: Some(false)` must not pull the caret out of the chat input
+        .focused(false)
+        .on_permission_request(|_, kind| permission_response(kind))
         .on_new_window(move |popup_url, features| {
             new_window_response(&popup_route, popup_url, features)
         });
@@ -315,13 +336,24 @@ pub(crate) fn ensure_account_window(
         let proxy_url = tauri::Url::parse(proxy).map_err(|e| format!("invalid proxy url: {e}"))?;
         builder = builder.proxy_url(proxy_url);
     }
-    if let Some(main) = app.get_webview_window("main") {
-        builder = builder.parent(&main).map_err(|e| e.to_string())?;
-    }
 
-    let built = builder.build().map_err(|e| e.to_string())?;
+    let main = app
+        .get_window("main")
+        .ok_or_else(|| "main window is missing".to_string())?;
+    let built = main
+        .add_child(
+            builder,
+            // zero size on purpose: `WebviewBuilder` has no `visible(false)` and wry creates
+            // every child visible, so anything bigger would paint over the chat panel for one
+            // event-loop turn before `hide()` below is handled. The caller sets the real rect
+            // (`apply_view_rect`) and only then `show()`s the view.
+            LogicalPosition::new(0.0, 0.0),
+            LogicalSize::new(0.0, 0.0),
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = built.hide();
     // per-account zoom (Electron `webContents.setZoomFactor`): applied once the view exists;
-    // a later change goes through `update_account` while the window is live.
+    // a later change goes through `update_account` while the view is live.
     let _ = built.set_zoom(account.zoom_factor);
     Ok(built)
 }
@@ -330,28 +362,27 @@ fn emit_snapshot(app: &AppHandle, snap: &StateSnapshot) {
     let _ = app.emit("state-changed", snap);
 }
 
-/// Glues every existing account webview window (visible or not) to the stage screen rect. Called
-/// whenever the stage rect changes, so a non-active window left open behind the active one cannot
-/// keep a stale position and poke out of the stage after the main window moves / resizes.
+/// Glues every existing account webview (visible or not) to the stage rect. Called whenever the
+/// stage rect changes, so a view left open behind the active one cannot keep a stale position and
+/// poke out of the stage after the main window moves / resizes.
 fn apply_stage_to_windows(app: &AppHandle, stage: LogicalRect) -> Result<(), String> {
-    let rect = screen_rect(app, stage)?;
-    for (label, win) in app.webview_windows() {
+    for (label, view) in app.webviews() {
         if label.starts_with("acct-") {
-            let _ = apply_rect(&win, rect);
+            let _ = apply_view_rect(&view, stage);
         }
     }
     Ok(())
 }
 
-/// Hides all account windows except `keep` — the stage shows one account at a time; leaving older
-/// windows shown stacks OS windows over the stage and lets a stale one peek out around the edges.
+/// Hides all account webviews except `keep` — the stage shows one account at a time; leaving older
+/// views shown stacks them over the active one and lets a stale one peek out around the edges.
 /// Used by both `activate_account` (user clicks an account) and `theater_cmds::activate_window`
 /// (a bot step drives an account webview).
 pub(crate) fn hide_other_account_windows(app: &AppHandle, keep: &str) {
     let keep_label = account_label(keep);
-    for (label, win) in app.webview_windows() {
+    for (label, view) in app.webviews() {
         if label.starts_with("acct-") && label != keep_label {
-            let _ = win.hide();
+            let _ = view.hide();
         }
     }
 }
@@ -408,15 +439,15 @@ async fn update_account(
         let spec_restart = old.user_agent_mode != new.user_agent_mode
             || old.custom_user_agent != new.custom_user_agent
             || old.proxy_url != new.proxy_url;
-        let had_window = app.get_webview_window(&account_label(&id)).is_some();
+        let had_window = app.get_webview(&account_label(&id)).is_some();
         (old, new, spec_restart, had_window, next)
     };
 
     // A failed close aborts the patch instead of recording a dormant account whose window would
     // still run the old UA / proxy.
     if spec_restart && had_window {
-        if let Some(win) = app.get_webview_window(&account_label(&id)) {
-            win.close()
+        if let Some(view) = app.get_webview(&account_label(&id)) {
+            view.close()
                 .map_err(|e| format!("close account window: {e}"))?;
         }
     }
@@ -435,14 +466,14 @@ async fn update_account(
     };
 
     if !spec_restart {
-        if let Some(win) = app.get_webview_window(&account_label(&id)) {
+        if let Some(view) = app.get_webview(&account_label(&id)) {
             if old.url != new.url {
                 if let Ok(url) = tauri::Url::parse(&new.url) {
-                    let _ = win.navigate(url);
+                    let _ = view.navigate(url);
                 }
             }
             if (old.zoom_factor - new.zoom_factor).abs() > f64::EPSILON {
-                let _ = win.set_zoom(new.zoom_factor);
+                let _ = view.set_zoom(new.zoom_factor);
             }
         }
     }
@@ -464,8 +495,8 @@ async fn delete_account(
         inner.hibernated.remove(&id);
         state.store.save(&inner.book).map_err(|e| e.to_string())?;
     }
-    if let Some(win) = app.get_webview_window(&account_label(&id)) {
-        let _ = win.close();
+    if let Some(view) = app.get_webview(&account_label(&id)) {
+        let _ = view.close();
     }
     let snap = {
         let inner = state.inner.lock().map_err(|_| lock_err())?;
@@ -521,12 +552,12 @@ async fn activate_account(
         )
     };
 
-    let win = ensure_account_window(&app, &state.app_data_dir, &account, stage)?;
-    apply_rect(&win, screen_rect(&app, stage)?)?;
+    let view = ensure_account_view(&app, &state.app_data_dir, &account)?;
+    apply_view_rect(&view, stage)?;
     hide_other_account_windows(&app, &id);
     if show.unwrap_or(true) {
-        win.show().map_err(|e| e.to_string())?;
-        let _ = win.set_focus();
+        view.show().map_err(|e| e.to_string())?;
+        let _ = view.set_focus();
     }
 
     let (snap, victims) = {
@@ -554,7 +585,7 @@ async fn activate_account(
     };
 
     for v in &victims {
-        if let Some(w) = app.get_webview_window(&account_label(v)) {
+        if let Some(w) = app.get_webview(&account_label(v)) {
             let _ = w.close();
         }
     }
@@ -569,8 +600,8 @@ async fn hibernate_account(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<StateSnapshot, String> {
-    if let Some(win) = app.get_webview_window(&account_label(&id)) {
-        let _ = win.close();
+    if let Some(view) = app.get_webview(&account_label(&id)) {
+        let _ = view.close();
     }
     let snap = {
         let mut inner = state.inner.lock().map_err(|_| lock_err())?;
@@ -609,7 +640,7 @@ async fn hibernate_inactive(
         (snapshot_of(&inner), victims)
     };
     for v in &victims {
-        if let Some(w) = app.get_webview_window(&account_label(v)) {
+        if let Some(w) = app.get_webview(&account_label(v)) {
             let _ = w.close();
         }
     }
@@ -628,10 +659,10 @@ fn reload_account(app: AppHandle, state: State<'_, AppState>, id: String) -> Res
     if !known {
         return Err(format!("unknown account: {id}"));
     }
-    let win = app
-        .get_webview_window(&account_label(&id))
+    let view = app
+        .get_webview(&account_label(&id))
         .ok_or_else(|| format!("account window is not open: {id}"))?;
-    win.eval("window.location.reload()").map_err(|e| e.to_string())
+    view.eval("window.location.reload()").map_err(|e| e.to_string())
 }
 
 /// Clears one account's session data (context-menu 「清除此账号登录缓存…」; mirrors Electron
@@ -651,8 +682,8 @@ async fn clear_account_data(
     if !known {
         return Err(format!("unknown account: {id}"));
     }
-    if let Some(win) = app.get_webview_window(&account_label(&id)) {
-        win.close().map_err(|e| format!("close account window: {e}"))?;
+    if let Some(view) = app.get_webview(&account_label(&id)) {
+        view.close().map_err(|e| format!("close account window: {e}"))?;
     }
     let (snap, dir) = {
         let mut inner = state.inner.lock().map_err(|_| lock_err())?;
@@ -718,7 +749,7 @@ async fn hibernate_group(
         (snapshot_of(&inner), victims)
     };
     for v in &victims {
-        if let Some(w) = app.get_webview_window(&account_label(v)) {
+        if let Some(w) = app.get_webview(&account_label(v)) {
             let _ = w.close();
         }
     }
@@ -727,7 +758,7 @@ async fn hibernate_group(
 }
 
 /// Shows / hides the account webviews without destroying them (used when the stage switches to
-/// the workbench view: the account windows are separate OS windows laid over the stage rect).
+/// the workbench view: the account views are child webviews laid over the stage rect).
 #[tauri::command]
 fn accounts_set_visible(
     app: AppHandle,
@@ -747,12 +778,12 @@ fn accounts_set_visible(
         )
     };
     for id in ids {
-        if let Some(win) = app.get_webview_window(&account_label(&id)) {
+        if let Some(view) = app.get_webview(&account_label(&id)) {
             if visible && Some(id.as_str()) == active.as_deref() {
-                let _ = win.show();
-                let _ = win.set_focus();
+                let _ = view.show();
+                let _ = view.set_focus();
             } else {
-                let _ = win.hide();
+                let _ = view.hide();
             }
         }
     }
@@ -837,8 +868,105 @@ fn window_close(app: AppHandle) -> Result<(), String> {
 // Entry
 // ---------------------------------------------------------------------------
 
+/// Named mutex: only one MuseDesk may own the WebView2 profile directory at a time.
+///
+/// Measured 2026-12-23: launching a second MuseDesk.exe while the first was alive made tauri's
+/// `setup` fail inside the run loop — `WebView2 error: WindowsError(HRESULT(0x8007139F))` ("组或
+/// 资源的状态不是执行请求操作的正确状态") — and the process died with `thread 'main' panicked at
+/// tauri-2.13.1/src/app.rs:1573: Failed to setup app`, exit code 101. With this guard the second
+/// process instead brings the running window to the front and exits 0.
+#[cfg(windows)]
+fn single_instance_ok() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            attrs: *mut core::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Local\\MuseDesk.SingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // The handle is intentionally never closed: the mutex lives as long as the process.
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true; // cannot tell -> let the app try to start
+    }
+    unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
+}
+
+/// Brings the already-running MuseDesk main window back to the foreground (`SW_RESTORE`), so the
+/// second launch feels like "focus the app" instead of "nothing happened".
+#[cfg(windows)]
+fn focus_running_instance() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> *mut core::ffi::c_void;
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut core::ffi::c_void) -> i32;
+    }
+    let title: Vec<u16> = "MuseDesk"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, 9); // SW_RESTORE (also un-minimizes)
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// A startup failure must not be a silent `exit 101` on a `windows_subsystem = "windows"` binary
+/// (no console -> the panic text goes nowhere). Show it in a native box instead.
+#[cfg(windows)]
+fn fatal(title: &str, message: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            0x10, // MB_ICONERROR
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn fatal(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
 fn main() {
-    tauri::Builder::default()
+    #[cfg(windows)]
+    {
+        if !single_instance_ok() {
+            focus_running_instance();
+            return;
+        }
+    }
+
+    let result = tauri::Builder::default()
+        // App-level default for every webview that does not set its own handler — this covers
+        // the `main` webview, which is created from `tauri.conf.json` and therefore cannot be
+        // given a per-builder `.on_permission_request` (the white 「tauri.localhost 显示…」
+        // WebView2 permission bubble sat on top of the app's own titlebar).
+        .on_permission_request(|_, kind| permission_response(kind))
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -860,6 +988,18 @@ fn main() {
 
             // Keep account webviews glued to the stage when the main window moves / resizes.
             if let Some(main) = app.get_webview_window("main") {
+                // `unstable` turns the window's own webview into a `WebviewKind::WindowChild`
+                // (tauri-runtime-wry lib.rs:4323), and `undecorated_resizing::attach_resize_handler`
+                // is only called on the `WindowContent` branch (lib.rs:5035) — so a frameless
+                // window loses edge-drag resizing. Re-issuing `SetDecorations(false)` runs the
+                // `else if window.is_resizable() { attach_resize_handler(...) }` branch
+                // (lib.rs:3630-3641) and puts the `TAURI_DRAG_RESIZE_BORDERS` child back.
+                // `attach_resize_handler` early-returns when the child already exists, so this is
+                // idempotent and harmless on builds that never lost it.
+                #[cfg(windows)]
+                {
+                    let _ = main.set_decorations(false);
+                }
                 let handle = app.handle().clone();
                 main.on_window_event(move |event| match event {
                     tauri::WindowEvent::Moved(_)
@@ -918,8 +1058,11 @@ fn main() {
             bot_cmds::project_cancel,
             bot_cmds::project_human_decision
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MuseDesk desktop shell");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        fatal("MuseDesk 无法启动", &e.to_string());
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -979,5 +1122,69 @@ mod tests {
         // with `&` in it would otherwise run the tail as a command)
         assert!(src.contains("ShellExecuteW"));
         assert!(!src.contains("Command::new(\"cmd\")"));
+    }
+
+    #[test]
+    fn account_view_is_a_child_webview_of_the_main_window() {
+        // "one piece" (rev67w12): the account page is a child Webview of `main`, not a frameless
+        // OS window parented to it. The old shape positioned a separate window in *screen*
+        // coordinates (`inner_position` + scale) — that is what could drift off the stage.
+        let src = include_str!("main.rs");
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => src,
+        };
+        assert!(src.contains(".add_child("));
+        assert!(src.contains("tauri::webview::WebviewBuilder::new(spec.label.as_str()"));
+        assert!(src.contains("pub(crate) fn apply_view_rect(view: &Webview"));
+        // no screen-space placement helpers may survive
+        assert!(!src.contains("fn screen_rect("));
+        assert!(!src.contains("fn apply_rect("));
+        // an account must never be built as its own OS window again
+        assert!(!src.contains("WebviewWindowBuilder::new(app, &spec.label"));
+        // BLOCKER-1: `unstable` moves the window's own webview off the `WindowContent` branch
+        // (tauri-runtime-wry lib.rs:4323), which is the only place the frameless-window
+        // `TAURI_DRAG_RESIZE_BORDERS` child gets attached (lib.rs:5035). Re-issuing
+        // `set_decorations(false)` after the window exists runs the `SetDecorations` branch
+        // (lib.rs:3630-3641) and puts edge-drag resizing back.
+        assert!(src.contains("main.set_decorations(false)"));
+        // HIGH-1: a child webview is created focused; a chat-tab bind (`show: Some(false)`) must
+        // not pull the caret out of the chat input.
+        // (trailing newline so the prose mention of `.focused(false)` in the doc comment above
+        // cannot satisfy this — only the builder call can)
+        assert!(src.contains(".focused(false)\r\n"));
+        // HIGH-2: the child is created at zero size — `WebviewBuilder` has no `visible(false)`
+        // and wry creates children visible, so a full-size child would paint one frame over the
+        // chat panel before the queued `hide()` is handled.
+        assert!(src.contains("LogicalPosition::new(0.0, 0.0)"));
+        assert!(src.contains("LogicalSize::new(0.0, 0.0)"));
+        // WebView2's native 「<origin> 想要…」 bubble only appears when nothing answers the
+        // request: every webview we create has to answer it in-process — the app-level default
+        // (main webview, built from tauri.conf.json), the account child webview, and each popup.
+        assert_eq!(
+            src.matches(".on_permission_request(|_, kind| permission_response(kind))")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn permission_policy_answers_in_process() {
+        use tauri::webview::{PermissionKind as K, PermissionResponse as R};
+        // what a chat client legitimately needs: granted silently (Electron grants by default)
+        assert_eq!(permission_response(K::Notifications), R::Allow);
+        assert_eq!(permission_response(K::Microphone), R::Allow);
+        assert_eq!(permission_response(K::Camera), R::Allow);
+        assert_eq!(permission_response(K::ClipboardRead), R::Allow);
+        assert_eq!(permission_response(K::Autoplay), R::Allow);
+        assert_eq!(permission_response(K::AutomaticDownloads), R::Allow);
+        // everything else is refused instead of drawing a browser prompt
+        assert_eq!(permission_response(K::Geolocation), R::Deny);
+        assert_eq!(permission_response(K::DisplayCapture), R::Deny);
+        assert_eq!(permission_response(K::LocalFonts), R::Deny);
+        assert_eq!(permission_response(K::FileSystemAccess), R::Deny);
+        assert_eq!(permission_response(K::Other), R::Deny);
+        // nothing falls through to the browser default (= keep asking, i.e. draw the bubble)
+        assert_ne!(permission_response(K::Geolocation), R::Default);
     }
 }

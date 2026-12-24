@@ -100,25 +100,40 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
 
 ### P1 — `musedesk-runtime` + `apps/desktop` (Tauri 2)
 
-- **Multi-account webviews**: one `WebviewWindow` per account, label `acct-<accountId>`:
+- **Multi-account webviews**: one child `Webview` per account, label `acct-<accountId>`, attached
+  to the main window with `Window::add_child` (Tauri `unstable` feature) and laid over `#stage` —
+  the account page is part of the MuseDesk window, not its own OS window:
   - isolated profile: `.data_directory(<appData>/accounts/<accountId>)` (Electron `persist:` partition equivalent)
   - optional `.user_agent(...)` (auto / chrome / firefox / custom)
   - optional `.proxy_url(...)` (`http://` or `socks5://`)
-  - frameless, `skip_taskbar`, owned by the main window (`parent(&main)`), hidden until activated
-- **Stage geometry**: main window is frameless (`decorations:false`); the frontend reports the
-  stage rect via `ResizeObserver` → `stage_set_bounds`; Rust aligns **client to client**: main
-  `inner_position()` + stage × `scale_factor()` gives the target client screen rect, `apply_rect`
-  shifts the outer position by the window's own `inner_position - outer_position` offset and sets
-  the inner size (`PhysicalPosition` / `PhysicalSize`). Every existing `acct-*` window is re-glued
-  (hidden ones too) and only the active account window is visible: `activate_account`,
-  `accounts_set_visible(true)` (which also calls `set_focus()` on the active window) and the
-  theater path (`theater_cmds.rs::activate_window`, used by `bot_chat` / `broadcast_prompt` /
+  - created at zero size and `hide()`n, with `.focused(false)` (a child webview is created
+    focused, which would pull the caret out of the chat input for a `show:false` bind); the caller
+    sets the stage rect (`apply_view_rect` → `Webview::set_bounds`, logical px relative to the main
+    window's client origin — no screen-space arithmetic) and only then `show()`s it
+- **WebView2 permission prompts**: every webview answers `on_permission_request` in-process
+  (`permission_response`): microphone / camera / notifications / clipboard-read / autoplay /
+  automatic-downloads → `Allow`, everything else → `Deny`, never `Default` — so the browser never
+  paints its native 「<origin> 想要…」 bubble over the app. The app-level default in `main()`
+  covers the `main` webview (created from `tauri.conf.json`); the account builder and every popup
+  carry their own handler.
+- **Stage geometry**: main window is frameless (`decorations:false`). `unstable` makes the window's
+  own webview a `WindowChild`, which skips the `WindowContent` branch where
+  `undecorated_resizing::attach_resize_handler` runs, so `setup` re-issues
+  `main.set_decorations(false)` to put the `TAURI_DRAG_RESIZE_BORDERS` child back (edge-drag
+  resizing). The frontend reports the stage rect via `ResizeObserver` → `stage_set_bounds`; Rust
+  re-glues every existing `acct-*` view (hidden ones too) with `apply_view_rect`, and only the
+  active account view is visible: `activate_account`, `accounts_set_visible(true)` (which also
+  calls `set_focus()` on the active view) and the theater path
+  (`theater_cmds.rs::activate_window`, used by `bot_chat` / `broadcast_prompt` /
   `handoff_conversation`) all call `hide_other_account_windows`. `WindowEvent::Moved/Resized` emits
   `stage-relayout`, and `stage_set_bounds` re-applies the latest stage after **intervals** of
   120 / 360 / 720 ms (cumulative +120 / +480 / +1200 ms, `settle_stage`) so a maximize/restore
-  transition cannot leave a hidden window on a transitional rect; a `LAYOUT_GEN: AtomicU64`
+  transition cannot leave a hidden view on a transitional rect; a `LAYOUT_GEN: AtomicU64`
   generation counter bumped on every `stage_set_bounds` cancels the stale retry loops (no pile-up
   while dragging at 60 Hz).
+- **Single instance**: `CreateMutexW("Local\\MuseDesk.SingleInstance")`; a second launch restores
+  and foregrounds the running `MuseDesk` window and exits 0 (two instances sharing `EBWebView`
+  would panic with `0x8007139F`).
 - **Commands**: `get_state`, `create_account`, `update_account`, `delete_account`,
   `activate_account`, `hibernate_account`, `hibernate_inactive`, `stage_set_bounds`,
   `window_minimize`, `window_toggle_maximize`, `window_close`.

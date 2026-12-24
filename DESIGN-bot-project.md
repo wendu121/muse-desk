@@ -746,9 +746,9 @@ rust/
 
 | Electron | Tauri 2 |
 |---|---|
-| `persist:muse-acct-<id>` partition | 每账号一个 `WebviewWindowBuilder`，Windows/Linux 用 `data_directory(<userData>/accounts/<id>)`，macOS 用 `data_store_identifier` |
-| `webContents.setUserAgent` | `WebviewWindowBuilder::user_agent` |
-| 账号级 `proxyUrl` | `WebviewWindowBuilder::proxy_url`（或全局代理 + 例外） |
+| `persist:muse-acct-<id>` partition | 每账号一个 `WebviewBuilder` + `Window::add_child`（主窗子 webview，`unstable`），Windows/Linux 用 `data_directory(<userData>/accounts/<id>)`，macOS 用 `data_store_identifier` |
+| `webContents.setUserAgent` | `WebviewBuilder::user_agent` |
+| 账号级 `proxyUrl` | `WebviewBuilder::proxy_url`（或全局代理 + 例外） |
 | `preload.ts` 注入 | `initialization_script`（账号页面内探针）+ `eval` |
 | `BrowserWindow` 主壳 | 主窗口承载 React 前端（Vite 构建产物） |
 | 全局快捷键 / 托盘 / 单实例 | `tauri-plugin-global-shortcut` / Tauri tray / `tauri-plugin-single-instance` |

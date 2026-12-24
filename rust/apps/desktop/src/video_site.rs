@@ -38,7 +38,7 @@
 use musedesk_core::store::Store;
 use musedesk_runtime::video::{b64_decode, b64_encode, VideoError, VideoStatus, VideoSubmit, VideoTask};
 use serde_json::Value;
-use tauri::WebviewWindow;
+use tauri::Webview;
 
 /// Bumped whenever a selector changes; quoted in every `siteChanged` message.
 /// v2 = chat flow (muse.ai has no `/video` page; see the module docs); v3 = rev58: the composer
@@ -615,7 +615,7 @@ pub fn chat_url_of(base: &str) -> Option<String> {
     Some(format!("{}://{}{}", &trimmed[..scheme_end], host, CHAT_PATH))
 }
 
-async fn has_composer(win: &WebviewWindow) -> bool {
+async fn has_composer(win: &Webview) -> bool {
     matches!(
         crate::theater_cmds::eval_value(win, HAS_PROMPT_SCRIPT, 2_000).await,
         Ok(Value::Bool(true))
@@ -625,7 +625,7 @@ async fn has_composer(win: &WebviewWindow) -> bool {
 /// Makes sure the account webview shows the chat composer: when it is already there the call
 /// returns at once (so the poll baseline and an in-flight generation survive), otherwise it
 /// navigates to the chat root and waits for the composer (up to `VIDEO_PAGE_TIMEOUT_MS`).
-pub async fn ensure_video_page(win: &WebviewWindow, base_url: &str) -> Result<(), VideoError> {
+pub async fn ensure_video_page(win: &Webview, base_url: &str) -> Result<(), VideoError> {
     if has_composer(win).await {
         return Ok(());
     }

@@ -1,11 +1,11 @@
 //! P2 command layer: DOM automation in account webviews (`theater`), broadcast, handoff.
 //!
-//! Everything runs through `eval_with_callback` on the account's `WebviewWindow`: the script
+//! Everything runs through `eval_with_callback` on the account's `Webview`: the script
 //! returns a JSON string (`{ ok, value | error }`) which Tauri serialises once more, so the
 //! callback value is a JSON *string* containing JSON. `eval_value` unwraps both layers and maps
 //! a timeout to `Err("theater eval timed out")`.
 
-use crate::{apply_rect, ensure_account_window, hide_other_account_windows, screen_rect, AppState};
+use crate::{apply_view_rect, ensure_account_view, hide_other_account_windows, AppState};
 use musedesk_runtime::account::Account;
 use musedesk_runtime::broadcast::{
     plan_broadcast, BroadcastOptions, BroadcastResult, BroadcastTargetResult,
@@ -26,7 +26,7 @@ use musedesk_runtime::view_spec::account_label;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, Webview};
 
 fn lock_err() -> String {
     "state mutex poisoned".to_string()
@@ -34,7 +34,7 @@ fn lock_err() -> String {
 
 /// Evaluates `script` (a JS expression) in `win` and returns its JSON value.
 pub(crate) async fn eval_value(
-    win: &WebviewWindow,
+    win: &Webview,
     script: &str,
     timeout_ms: u64,
 ) -> Result<Value, String> {
@@ -78,8 +78,8 @@ pub(crate) async fn eval_value(
     }
 }
 
-fn account_window(app: &AppHandle, account_id: &str) -> Result<WebviewWindow, String> {
-    app.get_webview_window(&account_label(account_id))
+fn account_window(app: &AppHandle, account_id: &str) -> Result<Webview, String> {
+    app.get_webview(&account_label(account_id))
         .ok_or_else(|| format!("account window not open: {account_id}"))
 }
 
@@ -88,13 +88,13 @@ pub(crate) async fn activate_window(
     app: &AppHandle,
     state: &AppState,
     account: &Account,
-) -> Result<WebviewWindow, String> {
+) -> Result<Webview, String> {
     let stage = {
         let inner = state.inner.lock().map_err(|_| lock_err())?;
         inner.stage
     };
-    let win = ensure_account_window(app, &state.app_data_dir, account, stage)?;
-    apply_rect(&win, screen_rect(app, stage)?)?;
+    let win = ensure_account_view(app, &state.app_data_dir, account)?;
+    apply_view_rect(&win, stage)?;
     hide_other_account_windows(app, &account.id);
     win.show().map_err(|e| e.to_string())?;
     let _ = win.set_focus();
@@ -141,7 +141,7 @@ fn error_page_reload_due(last_origin: Option<&str>, origin: &str, since_last_ms:
 /// click. A pending reload is never re-issued: the old error document stays current until that
 /// navigation commits (composer) or fails (a new document with a new `timeOrigin`). Pass
 /// `NO_RELOAD_URL` to disable reloads.
-pub(crate) async fn wait_for_composer(win: &WebviewWindow, timeout_ms: u64, url: &str) -> bool {
+pub(crate) async fn wait_for_composer(win: &Webview, timeout_ms: u64, url: &str) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let mut last_reload: Option<tokio::time::Instant> = None;
     let mut last_origin: Option<String> = None;
@@ -171,7 +171,7 @@ pub(crate) async fn wait_for_composer(win: &WebviewWindow, timeout_ms: u64, url:
     }
 }
 
-async fn composer_non_empty(win: &WebviewWindow) -> bool {
+async fn composer_non_empty(win: &Webview) -> bool {
     matches!(
         eval_value(win, COMPOSER_NON_EMPTY_SCRIPT, 2_000).await,
         Ok(Value::Bool(true))
@@ -181,7 +181,7 @@ async fn composer_non_empty(win: &WebviewWindow) -> bool {
 /// Writes `text` into the composer and, when `auto_send`, clicks send then falls back to Enter.
 /// Mirrors the `isVisible = false` branch of `injectMessageUniversal` (account views are hidden
 /// while a broadcast/handoff walks over them).
-pub(crate) async fn inject_message(win: &WebviewWindow, text: &str, auto_send: bool) -> bool {
+pub(crate) async fn inject_message(win: &Webview, text: &str, auto_send: bool) -> bool {
     let inserted = matches!(
         eval_value(win, &dom_set_composer_script(text), 3_000).await,
         Ok(Value::Bool(true))
@@ -210,7 +210,7 @@ const SIDE_CHAT_POLL_MS: u64 = 150;
 
 /// True when the account webview already shows an assistant reply — Electron's
 /// `extractLastAssistantReply(wc, 400)` in `clickNewSideChat` (any eval error counts as "no reply").
-async fn has_reply(win: &WebviewWindow) -> bool {
+async fn has_reply(win: &Webview) -> bool {
     match eval_value(win, &extract_last_reply_script(400), 3_000).await {
         Ok(Value::String(s)) => !s.trim().is_empty(),
         _ => false,
@@ -232,7 +232,7 @@ async fn has_reply(win: &WebviewWindow) -> bool {
 ///
 /// The panel poll mirrors Electron's `clickPanelNewSideChat` (follow-up #4): one trigger click at
 /// most, then a 2 s deadline at 150 ms steps instead of a fixed number of attempts.
-pub(crate) async fn open_new_side_chat(win: &WebviewWindow) -> bool {
+pub(crate) async fn open_new_side_chat(win: &Webview) -> bool {
     if matches!(
         eval_value(win, IS_EMPTY_NEW_SIDE_CHAT_SCRIPT, 3_000).await,
         Ok(Value::Bool(true))
@@ -515,7 +515,7 @@ mod tests {
         let src = include_str!("theater_cmds.rs");
         let i_sig = src
             .find(concat!(
-                "pub(crate) async fn wait_for_composer(win: &WebviewWindow, ",
+                "pub(crate) async fn wait_for_composer(win: &Webview, ",
                 "timeout_ms: u64, url: &str) -> bool {"
             ))
             .unwrap();
@@ -567,7 +567,7 @@ mod tests {
         let src = include_str!("theater_cmds.rs");
         assert!(!src.contains(concat!("SIDE_CHAT_MAX_", "ATTEMPTS")));
         let i_fn = src
-            .find(concat!("pub(crate) async fn open_new_side_", "chat(win: &WebviewWindow) -> bool {"))
+            .find(concat!("pub(crate) async fn open_new_side_", "chat(win: &Webview) -> bool {"))
             .unwrap();
         let body = &src[i_fn..];
         let i_empty = body
@@ -627,7 +627,7 @@ mod tests {
         );
         assert!(body[i_once..i_set].contains(concat!("return ", "false;")));
         let i_helper = src
-            .find(concat!("async fn has_reply(win: &WebviewWindow) -> ", "bool {"))
+            .find(concat!("async fn has_reply(win: &Webview) -> ", "bool {"))
             .unwrap();
         assert!(
             src[i_helper..].contains(concat!("extract_last_reply_script(", "400)")),
