@@ -399,6 +399,7 @@ const FAKE_TAURI = String.raw`
     window_minimize: () => null,
     window_toggle_maximize: () => null,
     window_close: () => null,
+    window_hide_to_tray: () => null,
     activate_account: (a) => {
       if (!db.accounts.some((x) => x.id === a.id)) throw new Error("unknown account: " + a.id);
       db.activeAccountId = a.id;
@@ -2507,6 +2508,72 @@ const TEST_SRC = String.raw`
   window.__db.theater.delayExtractMs = 0;
   window.__emit("state-changed", { accounts: keepAccounts, activeAccountId: "acc-1", hibernated: window.__db.hibernated, maxActiveAccounts: 3 });
   await sleep(120);
+
+  // ---- rev67w14: ✕ offers 关闭 / 后台运行; 后台运行 goes to the tray; Alt+F4 opens the same card
+  document.querySelector('.tab[data-tab="accounts"]').click();
+  await sleep(80);
+  ok("rev67w14: precondition — the accounts tab is active", wb.tab === "accounts" && !$("pane-accounts").classList.contains("hidden"), wb.tab);
+  const trayBefore = window.__calls.filter((c) => c.cmd === "window_hide_to_tray").length;
+  const closeBefore = window.__calls.filter((c) => c.cmd === "window_close").length;
+  const visBefore = window.__calls.filter((c) => c.cmd === "accounts_set_visible").length;
+  ok("rev67w14: the close dialog starts hidden", $("close-dialog").classList.contains("hidden"));
+  $("btn-close").click();
+  ok(
+    "rev67w14: ✕ opens the close dialog and does not quit yet",
+    !$("close-dialog").classList.contains("hidden") &&
+      window.__calls.filter((c) => c.cmd === "window_close").length === closeBefore &&
+      window.__calls.filter((c) => c.cmd === "window_hide_to_tray").length === trayBefore,
+    $("close-dialog").className
+  );
+  ok(
+    "rev67w14: opening the dialog hides the account child webviews",
+    window.__calls.filter((c) => c.cmd === "accounts_set_visible").length === visBefore + 1 &&
+      window.__calls.filter((c) => c.cmd === "accounts_set_visible").pop().args.visible === false,
+    JSON.stringify(window.__calls.filter((c) => c.cmd === "accounts_set_visible").pop())
+  );
+  $("close-dialog-cancel").click();
+  await sleep(30);
+  ok(
+    "rev67w14: 取消 closes the dialog, restores the stage and quits nothing",
+    $("close-dialog").classList.contains("hidden") &&
+      window.__calls.filter((c) => c.cmd === "accounts_set_visible").pop().args.visible === true &&
+      window.__calls.filter((c) => c.cmd === "window_close").length === closeBefore &&
+      window.__calls.filter((c) => c.cmd === "window_hide_to_tray").length === trayBefore,
+    $("close-dialog").className
+  );
+  $("btn-close").click();
+  $("close-dialog-tray").click();
+  await sleep(30);
+  ok(
+    "rev67w14: 后台运行 hides the dialog, restores the stage and calls window_hide_to_tray only",
+    $("close-dialog").classList.contains("hidden") &&
+      window.__calls.filter((c) => c.cmd === "window_hide_to_tray").length === trayBefore + 1 &&
+      window.__calls.filter((c) => c.cmd === "window_close").length === closeBefore &&
+      window.__calls.filter((c) => c.cmd === "accounts_set_visible").pop().args.visible === true,
+    JSON.stringify(window.__calls.filter((c) => c.cmd === "window_hide_to_tray").pop())
+  );
+  $("btn-close").click();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await sleep(20);
+  ok("rev67w14: Escape cancels the close dialog", $("close-dialog").classList.contains("hidden"), $("close-dialog").className);
+  window.__emit("close-requested", null);
+  await sleep(20);
+  ok(
+    "rev67w14: the Rust close-requested event (Alt+F4) opens the same dialog",
+    !$("close-dialog").classList.contains("hidden") &&
+      window.__calls.filter((c) => c.cmd === "window_close").length === closeBefore &&
+      window.__calls.filter((c) => c.cmd === "window_hide_to_tray").length === trayBefore + 1,
+    $("close-dialog").className
+  );
+  $("close-dialog-quit").click();
+  await sleep(30);
+  ok(
+    "rev67w14: 退出程序 closes the dialog and calls window_close",
+    $("close-dialog").classList.contains("hidden") &&
+      window.__calls.filter((c) => c.cmd === "window_close").length === closeBefore + 1 &&
+      window.__calls.filter((c) => c.cmd === "window_hide_to_tray").length === trayBefore + 1,
+    JSON.stringify(window.__calls.filter((c) => c.cmd === "window_close").pop())
+  );
 
   ok("no console-level failure banner", document.body.textContent.indexOf("failed to boot") < 0);
 

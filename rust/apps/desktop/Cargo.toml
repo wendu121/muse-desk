@@ -13,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 # above `MAX_MEDIA_BYTES` are previewed through `convertFileSrc(assetPath)` instead of base64.
 # `unstable` is required for `Window::add_child` / `WebviewBuilder` (rev67w12): the account page
 # is a child webview of the main window ("one piece"), not its own OS window.
-tauri = { version = "2", features = ["protocol-asset", "unstable"] }
+tauri = { version = "2", features = ["protocol-asset", "unstable", "tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 musedesk-core = { path = "../../crates/musedesk-core" }

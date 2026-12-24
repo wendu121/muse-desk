@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, State, Webview,
     WebviewUrl, WebviewWindowBuilder,
 };
@@ -879,7 +881,65 @@ fn window_toggle_maximize(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn window_close(app: AppHandle) -> Result<(), String> {
-    main_window(&app)?.close().map_err(|e| e.to_string())
+    // rev67w14: 「退出程序」— a real quit. `AppHandle::exit` does not emit
+    // `WindowEvent::CloseRequested`, which is now intercepted to offer the 关闭 / 后台运行
+    // choice; `main.close()` would only re-open that dialog instead of quitting.
+    app.exit(0);
+    Ok(())
+}
+
+/// 「后台运行」: hide the main window to the system tray. The process, every account webview
+/// and any running task keep going; the tray icon (left click / 显示主窗口) brings the window
+/// back. Never `main.close()` here — the window must survive.
+#[tauri::command]
+fn window_hide_to_tray(app: AppHandle) -> Result<(), String> {
+    // review MEDIUM-1: without a tray icon a hidden window can never be restored — refuse.
+    if app.tray_by_id("musedesk-tray").is_none() {
+        return Err("tray icon is not available".to_string());
+    }
+    main_window(&app)?.hide().map_err(|e| e.to_string())
+}
+
+/// Brings the main window back from the tray (or from minimized).
+fn show_main_window(app: &AppHandle) {
+    if let Ok(main) = main_window(app) {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+}
+
+/// The system-tray icon (rev67w14): what keeps MuseDesk reachable while it runs in the
+/// background. Left click restores the main window; the right-click menu offers 显示主窗口 /
+/// 退出 MuseDesk. The icon is the exe's own icon resource (`default_window_icon`).
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "退出 MuseDesk", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("musedesk-tray")
+        .tooltip("MuseDesk")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray-show" => show_main_window(app),
+            "tray-quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1025,8 +1085,24 @@ fn main() {
                     | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                         let _ = handle.emit("stage-relayout", ());
                     }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        // rev67w14: Alt+F4 / taskbar close / anything that asks the OS to close
+                        // the window must not destroy it silently — the frontend shows the same
+                        // 关闭 / 后台运行 choice as the ✕ button.
+                        api.prevent_close();
+                        // review MEDIUM-2: a minimized / tray-hidden window would open the dialog
+                        // where nobody can see it — bring the window back first.
+                        show_main_window(&handle);
+                        let _ = handle.emit_to("main", "close-requested", ());
+                    }
                     _ => {}
                 });
+            }
+
+            // rev67w14: the tray icon is how 「后台运行」 comes back. A tray that cannot be
+            // created must not abort the shell — 退出程序 still works without it.
+            if let Err(e) = build_tray(app) {
+                eprintln!("tray icon unavailable: {e}");
             }
 
             Ok(())
@@ -1048,6 +1124,7 @@ fn main() {
             window_minimize,
             window_toggle_maximize,
             window_close,
+            window_hide_to_tray,
             theater_cmds::theater_extract_reply,
             theater_cmds::theater_wait_composer,
             theater_cmds::theater_inject_message,
@@ -1224,11 +1301,48 @@ mod tests {
         assert!(!src.contains("app.get_webview_window(\"main\")"));
         assert!(src.contains("main_window(&app)?.minimize()"));
         assert!(src.contains("let main = main_window(&app)?;"));
-        assert!(src.contains("main_window(&app)?.close()"));
+        // rev67w14: window_close is now a real quit (app.exit), not main.close()
+        assert!(!src.contains("main_window(&app)?.close()"));
         assert!(src.contains("if let Some(owner) = route.app.get_window(&route.owner) {"));
         assert!(src.contains("builder.owner_raw(hwnd)"));
         // setup must grab the window the same way (it runs before any child webview exists,
         // but a second child webview anywhere would silently disable `set_decorations`)
         assert!(src.contains("if let Some(main) = app.get_window(\"main\") {"));
+    }
+    #[test]
+    fn close_button_offers_background_run_and_the_tray_brings_the_window_back() {
+        // rev67w14: ✕ no longer quits straight away — the frontend shows 关闭 / 后台运行, and
+        // 后台运行 hides the window behind a tray icon. Alt+F4 goes through the same dialog
+        // (`CloseRequested` is prevented and re-emitted to the `main` webview).
+        let src = include_str!("main.rs");
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => src,
+        };
+        assert!(src.contains("fn window_hide_to_tray(app: AppHandle) -> Result<(), String>"));
+        assert!(src.contains("main_window(&app)?.hide().map_err(|e| e.to_string())"));
+        assert!(src.contains("TrayIconBuilder::with_id(\"musedesk-tray\")"));
+        assert!(src.contains(".show_menu_on_left_click(false)"));
+        assert!(src.contains("MenuItem::with_id(app, \"tray-show\", \"显示主窗口\", true, None::<&str>)?"));
+        assert!(src.contains("MenuItem::with_id(app, \"tray-quit\", \"退出 MuseDesk\", true, None::<&str>)?"));
+        assert!(src.contains("tauri::WindowEvent::CloseRequested { api, .. } => {"));
+        assert!(src.contains("api.prevent_close();"));
+        assert!(src.contains("show_main_window(&handle);"));
+        assert!(src.contains("if app.tray_by_id(\"musedesk-tray\").is_none() {"));
+        assert!(src.contains("return Err(\"tray icon is not available\".to_string());"));
+        assert!(src.contains("handle.emit_to(\"main\", \"close-requested\", ())"));
+        assert!(src.contains("app.exit(0);"));
+        assert!(src.contains("if let Err(e) = build_tray(app) {"));
+        // frontend: the dialog exists, ✕ opens it, 后台运行 calls the tray command, 退出 calls
+        // window_close, and the Rust `close-requested` event opens the same dialog
+        let html = include_str!("../ui/index.html");
+        assert!(html.contains("id=\"close-dialog\""));
+        assert!(html.contains("id=\"close-dialog-tray\""));
+        assert!(html.contains("id=\"close-dialog-quit\""));
+        assert!(html.contains("id=\"close-dialog-cancel\""));
+        let js = include_str!("../ui/app.js");
+        assert!(js.contains("window_hide_to_tray"));
+        assert!(js.contains("close-requested"));
+        assert!(js.contains("$(\"btn-close\").addEventListener(\"click\", () => openCloseDialog())"));
     }
 }

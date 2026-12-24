@@ -136,7 +136,16 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   would panic with `0x8007139F`).
 - **Commands**: `get_state`, `create_account`, `update_account`, `delete_account`,
   `activate_account`, `hibernate_account`, `hibernate_inactive`, `stage_set_bounds`,
-  `window_minimize`, `window_toggle_maximize`, `window_close`.
+  `window_minimize`, `window_toggle_maximize`, `window_close`, `window_hide_to_tray`.
+- **Close → 关闭 / 后台运行 (rev67w14)**: the ✕ button opens `#close-dialog` instead of quitting;
+  「后台运行」 calls `window_hide_to_tray` (`Window::hide`; process + account webviews keep running) and a
+  system-tray icon (`TrayIconBuilder::with_id("musedesk-tray")`, the exe's own icon resource) brings the window
+  back (left click / menu 显示主窗口; menu 退出 MuseDesk = `app.exit(0)`).
+  `WindowEvent::CloseRequested` (Alt+F4, taskbar close) is `prevent_close()`d and re-emitted to the `main`
+  webview as `close-requested`, so it opens the same dialog. `window_close` is the real quit
+  (`AppHandle::exit`, which skips `CloseRequested`). While the dialog is up the account child webviews are
+  hidden (`accounts_set_visible(false)`) — they are native windows drawn above the HTML — and restored for
+  the current tab when it closes.
 - **Persistence**: `<appData>/accounts.json` (`{ schemaVersion, accounts, settings }`), atomic writes.
 - **Hibernation**: `max_active_accounts` (default 3) — activating a new account hibernates the LRU
   live accounts (pinned + active are never chosen); hibernating closes the webview window but keeps

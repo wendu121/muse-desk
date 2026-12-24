@@ -3264,3 +3264,39 @@ muse2api → MuseDesk 映射：`api/` → 图节点 + Tauri 命令 + 项目事�
 - dist / 校验：`rev67w13_dist.py`（3,739 B `ac721ef6ec0d2727…`）→ `rev67w13_dist.out` 946 B `c815b36f54149e3e…`：`dist/MuseDesk/MuseDesk.exe` **8,635,904 B `0ff7bf68bf993d64…`**；`README.txt` 6,068 B `4533a4d945a3a17f…`（BOM；只把 `MuseDesk.exe` 那一行的字节数改成 8,635,904，日期与 rev67w12 说明句保留）；`MuseDesk-0.1.0-win-x64.zip` **53,915,942 B `5c8b87e8b4364a90…`**（5 件套 date_time 2026-12-24 16:00:00，testzip 通过，zip 内 5 件 sha 与散件一致）；`rev67w13_verify.py`（2,796 B `8d197aca73b7ba81…`）→ `rev67w13_verify.out` 1,318 B `94a2bfcbb2efebf3…`：zip 5 件 sha 与散件一致、exe 干净扫描 0、阳性对照 3 个旧 build stdout 各 8 命中 = 24、末行 `OK`。
 - 启动实测：`rev67w13_dist_launch.py`（1,930 B `fb61573335d3e859…`）→ `rev67w13_dist_launch.out` 554 B `322ae20a23586c39…`：dist exe pid 4148 9 s 后仍存活，主窗口子窗口含 `TAURI_DRAG_RESIZE_BORDERS` (8,1,1280,820)、主 webview (8,1,1280,820)、账号子 webview (284,57,992,752)（`Muse` 已加载）。
 - 按钮实测（dist exe 本体）：`rev67w13_live.py <dist exe> dist` → `rev67w13_dist_buttons.out` 885 B `19bc7fd039273f8d…`：`MINIMIZE WORKS: True` / `MAXIMIZE WORKS: True` / `UNMAXIMIZE WORKS: True` / `CLOSE WORKS: True (pid 43612 alive=False)` → `RESULT minimize=True maximize=True close=True`。
+
+
+## rev67w14（2026-12-24，VERIFICATION.md 698,255 → 706,602 B）：✕ → 「关闭 / 后台运行」+ 系统托盘图标
+
+- 需求（boss 原话）：「我点X的时候，可以选择关闭还是后台运行，后台运行需要在我的电脑上有运行图标」+ 任务栏托盘截图（图标收在右下角溢出区）。
+- 改动（7 文件 +337/-5，`rev67w14_diff.patch` 29,091 B `750d32ef43590eb1…`；`git diff --check` rc=0）：
+  - `rust/apps/desktop/Cargo.toml`：`tauri` features 加 `tray-icon`（Cargo.lock 已有 `tray-icon 0.27.0` / `muda 0.22.2`，离线可编）。
+  - `rust/apps/desktop/src/main.rs`（CRLF，58,200 B `2c3a8430efae1419…`）：
+    - `window_close` 改成真正的退出：`app.exit(0)`（`AppHandle::exit` 不发 `CloseRequested`，否则会再次弹对话框）；新增 `window_hide_to_tray` = `main_window(&app)?.hide()`；`show_main_window` = `unminimize + show + set_focus`；`build_tray(app)` = `TrayIconBuilder::with_id("musedesk-tray")` + `tooltip("MuseDesk")` + `Menu`（`tray-show` 显示主窗口 / `tray-quit` 退出 MuseDesk）+ `show_menu_on_left_click(false)` + 左键 `TrayIconEvent::Click{Left,Up}` 还原主窗；图标 = `app.default_window_icon()`（Windows 上来自 exe 图标资源，无需 `image-png`）。
+    - `setup`：`if let Err(e) = build_tray(app) { eprintln!(...) }`（托盘建不起来也不阻断启动）。
+    - `main.on_window_event` 新增 `tauri::WindowEvent::CloseRequested { api, .. }` → `api.prevent_close()` + `handle.emit_to("main", "close-requested", ())`：Alt+F4 / 任务栏关闭走同一个对话框。
+    - `generate_handler!` 注册 `window_hide_to_tray`；测试 `titlebar_commands_resolve_the_main_window_not_a_webview_window` 的 `main_window(&app)?.close()` 断言改为 `!contains`（关闭已不再是 `main.close()`）。
+    - 新增测试 `tests::close_button_offers_background_run_and_the_tray_brings_the_window_back`（21 条 `assert!`：Rust 侧 14 条源码断言 + `include_str!("../ui/index.html")` 4 条 + `include_str!("../ui/app.js")` 3 条）。
+  - `rust/apps/desktop/ui/index.html`（41,106 B `7de65d861cae4d00…`）：`#close-dialog` 卡片（`role=dialog aria-modal=true`）三个按钮 `#close-dialog-cancel` 取消 / `#close-dialog-tray` 后台运行 / `#close-dialog-quit` 退出程序。
+  - `rust/apps/desktop/ui/style.css`（44,285 B `35bfe263489f6d85…`）：`.close-dialog` 遮罩 + `.close-dialog-card` 卡片 + 三个按钮（主色 / 危险色）。
+  - `rust/apps/desktop/ui/app.js`（120,271 B `2babd2204763d06b…`）：`openCloseDialog()`（打开卡片并 `accounts_set_visible(false)` —— 账号页是盖在 HTML 之上的原生子 webview，不隐藏会把卡片挡住）/ `closeCloseDialog(restoreStage = true)`（按 `wb.tab === "accounts"` 还原）；`#btn-close` → `openCloseDialog()`；`#close-dialog-tray` → `closeCloseDialog()` + `invoke("window_hide_to_tray")`；`#close-dialog-quit` → `closeCloseDialog(false)` + `invoke("window_close")`；`Escape` 取消；`listen("close-requested", () => openCloseDialog())`。
+  - `rust/scripts/ui_smoke.mjs`（178,868 B `3926622ff961c24e…`）：假后端加 `window_hide_to_tray`；新增 9 条断言（前置：切回账号页；对话框初始隐藏；✕ 打开且不退出；打开时 `accounts_set_visible(false)`；取消还原 stage 且不退出；后台运行只调 `window_hide_to_tray` 且还原 stage；Escape 取消；`__emit("close-requested")` 打开同一卡片；退出程序只调 `window_close`）。
+  - `rust/README.md`：命令表加 `window_hide_to_tray`，新增「Close → 关闭 / 后台运行 (rev67w14)」条目。
+- 证据：
+  - `cargo test --workspace --offline`：14 suite **235 passed / 0 failed**（desktop 44，含新测试）（`rev67w14_cargo.out` 18,749 B `70e60267f431ee30…`）。中途一次失败：新测试断言把 JS 写成 `$"btn-close")…`（少了 `(`）→ 已改成 `$(\"btn-close\")…`，重跑全绿。
+  - `node scripts/ui_smoke.mjs`：**469 passed / 0 failed**（`rev67w14_smoke.out` 24,264 B `d0221fa8c8767cf5…`）。中途 2 条失败：断言假设当前在账号页，实际上一段 chat 测试停在 `chat` 页（`wb.tab === "chat"` → 还原时正确地保持账号页隐藏）→ 在块首显式切回账号页并加前置断言，重跑全绿。
+  - CF 10 条全 OK（`rev67w14_cf.py` 6,372 B `827afc0251ba2c33…` → `rev67w14_cf.out` 5,605 B `d5818709bce9d6ef…`）：CF1 `window_close` 退回 `main.close()` / CF2 `hide`→`minimize` / CF3 托盘 id 改名 / CF4 去掉 `api.prevent_close()` / CF5 `emit_to("main")`→`emit` / CF6 不调 `build_tray` / CF7 `app.js` 后台运行改调 `window_minimize` / CF8 `index.html` 去掉 `#close-dialog-tray` / CF9 去掉 `tray_by_id` 守卫（review MEDIUM-1）/ CF10 `CloseRequested` 去掉 `show_main_window(&handle)`（review MEDIUM-2）；10× `restored_identical=True`，基线 `rc=0 1 passed; 43 filtered out`。
+  - 真机（debug exe，CDP + user32，`rev67w14_live.py` 6,312 B `6804c3b43f41b409…` → `rev67w14_live_after.out` 835 B `72987536fe7dfa0e…`）：`#btn-close` → `close-dialog` 可见（进程存活）；`#close-dialog-tray` → `IsWindowVisible=0`、进程存活、托盘隐藏窗 `tray_icon_app` hwnd 5770758 存在；`PostMessage(tray, WM_USER_TRAYICON=6002, WM_LBUTTONUP=0x0202)` → `IsWindowVisible=1`；`PostMessage(main, WM_CLOSE=0x0010)` → `close-dialog` 可见且进程存活（Alt+F4 不再销毁窗口）；**最小化后 `WM_CLOSE` → `IsIconic` 1→0、`visible=1`、`close-dialog` 可见**（review MEDIUM-2）；`#close-dialog-quit` → 进程退出。`RESULT dialog=True hide_to_tray=True tray_restore=True alt_f4=True minimized_close=True quit=True`。
+  - 截图（CDP `Page.captureScreenshot`，`rev67w14_shot.mjs` 1,484 B `80c248b574ecf546…`）：`rev67w14_dialog.png` 51,208 B `e22974cf7672c8e5…` —— 卡片居中「要关闭 MuseDesk 吗？ / 取消 / 后台运行 / 退出程序」。
+- 边界与未做：
+  - 「记住我的选择」勾选框没做（需求只要二选一；每次 ✕ 都问）。
+  - 托盘图标用 exe 的图标资源（`default_window_icon`），未单独画托盘图标；Windows 11 默认把新托盘图标收进右下角溢出区（boss 截图那种位置），需要用户自己拖出来固定。
+  - 托盘右键菜单（显示主窗口 / 退出 MuseDesk）已建但未做真机点击测量；左键点击路径已实测。
+  - 窗口隐藏到托盘期间，第二实例启动走 `focus_running_instance()` 的 `FindWindowW("MuseDesk")` + `ShowWindow(SW_RESTORE)`，未单独重测（rev67w12 时同路径可用）。
+  - 账号页子 webview 在对话框打开时被 `hide()`、关闭时按 tab 还原 —— 还原会 `set_focus()` 到活动账号页（与原 `accounts_set_visible(true)` 行为一致）。
+
+**独立审议（rev67w14，`rev67w14_review.md` 20,397 B `c263f3cced2462a0…`）：VERDICT: PASS**（首行 `VERDICT: PASS` + 独立签名行）。审议复算：desktop 44 passed / smoke 469 passed、Tauri 2.13.1 / tray-icon 0.27.0 源码逐条核对、`ExtractIconExW` 实测 exe 有图标资源、全部字节数/sha/统计复算一致。已落地的两条 MEDIUM（`rev67w14_patch2.py` 2,064 B `5af9c9673022a59a…`）：
+- MEDIUM-1：`window_hide_to_tray` 在 `app.tray_by_id("musedesk-tray").is_none()` 时返回 `Err("tray icon is not available")` —— 没有托盘图标就不允许把窗口藏进虚空（托盘建不起来时 `build_tray` 的 `eprintln` 无控制台也看不见）。
+- MEDIUM-2：`CloseRequested` 分支在 `api.prevent_close()` 之后先 `show_main_window(&handle)` 再 `emit_to` —— 最小化 / 已藏进托盘时按 Alt+F4，窗口先还原，对话框才不是开给空气看的（真机 `iconic 1 -> 0 visible=1`）。
+- LOW-4（文档计数）：Rust 侧断言数 12→14、总 18→21；smoke 新增 10→9；已在本段改正。
+- 未修（记录）：LOW-1 第二实例 `ShowWindow(SW_RESTORE)` 后 tao 缓存仍为隐藏（`Window::hide()` 可能空转，该路径本轮未重测）；LOW-2 主 webview 崩溃时窗口无法从系统侧关闭；LOW-3 托盘右键菜单 / `tray-show` / `tray-quit` 分支无自动化、无真机点击；LOW-5 `Escape` 监听与既有 `window keydown` 共存（同时触发其它分支，无害）；LOW-6 `aria-modal` 但无焦点陷阱。

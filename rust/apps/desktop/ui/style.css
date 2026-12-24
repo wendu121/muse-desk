@@ -2482,3 +2482,84 @@ body.port-dragging {
   font-size: 11.5px;
   color: var(--tertiary);
 }
+
+/* ---- rev67w14: ✕ close dialog (关闭 / 后台运行) ------------------------ */
+
+.close-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(35, 37, 29, 0.32);
+}
+
+.close-dialog.hidden {
+  display: none;
+}
+
+.close-dialog-card {
+  width: 400px;
+  max-width: calc(100% - 48px);
+  padding: 20px 22px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--page);
+  box-shadow: 0 18px 48px rgba(35, 37, 29, 0.28);
+}
+
+.close-dialog-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.close-dialog-text {
+  margin-top: 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--secondary);
+}
+
+.close-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.close-dialog-btn {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid var(--hairline);
+  background: var(--page);
+  color: var(--secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.close-dialog-btn:hover {
+  background: var(--well);
+}
+
+.close-dialog-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.close-dialog-btn.primary:hover {
+  filter: brightness(1.08);
+}
+
+.close-dialog-btn.danger {
+  border-color: var(--flag);
+  background: var(--flag);
+  color: #fff;
+}
+
+.close-dialog-btn.danger:hover {
+  filter: brightness(1.08);
+}

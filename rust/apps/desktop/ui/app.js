@@ -2702,7 +2702,42 @@ function reportStage() {
 
 $("btn-min").addEventListener("click", () => invoke("window_minimize").catch(console.error));
 $("btn-max").addEventListener("click", () => invoke("window_toggle_maximize").catch(console.error));
-$("btn-close").addEventListener("click", () => invoke("window_close").catch(console.error));
+/* ---- rev67w14: ✕ asks 关闭 / 后台运行 -------------------------------- */
+
+let closeDlgOpen = false;
+
+function openCloseDialog() {
+  if (closeDlgOpen) return;
+  closeDlgOpen = true;
+  $("close-dialog").classList.remove("hidden");
+  // account pages are native child webviews drawn above the HTML -> hide them while the card
+  // is up, otherwise it would sit behind the page
+  invoke("accounts_set_visible", { visible: false }).catch(console.error);
+}
+
+function closeCloseDialog(restoreStage = true) {
+  if (!closeDlgOpen) return;
+  closeDlgOpen = false;
+  $("close-dialog").classList.add("hidden");
+  // back to the tab we are on: 后台运行 must hand the window back with its account page visible
+  if (restoreStage) invoke("accounts_set_visible", { visible: wb.tab === "accounts" }).catch(console.error);
+}
+
+$("btn-close").addEventListener("click", () => openCloseDialog());
+$("close-dialog-cancel").addEventListener("click", () => closeCloseDialog());
+$("close-dialog-tray").addEventListener("click", () => {
+  closeCloseDialog();
+  invoke("window_hide_to_tray").catch(console.error);
+});
+$("close-dialog-quit").addEventListener("click", () => {
+  closeCloseDialog(false);
+  invoke("window_close").catch(console.error);
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && closeDlgOpen) closeCloseDialog();
+});
+// Alt+F4 / taskbar close: Rust prevents the close and emits this instead
+listen("close-requested", () => openCloseDialog());
 
 for (const t of document.querySelectorAll(".tabs .tab")) {
   t.addEventListener("click", () => switchTab(t.dataset.tab));

@@ -540,6 +540,19 @@
       </main>
     </div>
 
+    <!-- rev67w14: ✕ asks 关闭 / 后台运行 instead of quitting straight away -->
+    <div id="close-dialog" class="close-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="close-dialog-title">
+      <div class="close-dialog-card">
+        <div id="close-dialog-title" class="close-dialog-title">要关闭 MuseDesk 吗？</div>
+        <div class="close-dialog-text">「后台运行」会把窗口收起到系统托盘（任务栏右下角的 MuseDesk 图标），账号和任务继续在后台跑，点托盘图标就能回来。</div>
+        <div class="close-dialog-actions">
+          <button id="close-dialog-cancel" class="close-dialog-btn" type="button">取消</button>
+          <button id="close-dialog-tray" class="close-dialog-btn primary" type="button">后台运行</button>
+          <button id="close-dialog-quit" class="close-dialog-btn danger" type="button">退出程序</button>
+        </div>
+      </div>
+    </div>
+
     <div id="account-menu" class="ctx-menu hidden" role="menu"></div>
 
     <script src="app.js"></script>
