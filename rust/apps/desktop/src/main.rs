@@ -11,7 +11,7 @@ use musedesk_runtime::view_spec::{account_data_dir, account_label, view_spec, Lo
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -246,6 +246,299 @@ fn open_external_url(url: &tauri::Url) {
     let _ = std::process::Command::new(opener).arg(url.as_str()).spawn();
 }
 
+// ---------------------------------------------------------------------------
+// Downloads (Electron parity: `viewManager.ts` `ses.on('will-download')`)
+//
+// Electron leaves the save path unset, so Chromium asks with a Save-As dialog for every download
+// and then reports progress to the window. MuseDesk registered no `on_download`, so wry kept its
+// **default** started handler — `download_started_handler: Some(Box::new(|_, _| true))`
+// (`wry-0.58.2/src/lib.rs:869`, reached through `new_with_web_context` at :922; tauri only
+// overwrites it when `on_download` is registered, `tauri-runtime-wry/src/lib.rs:4743`). Returning
+// `true` with the untouched suggestion makes wry call `SetResultFilePath(Downloads\<name>)` +
+// `SetHandled(true)` (`wry-0.58.2/src/webview2/mod.rs:974-977`), which is what suppresses
+// WebView2's own dialog: the file landed in `Downloads` silently. Measured 2026-12-25: 「更多选项
+// → 下载为 Markdown 文件」 wrote `C:\Users\sfkj\Downloads\laobing-freestyle.md` (2969 B) while
+// the page showed nothing, which is why the file output looked like it could not be downloaded.
+//
+// `DownloadEvent::Requested` now asks for the target (pre-filled with WebView2's own suggestion,
+// i.e. `Downloads\<name>`, so the page's `a.download` name survives); `false` cancels the download
+// when the dialog is dismissed (wry then calls `SetCancel(true)`), `true` hands our path to
+// `SetResultFilePath` + `SetHandled(true)`. `Finished` shows a toast *inside the page that
+// started the download* (`Webview::eval`): the account page is a child webview laid over
+// `#stage`, so a toast in the shell document sits behind it.
+// ---------------------------------------------------------------------------
+
+struct DownloadFinished {
+    path: Option<String>,
+    success: bool,
+}
+
+/// Set when the Save-As dialog was dismissed: wry then calls `SetCancel(true)` and WebView2
+/// reports `Finished { success: false }` for a download the user chose not to make. That is not
+/// a failure, so `Finished` stays quiet for it. Cleared on the next `Requested`.
+///
+/// Process-global: a second download starting while the first dialog is still open clears the
+/// flag, so the worst case is a spurious or missing toast for the other download — never a wrong
+/// path and never a write that should not happen (`*destination` and the `false` return are
+/// per-call values).
+static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// A JS string literal for text that may hold `\` or `"` (a Windows path, a file name).
+fn js_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The toast a finished download shows in the page that started it: `已保存 <path>` when the file
+/// reached disk, `下载完成` when WebView2 reported no path, `下载失败` otherwise. One fixed pill
+/// (`#musedesk-download-toast`, bottom centre, top z-index); a second download reuses it, and it
+/// removes itself after 6 s. `Webview::eval` runs in the page's main world (WebView2
+/// `ExecuteScript`), so the page's CSP neither blocks the script nor `style.cssText`.
+fn download_toast_script(done: &DownloadFinished) -> String {
+    let text = match (&done.path, done.success) {
+        (_, false) => "下载失败".to_string(),
+        (Some(path), true) => format!("已保存 {path}"),
+        (None, true) => "下载完成".to_string(),
+    };
+    format!(
+        r#"(() => {{
+  const id = "musedesk-download-toast";
+  const text = {text};
+  let el = document.getElementById(id);
+  if (!el) {{
+    el = document.createElement("div");
+    el.id = id;
+    el.style.cssText = "position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483647;max-width:min(720px,80vw);padding:9px 16px;border-radius:999px;background:#23251d;color:#f6f5ef;font:12.5px/1.4 system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 10px 24px rgba(35,37,29,.22);pointer-events:none;";
+    (document.body || document.documentElement).appendChild(el);
+  }}
+  el.textContent = text;
+  clearTimeout(window.__musedeskDownloadToastTimer);
+  window.__musedeskDownloadToastTimer = setTimeout(() => el.remove(), 6000);
+}})();"#,
+        text = js_string_literal(&text)
+    )
+}
+
+/// The name the Save-As dialog starts with: WebView2's own suggestion when it carries a file
+/// name, else the last URL segment (never a blob: UUID), else `download`.
+fn download_file_name(destination: &Path, url: &tauri::Url) -> String {
+    if let Some(name) = destination.file_name().and_then(|n| n.to_str()) {
+        let name = name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    if url.scheme() != "blob" {
+        if let Some(seg) = url.path_segments().and_then(|mut s| s.next_back()) {
+            let seg = seg.trim();
+            if !seg.is_empty() {
+                return seg.to_string();
+            }
+        }
+    }
+    "download".to_string()
+}
+
+/// Where the Save-As dialog opens: WebView2's suggestion when it has a file name, otherwise
+/// `%USERPROFILE%\Downloads\<name>` on Windows and `%TEMP%\<name>` (still absolute) elsewhere.
+fn download_suggested_path(destination: &Path, url: &tauri::Url) -> PathBuf {
+    if destination.file_name().is_some() {
+        return destination.to_path_buf();
+    }
+    let name = download_file_name(destination, url);
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        if !profile.is_empty() {
+            let dir = PathBuf::from(profile).join("Downloads");
+            if dir.is_dir() {
+                return dir.join(name);
+            }
+        }
+    }
+    // no %USERPROFILE% (Linux / macOS): `destination` must be absolute, so use the temp dir
+    std::env::temp_dir().join(name)
+}
+
+/// The window the Save-As dialog is modal to (`None` = unowned). The owner is resolved with
+/// `get_window`, the same way popup ownership is: `get_webview_window("main")` stops resolving
+/// as soon as an account child webview lives on `main`.
+#[cfg(windows)]
+fn owner_hwnd(app: &AppHandle, label: &str) -> Option<isize> {
+    app.get_window(label)
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+}
+
+#[cfg(not(windows))]
+fn owner_hwnd(_app: &AppHandle, _label: &str) -> Option<isize> {
+    None
+}
+
+/// The native Save-As dialog (`comdlg32!GetSaveFileNameW`) — the same dialog Electron's
+/// `will-download` shows when no save path is set. `None` = dismissed: the caller returns `false`
+/// so wry calls `SetCancel(true)` and nothing is written.
+#[cfg(windows)]
+fn pick_save_path(owner: Option<isize>, suggested: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    // OPENFILENAMEW (commdlg.h); `#[repr(C)]` reproduces the x86/x64 padding.
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut core::ffi::c_void,
+        h_instance: *mut core::ffi::c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: usize,
+        lpfn_hook: *const core::ffi::c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let mut buf: Vec<u16> = suggested.as_os_str().encode_wide().collect();
+    buf.push(0);
+    if buf.len() > 32_768 {
+        // keep a terminating NUL inside OPENFILENAME's 32,768-unit lpstrFile limit
+        buf.truncate(32_767);
+        buf.push(0);
+    }
+    buf.resize(32_768, 0);
+    let ext = suggested
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let filter: Vec<u16> = if ext.is_empty() {
+        "所有文件 (*.*)\0*.*\0\0".encode_utf16().collect()
+    } else {
+        format!("{ext} 文件 (*.{ext})\0*.{ext}\0所有文件 (*.*)\0*.*\0\0").encode_utf16().collect()
+    };
+    // the extension the dialog appends when a bare name is typed (`notes` -> `notes.md`)
+    let def_ext: Vec<u16> = if ext.is_empty() {
+        Vec::new()
+    } else {
+        format!("{ext}\0").encode_utf16().collect()
+    };
+    let title: Vec<u16> = "另存为".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner.unwrap_or(0) as *mut core::ffi::c_void,
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: if def_ext.is_empty() {
+            std::ptr::null()
+        } else {
+            def_ext.as_ptr()
+        },
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+#[cfg(not(windows))]
+fn pick_save_path(_owner: Option<isize>, suggested: &Path) -> Option<PathBuf> {
+    Some(suggested.to_path_buf())
+}
+
+/// `on_download` for every webview that can host the chat page. Returning `false` on a
+/// `Requested` event cancels the download (wry: `args.SetCancel(true)`); returning `true` lets
+/// wry write to the path we put in `destination`.
+fn handle_download(
+    app: &AppHandle,
+    owner: &str,
+    webview: &Webview,
+    event: tauri::webview::DownloadEvent<'_>,
+) -> bool {
+    use tauri::webview::DownloadEvent as E;
+    match event {
+        E::Requested { url, destination } => {
+            DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
+            let suggested = download_suggested_path(destination, &url);
+            match pick_save_path(owner_hwnd(app, owner), &suggested) {
+                Some(path) => {
+                    *destination = path;
+                    true
+                }
+                None => {
+                    DOWNLOAD_CANCELLED.store(true, Ordering::SeqCst);
+                    false
+                }
+            }
+        }
+        E::Finished { path, success, .. } => {
+            if !success && DOWNLOAD_CANCELLED.swap(false, Ordering::SeqCst) {
+                // the user dismissed the Save-As dialog: nothing failed, nothing to announce
+                return true;
+            }
+            let done = DownloadFinished {
+                path: path.map(|p| p.to_string_lossy().into_owned()),
+                success,
+            };
+            let _ = webview.eval(download_toast_script(&done));
+            true
+        }
+        _ => true,
+    }
+}
+
 fn new_window_response(
     route: &PopupRoute,
     url: tauri::Url,
@@ -260,6 +553,9 @@ fn new_window_response(
         NewWindowAction::Window => {
             let (width, height) = popup_dimensions(url.as_str(), features.size());
             let label = format!("popup-{}", POPUP_SEQ.fetch_add(1, Ordering::SeqCst));
+            let dl_app = route.app.clone();
+            // the dialog is modal to the popup itself, not to the window that owns the popup
+            let dl_owner = label.clone();
             let mut builder =
                 WebviewWindowBuilder::new(&route.app, &label, WebviewUrl::External(url.clone()))
                     // Windows: the popup MUST share the caller's WebView2 environment, and that
@@ -278,6 +574,7 @@ fn new_window_response(
                             let _ = window.set_title(&title);
                         }
                     })
+                    .on_download(move |webview, event| handle_download(&dl_app, &dl_owner, &webview, event))
                     .on_permission_request(|_, kind| permission_response(kind));
             if let Some(ua) = &route.user_agent {
                 builder = builder.user_agent(ua);
@@ -362,11 +659,15 @@ pub(crate) fn ensure_account_view(
         user_agent: spec.user_agent.clone(),
     };
 
+    let dl_app = app.clone();
     let mut builder = tauri::webview::WebviewBuilder::new(spec.label.as_str(), WebviewUrl::External(url))
         .data_directory(spec.data_dir)
         // a child webview is created focused by default (wry MoveFocus) — a chat-tab bind with
         // `show: Some(false)` must not pull the caret out of the chat input
         .focused(false)
+        // rev67w16: every download (the chat's 「下载为 Markdown 文件」 / 「下载为 PDF」 blob
+        // links included) asks for a path first — see `handle_download`
+        .on_download(move |webview, event| handle_download(&dl_app, "main", &webview, event))
         .on_permission_request(|_, kind| permission_response(kind))
         .on_new_window(move |popup_url, features| {
             new_window_response(&popup_route, popup_url, features)
@@ -1410,5 +1711,98 @@ mod tests {
         assert!(js.contains("window_hide_to_tray"));
         assert!(js.contains("close-requested"));
         assert!(js.contains("$(\"btn-close\").addEventListener(\"click\", () => openCloseDialog())"));
+    }
+
+    #[test]
+    fn downloads_ask_where_to_save_and_report_where_the_file_went() {
+        // rev67w16: Electron shows a Save-As dialog for every download (`will-download` with no
+        // save path set) and pushes progress to the window. MuseDesk registered no `on_download`,
+        // so wry's default started handler (`|_, _| true`) kept the suggestion and called
+        // SetResultFilePath(Downloads\<name>) + SetHandled(true) -> the blob link in the chat's
+        // 「更多选项 → 下载为 Markdown 文件」 wrote straight into Downloads with no dialog and no
+        // notice (measured 2026-12-25: `laobing-freestyle.md`, 2969 B, silent).
+        // normalise CRLF so the assertions below can quote whole blocks
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => &src[..],
+        };
+        // both webviews that can host the chat page register the handler (account child + popup)
+        assert_eq!(src.matches(".on_download(move |webview, event| handle_download(").count(), 2);
+        assert!(src.contains(
+            ".on_download(move |webview, event| handle_download(&dl_app, \"main\", &webview, event))"
+        ));
+        // Requested: ask for a path, hand it to wry (`SetResultFilePath` + `SetHandled(true)`),
+        // and cancel when the dialog is dismissed (`false` -> `SetCancel(true)`)
+        assert!(src.contains("*destination = path;"));
+        assert!(src.contains("GetSaveFileNameW"));
+        assert!(src.contains("OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER"));
+        assert!(src.contains(
+            "let ok = unsafe { GetSaveFileNameW(&mut ofn) };\n    if ok == 0 {\n        return None;\n    }"
+        ));
+        // the dialog appends the suggested extension, shows a readable filter label, and keeps a
+        // NUL inside OPENFILENAME's lpstrFile limit
+        assert!(src.contains("lpstr_def_ext: if def_ext.is_empty() {"));
+        assert!(src.contains("format!(\"{ext} 文件 (*.{ext})\\0*.{ext}\\0所有文件 (*.*)\\0*.*\\0\\0\")"));
+        assert!(src.contains("buf.truncate(32_767);"));
+        // the popup's dialog is modal to the popup itself, not to the window that owns it
+        assert!(src.contains("let dl_owner = label.clone();"));
+        assert!(!src.contains("let dl_owner = route.owner.clone();"));
+        // without %USERPROFILE% (Linux / macOS) the path is still absolute
+        assert!(src.contains("std::env::temp_dir().join(name)"));
+        // Finished: the page that started the download is told (`Webview::eval`), so the user
+        // sees where the file went even though the account page covers the shell document
+        assert!(src.contains("let _ = webview.eval(download_toast_script(&done));"));
+        assert!(src.contains("struct DownloadFinished"));
+        // dismissing the dialog is not a failure: Finished must stay quiet for it
+        assert!(src.contains("static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);"));
+        assert!(src.contains("if !success && DOWNLOAD_CANCELLED.swap(false, Ordering::SeqCst) {"));
+        assert!(src.contains("DOWNLOAD_CANCELLED.store(true, Ordering::SeqCst);"));
+        assert!(src.contains("DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);"));
+        // the dialog starts at WebView2's own suggestion (Downloads\<a.download name>)
+        assert_eq!(
+            download_file_name(
+                Path::new(r"C:\Users\me\Downloads\laobing-freestyle.md"),
+                &u("blob:https://muse.ai/3b135089-38f3-4c40-b957-d49fb77fe582")
+            ),
+            "laobing-freestyle.md"
+        );
+        assert_eq!(
+            download_file_name(Path::new(""), &u("https://muse.ai/files/laobing-instabox.pdf?x=1")),
+            "laobing-instabox.pdf"
+        );
+        assert_eq!(
+            download_file_name(Path::new(""), &u("blob:https://muse.ai/3b135089-38f3-4c40-b957-d49fb77fe582")),
+            "download"
+        );
+        assert_eq!(
+            download_suggested_path(
+                Path::new(r"C:\Users\me\Downloads\laobing-freestyle.md"),
+                &u("blob:https://muse.ai/x")
+            ),
+            PathBuf::from(r"C:\Users\me\Downloads\laobing-freestyle.md")
+        );
+        // the toast text: 已保存 <path> on success, 下载完成 without a path, 下载失败 otherwise
+        let ok = download_toast_script(&DownloadFinished {
+            path: Some(r"C:\Users\me\Downloads\laobing-freestyle.md".to_string()),
+            success: true,
+        });
+        assert!(ok.contains("\"musedesk-download-toast\""), "{}", ok);
+        assert!(ok.contains("已保存 C:\\\\Users\\\\me\\\\Downloads\\\\laobing-freestyle.md"), "{}", ok);
+        assert!(ok.contains("position:fixed"), "{}", ok);
+        assert!(ok.contains("setTimeout(() => el.remove(), 6000)"), "{}", ok);
+        let no_path = download_toast_script(&DownloadFinished { path: None, success: true });
+        assert!(no_path.contains("\"下载完成\""), "{}", no_path);
+        let failed = download_toast_script(&DownloadFinished {
+            path: Some(r"C:\x.md".to_string()),
+            success: false,
+        });
+        assert!(failed.contains("\"下载失败\""), "{}", failed);
+        // a quote in a file name cannot break out of the JS string literal
+        let quoted = download_toast_script(&DownloadFinished {
+            path: Some("C:\\a\"b.md".to_string()),
+            success: true,
+        });
+        assert!(quoted.contains("C:\\\\a\\\"b.md"), "{}", quoted);
     }
 }

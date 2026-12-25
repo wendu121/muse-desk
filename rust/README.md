@@ -155,6 +155,25 @@ Generated `apps/desktop/gen/` (Tauri ACL schemas) is git-ignored.
   (`on_document_title_changed`): the blank auth stub stops showing `about:blank`, an http popup
   shows the page title instead of its URL. Without it `window.open` returned null and the site showed
   「无法打开连接页面。请允许弹窗并重试。」
+- **Downloads → Save-As + in-page toast (rev67w16)**: the chat's file card (「更多选项 → 下载为 Markdown
+  文件 / 下载为 PDF」) is an `<a download>` on a blob URL. No webview registered `on_download`, so wry kept
+  its default started handler (`|_, _| true`), which returns `true` with the unchanged suggestion — wry then
+  calls `SetResultFilePath(Downloads\<name>)` + `SetHandled(true)`, which is exactly what suppresses
+  WebView2's own dialog: the file dropped silently into `Downloads`. Both the account child webview and
+  every popup now register `on_download` → `handle_download`: `Requested` opens the native Save-As dialog
+  (`comdlg32!GetSaveFileNameW`, owner = the main window for an account page / the popup itself for a popup,
+  pre-filled with WebView2's own `Downloads\<name>` suggestion, `*.ext` filter + `lpstr_def_ext` + overwrite
+  prompt, and a NUL kept inside the 32,768-unit `lpstrFile` limit) and hands the chosen path to wry
+  (`SetResultFilePath` + `SetHandled(true)`); dismissing it returns `false`
+  (`SetCancel(true)`) and raises `DOWNLOAD_CANCELLED` so the resulting `Finished { success: false }` stays
+  quiet; `Finished` otherwise evaluates a self-removing toast (`#musedesk-download-toast`, `Webview::eval`)
+  **inside the page that started the download** — the account page is a child webview over `#stage`, so a
+  toast in the shell document would be painted over. Text: `已保存 <path>` / `下载完成` / `下载失败`.
+  Without `%USERPROFILE%` (Linux / macOS) the suggestion falls back to `%TEMP%\<name>` (still absolute) and
+  there is no dialog (`pick_save_path` returns the suggestion); the shell ships for Windows only.
+  「下载为 PDF」 still fails inside the shell: the site's `exportPdf` needs its own noise transport
+  (`fs.export`), which neither Electron nor MuseDesk provides — the page's own toast 「未能导出文件」 is
+  the site's answer, not ours.
 - **Persistence**: `<appData>/accounts.json` (`{ schemaVersion, accounts, settings }`), atomic writes.
 - **Hibernation**: `max_active_accounts` (default 3) — activating a new account hibernates the LRU
   live accounts (pinned + active are never chosen); hibernating closes the webview window but keeps
